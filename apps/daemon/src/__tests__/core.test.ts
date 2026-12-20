@@ -36,6 +36,7 @@ import { CronScheduler, computeNextCronRun } from "../cron/scheduler.js";
 import { ChannelManager } from "../channels/manager.js";
 import { splitTextChunks } from "../channels/types.js";
 import { normalizeWhatsAppJid } from "../channels/whatsapp.js";
+import { MemoryConsolidator } from "../memory/consolidator.js";
 import {
   buildApertureIcoBuffer,
   WindowsIntegrationService,
@@ -1124,6 +1125,143 @@ await server.connect(transport);
     const winJson = (await winRes.json()) as { status: { iconPath: string; autoStartEnabled: boolean } };
     expect(winJson.status.iconPath).toBe(iconWritten);
     expect(winJson.status.autoStartEnabled).toBe(false);
+  });
+
+  it("consolidates recent chats into the Vault, configures nightly cron, and serves unified Ctrl+K search & telemetry", async () => {
+    const paths = resolveGladosPaths(tmpDir);
+    const secrets = new SecretsStore(paths.secretsFile);
+    const oauthManager = new OAuthManager(secrets);
+    const configStore = new ConfigStore(paths, secrets, oauthManager);
+    db = new GladosDatabase(paths.dbFile);
+    vault = new VaultService(configStore.get().vaultPath, db);
+    vault.reindexAll();
+
+    const skills = new SkillsRegistry(paths.skillsDir, () => tmpDir);
+    const registry = new AgentRegistry(paths.agentsDir, vault, configStore);
+    const hitl = new HitlGate();
+    const catalog = new ToolCatalog(vault, registry, hitl, skills);
+    const scheduler = new CronScheduler(db, vault, () => {});
+    catalog.setCronScheduler(scheduler);
+
+    // Seed a user conversation and a vault note
+    const session = db.createSession({ title: "Arquitectura PortalGun" });
+    db.appendMessage({
+      sessionId: session.id,
+      role: "user",
+      content: "Recuerda que el proyecto PortalGun usa TypeScript y se despliega en Aperture Cloud.",
+    });
+    db.appendMessage({
+      sessionId: session.id,
+      role: "assistant",
+      content: "Anotado: PortalGun corre en TypeScript sobre Aperture Cloud.",
+    });
+    vault.writeNote(
+      "Proyectos/PortalGun.md",
+      "---\ntitle: Proyecto PortalGun\ntags: [portalgun, typescript]\n---\nUsa [[Aperture-Cloud]]."
+    );
+    scheduler.createJob({
+      name: "Chequeo PortalGun",
+      prompt: "Revisar logs de PortalGun",
+      scheduleType: "cron",
+      cronExpr: "0 10 * * *",
+    });
+
+    // 1. Living Brain MemoryConsolidator with deterministic mock runner that creates a linked note
+    const consolidator = new MemoryConsolidator(paths.homeDir, db, vault, {
+      customRunner: async ({ userPrompt }) => {
+        expect(userPrompt).toContain("PortalGun");
+        vault!.writeNote(
+          "Knowledge/Aperture-Cloud.md",
+          "---\ntitle: Aperture Cloud\ntags: [infra]\n---\nAloja [[Proyectos/PortalGun]]."
+        );
+        return "- Creada nota Knowledge/Aperture-Cloud.md enlazada con [[Proyectos/PortalGun]].";
+      },
+    });
+    consolidator.setCronScheduler(scheduler);
+    catalog.setMemoryConsolidator(consolidator);
+
+    expect(consolidator.getStatus().pendingMessages).toBe(2);
+
+    const consRes = await consolidator.consolidate();
+    expect(consRes.skipped).toBe(false);
+    expect(consRes.messagesAnalyzed).toBe(2);
+    expect(consRes.sessionsAnalyzed).toBe(1);
+    expect(consRes.notesTouched).toContain("Knowledge/Aperture-Cloud.md");
+    expect(consolidator.getStatus().pendingMessages).toBe(0);
+
+    // Subsequent consolidate with no new messages skips cleanly
+    const secondRes = await consolidator.consolidate();
+    expect(secondRes.skipped).toBe(true);
+
+    // Toggle nightly schedule ON then OFF
+    const nightlyOn = consolidator.configureNightlySchedule({ enabled: true });
+    expect(nightlyOn.nightlyEnabled).toBe(true);
+    expect(nightlyOn.nightlyJobId).toBeTruthy();
+
+    const nightlyOff = consolidator.configureNightlySchedule({ enabled: false });
+    expect(nightlyOff.nightlyEnabled).toBe(false);
+
+    // Verify vault_consolidate tool works via ToolCatalog
+    const toolRes = await catalog.invokeWithGuards(
+      catalog.get("vault_consolidate")!,
+      {},
+      {
+        sessionId: "sess-cons",
+        runId: "run-cons",
+        workspaceRoot: tmpDir,
+        permissionMode: "deny",
+        desktopMode: "off",
+        readFiles: new Map(),
+        depth: 0,
+        emit: () => {},
+        runChildAgent: async () => "ok",
+      }
+    );
+    expect(toolRes.isError).toBe(false);
+    expect(toolRes.output).toContain('"skipped": true');
+
+    // 2. Unified Global Search (/api/search) & System Telemetry (/api/system/telemetry)
+    const modelResolver = new ModelResolver(configStore, secrets, oauthManager);
+    const app = createHonoApp({
+      configStore,
+      secrets,
+      oauthManager,
+      database: db,
+      vault,
+      modelResolver,
+      agentRegistry: registry,
+      skillsRegistry: skills,
+      cronScheduler: scheduler,
+      memoryConsolidator: consolidator,
+      toolCatalog: catalog,
+      hitlGate: hitl,
+    });
+
+    const searchRes = await app.request("/api/search?q=PortalGun");
+    expect(searchRes.status).toBe(200);
+    const searchJson = (await searchRes.json()) as {
+      chats: Array<{ sessionId: string; sessionTitle: string }>;
+      vault: Array<{ path: string }>;
+      cron: Array<{ name: string }>;
+    };
+    expect(searchJson.chats.some((c) => c.sessionId === session.id)).toBe(true);
+    expect(searchJson.vault.some((v) => v.path === "Proyectos/PortalGun.md")).toBe(true);
+    expect(searchJson.cron.some((j) => j.name === "Chequeo PortalGun")).toBe(true);
+
+    const telRes = await app.request("/api/system/telemetry");
+    expect(telRes.status).toBe(200);
+    const telJson = (await telRes.json()) as {
+      telemetry: {
+        daemonOnline: boolean;
+        vaultNotes: number;
+        sessionsCount: number;
+        lastConsolidationAt: string | null;
+      };
+    };
+    expect(telJson.telemetry.daemonOnline).toBe(true);
+    expect(telJson.telemetry.vaultNotes).toBeGreaterThanOrEqual(2);
+    expect(telJson.telemetry.sessionsCount).toBeGreaterThanOrEqual(1);
+    expect(telJson.telemetry.lastConsolidationAt).toBeTruthy();
   });
 });
 

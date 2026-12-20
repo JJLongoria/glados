@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  Brain,
   ChevronDown,
   ChevronRight,
   Columns2,
@@ -10,14 +11,18 @@ import {
   FolderOpen,
   FolderPlus,
   Link2,
+  Loader2,
+  Moon,
   Network,
   RefreshCw,
   Save,
   Search,
   Tag,
   Trash2,
+  X,
 } from "lucide-react";
 import type {
+  MemoryConsolidationStatus,
   VaultGraph,
   VaultGraphNode,
   VaultNote,
@@ -28,6 +33,12 @@ import { api } from "../api.js";
 import { VaultGraphCanvas } from "../components/VaultGraphCanvas.js";
 
 type ViewMode = "editor" | "graph" | "split";
+
+interface VaultViewProps {
+  externalNoteRequest?: { path: string; nonce: number } | null;
+  externalViewMode?: { mode: ViewMode; nonce: number } | null;
+  triggerConsolidateNonce?: number;
+}
 
 interface TreeFolderNode {
   name: string;
@@ -97,7 +108,11 @@ function countFolderNotes(node: TreeFolderNode): number {
   return node.notes.length + node.children.reduce((acc, c) => acc + countFolderNotes(c), 0);
 }
 
-export function VaultView() {
+export function VaultView({
+  externalNoteRequest,
+  externalViewMode,
+  triggerConsolidateNonce,
+}: VaultViewProps = {}) {
   const [vaultPath, setVaultPath] = useState("");
   const [notes, setNotes] = useState<VaultNoteSummary[]>([]);
   const [folders, setFolders] = useState<string[]>([]);
@@ -105,6 +120,11 @@ export function VaultView() {
   const [viewMode, setViewMode] = useState<ViewMode>("split");
   const [includeTagEdges, setIncludeTagEdges] = useState(false);
   const [includePhantoms, setIncludePhantoms] = useState(true);
+
+  const [consolidation, setConsolidation] = useState<MemoryConsolidationStatus | null>(null);
+  const [consolidating, setConsolidating] = useState(false);
+  const [togglingNightly, setTogglingNightly] = useState(false);
+  const [showConsolidationReport, setShowConsolidationReport] = useState(false);
 
   const [expandedFolders, setExpandedFolders] = useState<Record<string, boolean>>({
     Knowledge: true,
@@ -181,6 +201,82 @@ export function VaultView() {
     },
     [includePhantoms, includeTagEdges, openNote, selectedNote]
   );
+
+  const loadConsolidationStatus = useCallback(async () => {
+    try {
+      const res = await api.getConsolidationStatus();
+      setConsolidation(res.status);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const handleConsolidateNow = useCallback(
+    async (force = false) => {
+      if (consolidating) return;
+      setConsolidating(true);
+      setErrorMsg(null);
+      try {
+        const res = await api.runMemoryConsolidation({ force });
+        setConsolidation(res.status);
+        setShowConsolidationReport(true);
+        if (res.skipped) {
+          flashStatus("Sin conversaciones nuevas desde la última consolidación.");
+        } else {
+          flashStatus(
+            `Cerebro consolidado: ${res.notesTouched.length} nota(s) actualizadas de ${res.messagesAnalyzed} mensajes.`
+          );
+          await loadVault(res.notesTouched[0]);
+        }
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      } finally {
+        setConsolidating(false);
+      }
+    },
+    [consolidating, loadVault]
+  );
+
+  const handleToggleNightly = async () => {
+    if (!consolidation || togglingNightly) return;
+    setTogglingNightly(true);
+    try {
+      const res = await api.setNightlyConsolidation(!consolidation.nightlyEnabled);
+      setConsolidation(res.status);
+      flashStatus(
+        res.status.nightlyEnabled
+          ? "Consolidación nocturna activada (cada día a las 23:30)."
+          : "Consolidación nocturna pausada."
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTogglingNightly(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadConsolidationStatus();
+  }, [loadConsolidationStatus]);
+
+  useEffect(() => {
+    if (externalNoteRequest?.path) {
+      void openNote(externalNoteRequest.path);
+    }
+  }, [externalNoteRequest, openNote]);
+
+  useEffect(() => {
+    if (externalViewMode?.mode) {
+      setViewMode(externalViewMode.mode);
+    }
+  }, [externalViewMode]);
+
+  useEffect(() => {
+    if (triggerConsolidateNonce && triggerConsolidateNonce > 0) {
+      void handleConsolidateNow(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [triggerConsolidateNonce]);
 
   useEffect(() => {
     void loadVault();
@@ -609,10 +705,83 @@ export function VaultView() {
           </div>
 
           <div className="flex items-center gap-2 text-xs min-w-0">
-            {errorMsg && <span className="text-red-300 truncate">{errorMsg}</span>}
-            {statusMsg && <span className="text-emerald-400 truncate">{statusMsg}</span>}
+            {errorMsg && <span className="text-red-300 truncate max-w-60">{errorMsg}</span>}
+            {statusMsg && <span className="text-emerald-400 truncate max-w-60">{statusMsg}</span>}
+
+            {consolidation && (
+              <button
+                type="button"
+                disabled={togglingNightly}
+                onClick={() => void handleToggleNightly()}
+                className={`px-2.5 py-1.5 rounded-lg text-[11px] font-medium flex items-center gap-1.5 border transition cursor-pointer shrink-0 ${
+                  consolidation.nightlyEnabled
+                    ? "bg-indigo-950/60 border-indigo-500/60 text-indigo-200"
+                    : "bg-[#151a25] border-[#252e40] text-slate-400 hover:text-slate-200"
+                }`}
+                title="Consolidación automática cada noche a las 23:30 (Rutina Cron)"
+              >
+                <Moon className="w-3.5 h-3.5" />
+                <span>Auto 23:30</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              disabled={consolidating}
+              onClick={() => void handleConsolidateNow(false)}
+              className="px-3 py-1.5 rounded-lg bg-[#171c28] hover:bg-[#1f2738] border border-[#00c8ff]/60 text-cyan-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
+              title="Analiza conversaciones recientes y destila conocimiento en el Vault con [[wikilinks]]"
+            >
+              {consolidating ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#ff8c1a]" />
+              ) : (
+                <Brain className="w-3.5 h-3.5 text-[#00c8ff]" />
+              )}
+              <span>{consolidating ? "Consolidando…" : "Consolidar memoria"}</span>
+              {consolidation && consolidation.pendingMessages > 0 && !consolidating && (
+                <span className="px-1.5 py-0.2 rounded-full bg-[#ff8c1a] text-[#0b0d11] text-[10px] font-bold">
+                  {consolidation.pendingMessages}
+                </span>
+              )}
+            </button>
           </div>
         </header>
+
+        {/* Optional Living Brain Consolidation Summary Banner */}
+        {showConsolidationReport && consolidation?.lastSummary && (
+          <div className="px-4 py-2.5 border-b border-[#252e40] bg-[#101824] flex items-start justify-between gap-3 text-xs shrink-0">
+            <div className="space-y-1 min-w-0">
+              <div className="flex items-center gap-2 text-cyan-200 font-semibold">
+                <Brain className="w-3.5 h-3.5 shrink-0" />
+                <span>Última consolidación ({consolidation.messagesAnalyzed} mensajes)</span>
+                {consolidation.notesTouched.length > 0 && (
+                  <div className="flex flex-wrap gap-1">
+                    {consolidation.notesTouched.slice(0, 5).map((p) => (
+                      <button
+                        key={p}
+                        type="button"
+                        onClick={() => void openNote(p)}
+                        className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#182436] border border-[#00c8ff]/40 text-cyan-200 hover:border-[#ff8c1a] cursor-pointer"
+                      >
+                        {p}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+              <p className="text-[11px] text-slate-300 whitespace-pre-line line-clamp-3">
+                {consolidation.lastSummary}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowConsolidationReport(false)}
+              className="text-slate-400 hover:text-white cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
 
         {/* Main Workspace Split */}
         <div className="flex-1 flex min-h-0 overflow-hidden">

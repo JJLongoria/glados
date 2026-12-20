@@ -23,6 +23,7 @@ import { NeuralTtsService } from "./voice/tts.js";
 import { OverlayManager } from "./overlay/manager.js";
 import { CronScheduler } from "./cron/scheduler.js";
 import { ChannelManager } from "./channels/manager.js";
+import { MemoryConsolidator } from "./memory/consolidator.js";
 import { WindowsIntegrationService } from "./system/windows-integration.js";
 import { createHonoApp } from "./server/app.js";
 
@@ -128,6 +129,13 @@ export function startGladosDaemon(options?: {
     channelManager,
   });
   toolCatalog.setCronScheduler(cronScheduler);
+
+  const memoryConsolidator = new MemoryConsolidator(paths.homeDir, database, vault, {
+    reactEngine,
+  });
+  memoryConsolidator.setCronScheduler(cronScheduler);
+  toolCatalog.setMemoryConsolidator(memoryConsolidator);
+
   cronScheduler.start();
 
   const app = createHonoApp({
@@ -144,6 +152,7 @@ export function startGladosDaemon(options?: {
     mcpConfigFile: paths.mcpConfigFile,
     cronScheduler,
     channelManager,
+    memoryConsolidator,
     windowsIntegration,
     toolCatalog,
     hitlGate,

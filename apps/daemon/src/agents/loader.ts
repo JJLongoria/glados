@@ -24,6 +24,7 @@ export const ALL_GLADOS_TOOLS = [
   "vault_create_folder",
   "vault_move",
   "vault_graph",
+  "vault_consolidate",
   "skill_list",
   "skill_read",
   "skill_save",

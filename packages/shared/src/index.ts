@@ -603,3 +603,98 @@ export const WindowsIntegrationStatusSchema = z.object({
 });
 export type WindowsIntegrationStatus = z.infer<typeof WindowsIntegrationStatusSchema>;
 
+// ============================================================================
+// Memory Consolidation (Living Brain) & Global Search (Ctrl+K) + Telemetry
+// ============================================================================
+
+export const MemoryConsolidationStatusSchema = z.object({
+  running: z.boolean(),
+  lastRunAt: z.string().nullable().default(null),
+  lastSummary: z.string().nullable().default(null),
+  notesTouched: z.array(z.string()).default([]),
+  messagesAnalyzed: z.number().default(0),
+  sessionsAnalyzed: z.number().default(0),
+  pendingMessages: z.number().default(0),
+  pendingSessions: z.number().default(0),
+  lastError: z.string().nullable().default(null),
+  nightlyJobId: z.string().nullable().default(null),
+  nightlyEnabled: z.boolean().default(false),
+  nightlyCronExpr: z.string().default("30 23 * * *"),
+});
+export type MemoryConsolidationStatus = z.infer<typeof MemoryConsolidationStatusSchema>;
+
+export const GlobalSearchChatHitSchema = z.object({
+  sessionId: z.string(),
+  sessionTitle: z.string(),
+  messageId: z.string(),
+  role: z.enum(["user", "assistant", "system"]),
+  snippet: z.string(),
+  createdAt: z.string(),
+});
+export type GlobalSearchChatHit = z.infer<typeof GlobalSearchChatHitSchema>;
+
+export const GlobalSearchResponseSchema = z.object({
+  query: z.string(),
+  chats: z.array(GlobalSearchChatHitSchema),
+  vault: z.array(VaultSearchResultSchema),
+  skills: z.array(
+    z.object({
+      name: z.string(),
+      description: z.string(),
+      tags: z.array(z.string()),
+      enabled: z.boolean(),
+      source: SkillSourceSchema,
+    })
+  ),
+  mcp: z.array(
+    z.object({
+      serverName: z.string(),
+      toolName: z.string().nullable(),
+      fullName: z.string(),
+      description: z.string(),
+      status: z.enum(["disconnected", "connecting", "connected", "error"]),
+    })
+  ),
+  cron: z.array(
+    z.object({
+      id: z.string(),
+      name: z.string(),
+      prompt: z.string(),
+      scheduleType: CronScheduleTypeSchema,
+      enabled: z.boolean(),
+      nextRunAt: z.string().nullable(),
+    })
+  ),
+  agents: z.array(
+    z.object({
+      name: z.string(),
+      displayName: z.string(),
+      description: z.string(),
+      model: z.string().optional(),
+    })
+  ),
+});
+export type GlobalSearchResponse = z.infer<typeof GlobalSearchResponseSchema>;
+
+export const SystemTelemetrySchema = z.object({
+  daemonOnline: z.boolean(),
+  uptimeSec: z.number(),
+  defaultModel: z.string(),
+  vaultNotes: z.number(),
+  vaultFolders: z.number(),
+  sessionsCount: z.number(),
+  messagesCount: z.number(),
+  skillsEnabled: z.number(),
+  skillsTotal: z.number(),
+  mcpConnected: z.number(),
+  mcpTotal: z.number(),
+  mcpTools: z.number(),
+  cronActive: z.number(),
+  cronTotal: z.number(),
+  channelsConnected: z.number(),
+  channelsTotal: z.number(),
+  lastConsolidationAt: z.string().nullable(),
+  pendingMemoryMessages: z.number(),
+});
+export type SystemTelemetry = z.infer<typeof SystemTelemetrySchema>;
+

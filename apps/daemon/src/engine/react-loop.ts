@@ -367,6 +367,58 @@ export class ReactEngine {
     return assistantMessage;
   }
 
+  /**
+   * Executes an isolated background ReAct task (e.g. Memory Consolidation) without creating
+   * user-facing chat sessions or streaming to browser clients.
+   */
+  async runIsolatedTask(params: {
+    name: string;
+    instructions: string;
+    userPrompt: string;
+    tools: string[];
+    modelOverride?: string;
+    temperature?: number;
+    maxTurns?: number;
+    signal?: AbortSignal;
+  }): Promise<{ text: string; toolCalls: ToolCallRecord[] }> {
+    const config = this.configStore.get();
+    const modelId =
+      params.modelOverride?.trim() || config.fastModel?.trim() || config.defaultModel;
+    const toolCallsLog: ToolCallRecord[] = [];
+    const subagentsLog: SubagentActivity[] = [];
+    const syntheticAgent: AgentDefinition = {
+      name: params.name,
+      displayName: params.name,
+      description: "Isolated internal task",
+      model: modelId,
+      temperature: params.temperature ?? 0.2,
+      tools: params.tools,
+      instructions: params.instructions,
+      isSystem: true,
+    };
+
+    const result = await this.executeLoop({
+      sessionId: `isolated-${crypto.randomUUID()}`,
+      runId: crypto.randomUUID(),
+      agent: syntheticAgent,
+      modelId,
+      messages: [{ role: "user", content: params.userPrompt }],
+      permissionMode: "deny",
+      desktopMode: "off",
+      emit: () => {},
+      signal: params.signal,
+      depth: 1,
+      maxTurns: params.maxTurns ?? 10,
+      toolCallsLog,
+      subagentsLog,
+    });
+
+    return {
+      text: result.text.trim(),
+      toolCalls: toolCallsLog,
+    };
+  }
+
   private async executeLoop(params: {
     sessionId: string;
     runId: string;

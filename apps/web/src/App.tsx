@@ -10,6 +10,7 @@ import {
   MessageSquare,
   Plug,
   Radio,
+  Search,
   Settings,
   Sparkles,
   Volume2,
@@ -37,6 +38,7 @@ import { ChannelsView } from "./pages/ChannelsView.js";
 import { ModelsView } from "./pages/ModelsView.js";
 import { SettingsView } from "./pages/SettingsView.js";
 import { OverlayView } from "./pages/OverlayView.js";
+import { CommandPalette, type PaletteAction } from "./components/CommandPalette.js";
 
 type NavTab =
   | "chat"
@@ -70,6 +72,15 @@ export function App() {
   const [overlayBusy, setOverlayBusy] = useState(false);
   const [proactiveToasts, setProactiveToasts] = useState<ProactiveToast[]>([]);
   const [unreadCronCount, setUnreadCronCount] = useState(0);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [chatSelectRequest, setChatSelectRequest] = useState<{ id: string; nonce: number } | null>(null);
+  const [newChatNonce, setNewChatNonce] = useState(0);
+  const [vaultNoteRequest, setVaultNoteRequest] = useState<{ path: string; nonce: number } | null>(null);
+  const [vaultModeRequest, setVaultModeRequest] = useState<{
+    mode: "editor" | "graph" | "split";
+    nonce: number;
+  } | null>(null);
+  const [vaultConsolidateNonce, setVaultConsolidateNonce] = useState(0);
 
   const overlayRunningRef = useRef(overlayRunning);
   overlayRunningRef.current = overlayRunning;
@@ -136,6 +147,57 @@ export function App() {
   useEffect(() => {
     void bootstrap();
   }, [bootstrap]);
+
+  // Global Ctrl+K / Cmd+K shortcut for Command Palette & Unified Search
+  useEffect(() => {
+    const isOverlay =
+      typeof window !== "undefined" &&
+      new URLSearchParams(window.location.search).get("mode") === "overlay";
+    if (isOverlay) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const handlePaletteAction = useCallback(
+    (action: PaletteAction) => {
+      switch (action.kind) {
+        case "navigate":
+          setTab(action.tab);
+          if (action.tab === "cron") setUnreadCronCount(0);
+          break;
+        case "open_vault_note":
+          setTab("vault");
+          setVaultNoteRequest({ path: action.path, nonce: Date.now() });
+          break;
+        case "open_vault_graph":
+          setTab("vault");
+          setVaultModeRequest({ mode: "graph", nonce: Date.now() });
+          break;
+        case "open_chat_session":
+          setTab("chat");
+          setChatSelectRequest({ id: action.sessionId, nonce: Date.now() });
+          break;
+        case "new_chat":
+          setTab("chat");
+          setNewChatNonce((n) => n + 1);
+          break;
+        case "consolidate_memory":
+          setTab("vault");
+          setVaultConsolidateNonce((n) => n + 1);
+          break;
+        case "toggle_overlay":
+          void toggleOverlay();
+          break;
+      }
+    },
+    [toggleOverlay]
+  );
 
   // Keep Overlay HUD status synced when tab regains focus or periodically
   useEffect(() => {
@@ -319,6 +381,16 @@ export function App() {
           </div>
 
           <div className="flex flex-col gap-2">
+            <button
+              type="button"
+              onClick={() => setPaletteOpen(true)}
+              className="w-12 h-10 rounded-xl flex flex-col items-center justify-center gap-0.5 bg-[#131823] hover:bg-[#1a2232] border border-[#252e40] hover:border-[#00c8ff]/60 text-slate-300 hover:text-[#00c8ff] transition cursor-pointer mb-1"
+              title="Búsqueda global y paleta de comandos (Ctrl+K)"
+            >
+              <Search className="w-3.5 h-3.5" />
+              <span className="text-[8px] font-mono text-slate-400">Ctrl+K</span>
+            </button>
+
             {navItems.map((item) => {
               const Icon = item.icon;
               const active = tab === item.id;
@@ -419,9 +491,17 @@ export function App() {
             sendWs={sendWs}
             subscribeWs={subscribeWs}
             wsConnected={wsConnected}
+            externalSelectSession={chatSelectRequest}
+            externalNewSessionNonce={newChatNonce}
           />
         </div>
-        {tab === "vault" && <VaultView />}
+        {tab === "vault" && (
+          <VaultView
+            externalNoteRequest={vaultNoteRequest}
+            externalViewMode={vaultModeRequest}
+            triggerConsolidateNonce={vaultConsolidateNonce}
+          />
+        )}
         {tab === "agents" && (
           <AgentsView
             config={config}
@@ -459,6 +539,15 @@ export function App() {
           />
         )}
       </main>
+
+      {/* Global Command Palette & Unified Search (Ctrl+K) */}
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        onExecute={handlePaletteAction}
+        overlayAvailable={overlayAvailable}
+        overlayRunning={overlayRunning}
+      />
 
       {/* Floating Proactive Cron Notifications */}
       {proactiveToasts.length > 0 && (

@@ -9,10 +9,12 @@ import {
   ChannelIdSchema,
   type ChatAttachment,
   CronScheduleTypeSchema,
+  type GlobalSearchResponse,
   McpServerConfigSchema,
   OAuthFlowMethodSchema,
   PermissionModeSchema,
   ProviderEntrySchema,
+  type SystemTelemetry,
 } from "@glados/shared";
 import type { ConfigStore } from "../config/store.js";
 import type { SecretsStore } from "../config/secrets.js";
@@ -33,6 +35,7 @@ import type { McpManager } from "../mcp/manager.js";
 import type { CronScheduler } from "../cron/scheduler.js";
 import type { ChannelManager } from "../channels/manager.js";
 import type { TeamsBotActivity } from "../channels/teams.js";
+import type { MemoryConsolidator } from "../memory/consolidator.js";
 import type { WindowsIntegrationService } from "../system/windows-integration.js";
 
 export interface AppDependencies {
@@ -49,6 +52,7 @@ export interface AppDependencies {
   mcpConfigFile?: string;
   cronScheduler?: CronScheduler;
   channelManager?: ChannelManager;
+  memoryConsolidator?: MemoryConsolidator;
   windowsIntegration?: WindowsIntegrationService;
   toolCatalog: ToolCatalog;
   hitlGate: HitlGate;
@@ -203,6 +207,17 @@ const WindowsAutoStartSchema = z.object({
 const WindowsShortcutSchema = z.object({
   target: z.enum(["desktop", "start_menu"]),
   enabled: z.boolean(),
+});
+
+const ConsolidateRunSchema = z.object({
+  hours: z.number().min(1).max(168).optional(),
+  modelOverride: z.string().optional(),
+  force: z.boolean().optional(),
+});
+
+const ConsolidateScheduleSchema = z.object({
+  enabled: z.boolean(),
+  cronExpr: z.string().optional(),
 });
 
 export function createHonoApp(deps: AppDependencies): Hono {
@@ -471,6 +486,228 @@ export function createHonoApp(deps: AppDependencies): Hono {
   app.post("/api/vault/reindex", (c) => {
     const count = deps.vault.reindexAll();
     return c.json({ ok: true, count });
+  });
+
+  app.get("/api/vault/consolidate/status", (c) => {
+    if (!deps.memoryConsolidator) {
+      return c.json({ error: "Memory consolidator not initialized" }, 503);
+    }
+    return c.json({ status: deps.memoryConsolidator.getStatus() });
+  });
+
+  app.post("/api/vault/consolidate", async (c) => {
+    if (!deps.memoryConsolidator) {
+      return c.json({ error: "Memory consolidator not initialized" }, 503);
+    }
+    const body = ConsolidateRunSchema.parse(await c.req.json().catch(() => ({})));
+    const result = await deps.memoryConsolidator.consolidate(body);
+    return c.json(result);
+  });
+
+  app.post("/api/vault/consolidate/schedule", async (c) => {
+    if (!deps.memoryConsolidator) {
+      return c.json({ error: "Memory consolidator not initialized" }, 503);
+    }
+    const body = ConsolidateScheduleSchema.parse(await c.req.json());
+    const status = deps.memoryConsolidator.configureNightlySchedule(body);
+    return c.json({ status });
+  });
+
+  // --------------------------------------------------------------------------
+  // Global Search (Ctrl+K Command Palette) & System Telemetry
+  // --------------------------------------------------------------------------
+
+  app.get("/api/search", (c) => {
+    const query = (c.req.query("q") ?? "").trim();
+    const limit = Math.max(1, Math.min(20, Number(c.req.query("limit") ?? 6) || 6));
+    const lower = query.toLowerCase();
+
+    if (!query) {
+      const empty: GlobalSearchResponse = {
+        query: "",
+        chats: [],
+        vault: [],
+        skills: [],
+        mcp: [],
+        cron: [],
+        agents: [],
+      };
+      return c.json(empty);
+    }
+
+    // 1. Chats (FTS5 + title fallback)
+    const chatHits = deps.database.searchMessagesDetailed(query, limit);
+    const seenSessions = new Set(chatHits.map((h) => h.sessionId));
+    if (chatHits.length < limit) {
+      for (const s of deps.database.listSessions()) {
+        if (chatHits.length >= limit) break;
+        if (seenSessions.has(s.id)) continue;
+        if (s.title.toLowerCase().includes(lower)) {
+          chatHits.push({
+            sessionId: s.id,
+            sessionTitle: s.title,
+            messageId: s.id,
+            role: "system",
+            snippet: `Sesión: ${s.title}`,
+            createdAt: s.updatedAt,
+          });
+          seenSessions.add(s.id);
+        }
+      }
+    }
+
+    // 2. Vault (FTS5 + path/title substring fallback)
+    const vaultHits = deps.vault.search(query, limit);
+    const seenVault = new Set(vaultHits.map((v) => v.path));
+    if (vaultHits.length < limit) {
+      for (const n of deps.vault.listNotes()) {
+        if (vaultHits.length >= limit) break;
+        if (seenVault.has(n.path)) continue;
+        if (
+          n.path.toLowerCase().includes(lower) ||
+          n.title.toLowerCase().includes(lower) ||
+          n.tags.some((t) => t.toLowerCase().includes(lower))
+        ) {
+          vaultHits.push({
+            path: n.path,
+            title: n.title,
+            snippet: n.path,
+            score: 0,
+            tags: n.tags,
+          });
+          seenVault.add(n.path);
+        }
+      }
+    }
+
+    // 3. Skills
+    const skills = (deps.skillsRegistry ? deps.skillsRegistry.listSummaries() : [])
+      .filter(
+        (s) =>
+          s.name.toLowerCase().includes(lower) ||
+          s.description.toLowerCase().includes(lower) ||
+          s.tags.some((t) => t.toLowerCase().includes(lower))
+      )
+      .slice(0, limit)
+      .map((s) => ({
+        name: s.name,
+        description: s.description,
+        tags: s.tags,
+        enabled: s.enabled,
+        source: s.source,
+      }));
+
+    // 4. MCP servers & tools
+    const mcp: GlobalSearchResponse["mcp"] = [];
+    if (deps.mcpManager) {
+      for (const srv of deps.mcpManager.listStatuses()) {
+        if (mcp.length >= limit) break;
+        if (srv.config.name.toLowerCase().includes(lower)) {
+          mcp.push({
+            serverName: srv.config.name,
+            toolName: null,
+            fullName: srv.config.name,
+            description: `${srv.config.transport.toUpperCase()} · ${srv.toolCount} herramientas`,
+            status: srv.status,
+          });
+        }
+        for (const t of srv.tools) {
+          if (mcp.length >= limit) break;
+          if (
+            t.fullName.toLowerCase().includes(lower) ||
+            t.originalName.toLowerCase().includes(lower) ||
+            t.description.toLowerCase().includes(lower)
+          ) {
+            mcp.push({
+              serverName: srv.config.name,
+              toolName: t.originalName,
+              fullName: t.fullName,
+              description: t.description,
+              status: srv.status,
+            });
+          }
+        }
+      }
+    }
+
+    // 5. Cron routines
+    const cron = (deps.cronScheduler ? deps.cronScheduler.listJobs() : [])
+      .filter(
+        (j) =>
+          j.name.toLowerCase().includes(lower) ||
+          j.prompt.toLowerCase().includes(lower) ||
+          (j.cronExpr ?? "").toLowerCase().includes(lower)
+      )
+      .slice(0, limit)
+      .map((j) => ({
+        id: j.id,
+        name: j.name,
+        prompt: j.prompt,
+        scheduleType: j.scheduleType,
+        enabled: j.enabled,
+        nextRunAt: j.nextRunAt,
+      }));
+
+    // 6. Agents
+    const agents = deps.agentRegistry
+      .listAll()
+      .filter(
+        (a) =>
+          a.name.toLowerCase().includes(lower) ||
+          a.displayName.toLowerCase().includes(lower) ||
+          a.description.toLowerCase().includes(lower)
+      )
+      .slice(0, limit)
+      .map((a) => ({
+        name: a.name,
+        displayName: a.displayName,
+        description: a.description,
+        model: a.model,
+      }));
+
+    const payload: GlobalSearchResponse = {
+      query,
+      chats: chatHits,
+      vault: vaultHits,
+      skills,
+      mcp,
+      cron,
+      agents,
+    };
+    return c.json(payload);
+  });
+
+  app.get("/api/system/telemetry", (c) => {
+    const dbStats = deps.database.getStats();
+    const notes = deps.vault.listNotes();
+    const folders = deps.vault.listFolders();
+    const skills = deps.skillsRegistry ? deps.skillsRegistry.listSummaries() : [];
+    const mcpServers = deps.mcpManager ? deps.mcpManager.listStatuses() : [];
+    const cronJobs = deps.cronScheduler ? deps.cronScheduler.listJobs() : [];
+    const channels = deps.channelManager ? deps.channelManager.listStatuses() : [];
+    const consolidation = deps.memoryConsolidator?.getStatus();
+
+    const telemetry: SystemTelemetry = {
+      daemonOnline: true,
+      uptimeSec: Math.floor(process.uptime()),
+      defaultModel: deps.configStore.get().defaultModel,
+      vaultNotes: notes.length,
+      vaultFolders: folders.length,
+      sessionsCount: dbStats.sessionsCount,
+      messagesCount: dbStats.messagesCount,
+      skillsEnabled: skills.filter((s) => s.enabled).length,
+      skillsTotal: skills.length,
+      mcpConnected: mcpServers.filter((s) => s.status === "connected").length,
+      mcpTotal: mcpServers.length,
+      mcpTools: mcpServers.reduce((acc, s) => acc + s.toolCount, 0),
+      cronActive: cronJobs.filter((j) => j.enabled).length,
+      cronTotal: cronJobs.length,
+      channelsConnected: channels.filter((ch) => ch.state === "connected").length,
+      channelsTotal: channels.length,
+      lastConsolidationAt: consolidation?.lastRunAt ?? null,
+      pendingMemoryMessages: consolidation?.pendingMessages ?? 0,
+    };
+    return c.json({ telemetry });
   });
 
   // --------------------------------------------------------------------------

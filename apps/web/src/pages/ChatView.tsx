@@ -61,6 +61,8 @@ interface ChatViewProps {
   sendWs: (payload: unknown) => void;
   subscribeWs: (handler: (msg: ServerWsMessage) => void) => () => void;
   wsConnected: boolean;
+  externalSelectSession?: { id: string; nonce: number } | null;
+  externalNewSessionNonce?: number;
 }
 
 function ToolCallCard({ item }: { item: ToolCallRecord }) {
@@ -162,6 +164,8 @@ export function ChatView({
   sendWs,
   subscribeWs,
   wsConnected,
+  externalSelectSession,
+  externalNewSessionNonce,
 }: ChatViewProps) {
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
@@ -247,6 +251,23 @@ export function ChatView({
     void loadSessions();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (externalSelectSession?.id) {
+      void loadSessions(externalSelectSession.id);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [externalSelectSession]);
+
+  useEffect(() => {
+    if (externalNewSessionNonce && externalNewSessionNonce > 0) {
+      void api.createSession({ title: "Nueva prueba" }).then((created) => {
+        setSessions((prev) => [created.session, ...prev]);
+        setActiveSessionId(created.session.id);
+        setMessages([]);
+      });
+    }
+  }, [externalNewSessionNonce]);
 
   useEffect(() => {
     if (!activeSessionId) return;

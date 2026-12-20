@@ -8,6 +8,7 @@ import type {
   CronJob,
   CronRun,
   CronScheduleType,
+  GlobalSearchChatHit,
   SubagentActivity,
   ToolCallRecord,
 } from "@glados/shared";
@@ -373,6 +374,186 @@ export class GladosDatabase {
       .all(sanitized, limit) as unknown as Array<{ session_id: string; snippet: string }>;
 
     return rows.map((r) => ({ sessionId: r.session_id, snippet: r.snippet }));
+  }
+
+  searchMessagesDetailed(query: string, limit = 10): GlobalSearchChatHit[] {
+    const sanitized = sanitizeFtsQuery(query);
+    if (!sanitized) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT
+           m.id AS message_id,
+           m.session_id AS session_id,
+           s.title AS session_title,
+           m.role AS role,
+           snippet(messages_fts, 2, '[', ']', '...', 18) AS snippet,
+           m.created_at AS created_at
+         FROM messages_fts
+         JOIN messages m ON m.id = messages_fts.message_id
+         JOIN sessions s ON s.id = m.session_id
+         WHERE messages_fts MATCH ?
+         ORDER BY bm25(messages_fts), m.created_at DESC
+         LIMIT ?`
+      )
+      .all(sanitized, limit) as unknown as Array<{
+      message_id: string;
+      session_id: string;
+      session_title: string;
+      role: "user" | "assistant" | "system";
+      snippet: string;
+      created_at: string;
+    }>;
+
+    return rows.map((r) => ({
+      messageId: r.message_id,
+      sessionId: r.session_id,
+      sessionTitle: r.session_title,
+      role: r.role,
+      snippet: r.snippet,
+      createdAt: r.created_at,
+    }));
+  }
+
+  getStats(): { sessionsCount: number; messagesCount: number } {
+    const sRow = this.db.prepare(`SELECT COUNT(*) AS cnt FROM sessions`).get() as unknown as {
+      cnt: number;
+    };
+    const mRow = this.db.prepare(`SELECT COUNT(*) AS cnt FROM messages`).get() as unknown as {
+      cnt: number;
+    };
+    return {
+      sessionsCount: Number(sRow?.cnt ?? 0),
+      messagesCount: Number(mRow?.cnt ?? 0),
+    };
+  }
+
+  countMessagesSince(sinceIso?: string | null): { sessionsCount: number; messagesCount: number } {
+    const row = sinceIso
+      ? (this.db
+          .prepare(
+            `SELECT COUNT(*) AS msg_cnt, COUNT(DISTINCT m.session_id) AS sess_cnt
+             FROM messages m
+             JOIN sessions s ON s.id = m.session_id
+             WHERE m.role IN ('user', 'assistant')
+               AND m.created_at > ?
+               AND s.title NOT LIKE '[Memoria]%'`
+          )
+          .get(sinceIso) as unknown as { msg_cnt: number; sess_cnt: number })
+      : (this.db
+          .prepare(
+            `SELECT COUNT(*) AS msg_cnt, COUNT(DISTINCT m.session_id) AS sess_cnt
+             FROM messages m
+             JOIN sessions s ON s.id = m.session_id
+             WHERE m.role IN ('user', 'assistant')
+               AND s.title NOT LIKE '[Memoria]%'`
+          )
+          .get() as unknown as { msg_cnt: number; sess_cnt: number });
+
+    return {
+      messagesCount: Number(row?.msg_cnt ?? 0),
+      sessionsCount: Number(row?.sess_cnt ?? 0),
+    };
+  }
+
+  getRecentConversationsForConsolidation(options?: {
+    sinceIso?: string | null;
+    maxSessions?: number;
+    maxMessagesPerSession?: number;
+  }): Array<{
+    sessionId: string;
+    title: string;
+    updatedAt: string;
+    messages: Array<{ role: "user" | "assistant"; content: string; createdAt: string }>;
+  }> {
+    const sinceIso = options?.sinceIso ?? null;
+    const maxSessions = options?.maxSessions ?? 12;
+    const maxPerSession = options?.maxMessagesPerSession ?? 24;
+
+    const sessionRows = sinceIso
+      ? (this.db
+          .prepare(
+            `SELECT DISTINCT s.id, s.title, s.updated_at
+             FROM sessions s
+             JOIN messages m ON m.session_id = s.id
+             WHERE m.role IN ('user', 'assistant')
+               AND m.created_at > ?
+               AND s.title NOT LIKE '[Memoria]%'
+             ORDER BY s.updated_at DESC
+             LIMIT ?`
+          )
+          .all(sinceIso, maxSessions) as unknown as Array<{
+          id: string;
+          title: string;
+          updated_at: string;
+        }>)
+      : (this.db
+          .prepare(
+            `SELECT DISTINCT s.id, s.title, s.updated_at
+             FROM sessions s
+             JOIN messages m ON m.session_id = s.id
+             WHERE m.role IN ('user', 'assistant')
+               AND s.title NOT LIKE '[Memoria]%'
+             ORDER BY s.updated_at DESC
+             LIMIT ?`
+          )
+          .all(maxSessions) as unknown as Array<{
+          id: string;
+          title: string;
+          updated_at: string;
+        }>);
+
+    const result: Array<{
+      sessionId: string;
+      title: string;
+      updatedAt: string;
+      messages: Array<{ role: "user" | "assistant"; content: string; createdAt: string }>;
+    }> = [];
+
+    for (const s of sessionRows) {
+      const msgRows = sinceIso
+        ? (this.db
+            .prepare(
+              `SELECT role, content, created_at
+               FROM messages
+               WHERE session_id = ? AND role IN ('user', 'assistant') AND created_at > ?
+               ORDER BY created_at DESC
+               LIMIT ?`
+            )
+            .all(s.id, sinceIso, maxPerSession) as unknown as Array<{
+            role: "user" | "assistant";
+            content: string;
+            created_at: string;
+          }>)
+        : (this.db
+            .prepare(
+              `SELECT role, content, created_at
+               FROM messages
+               WHERE session_id = ? AND role IN ('user', 'assistant')
+               ORDER BY created_at DESC
+               LIMIT ?`
+            )
+            .all(s.id, maxPerSession) as unknown as Array<{
+            role: "user" | "assistant";
+            content: string;
+            created_at: string;
+          }>);
+
+      if (msgRows.length === 0) continue;
+      result.push({
+        sessionId: s.id,
+        title: s.title,
+        updatedAt: s.updated_at,
+        messages: msgRows
+          .reverse()
+          .map((m) => ({
+            role: m.role,
+            content: m.content.slice(0, 1200),
+            createdAt: m.created_at,
+          })),
+      });
+    }
+
+    return result;
   }
 
   // ==========================================================================

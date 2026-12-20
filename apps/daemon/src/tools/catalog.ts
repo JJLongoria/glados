@@ -10,6 +10,7 @@ import type { SkillsRegistry } from "../skills/loader.js";
 import type { McpManager } from "../mcp/manager.js";
 import type { CronScheduler } from "../cron/scheduler.js";
 import type { ChannelManager } from "../channels/manager.js";
+import type { MemoryConsolidator } from "../memory/consolidator.js";
 import { searchSkillsSh } from "../skills/skills-sh.js";
 import {
   clickAt,
@@ -221,6 +222,7 @@ export class ToolCatalog {
   private readonly tools = new Map<string, GladosToolDefinition<unknown>>();
   private cronScheduler?: CronScheduler;
   private channelManager?: ChannelManager;
+  private memoryConsolidator?: MemoryConsolidator;
 
   constructor(
     private readonly vault: VaultService,
@@ -238,6 +240,10 @@ export class ToolCatalog {
 
   setChannelManager(manager: ChannelManager): void {
     this.channelManager = manager;
+  }
+
+  setMemoryConsolidator(consolidator: MemoryConsolidator): void {
+    this.memoryConsolidator = consolidator;
   }
 
   private register<T>(def: GladosToolDefinition<T>): void {
@@ -1697,6 +1703,50 @@ export class ToolCatalog {
           asVoice: args.asVoice,
         });
         return JSON.stringify(res, null, 2);
+      },
+    });
+
+    // ---- Living Brain: Memory Consolidation ----
+
+    this.register({
+      descriptor: {
+        name: "vault_consolidate",
+        description:
+          "Analyze recent conversations and automatically distill durable facts, preferences, people, projects, and decisions into organized Vault Markdown notes with [[wikilinks]].",
+        category: "vault",
+        readOnly: false,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        hours: z
+          .number()
+          .min(1)
+          .max(168)
+          .optional()
+          .describe("Optional lookback window in hours (defaults to all messages since last consolidation)"),
+        force: z
+          .boolean()
+          .optional()
+          .describe("Re-analyze the last 48 hours even if already consolidated"),
+      }),
+      execute: async (args) => {
+        if (!this.memoryConsolidator) return "Memory consolidator is not configured.";
+        const res = await this.memoryConsolidator.consolidate({
+          hours: args.hours,
+          force: args.force,
+        });
+        return JSON.stringify(
+          {
+            skipped: res.skipped,
+            sessionsAnalyzed: res.sessionsAnalyzed,
+            messagesAnalyzed: res.messagesAnalyzed,
+            notesTouched: res.notesTouched,
+            summary: res.summary,
+          },
+          null,
+          2
+        );
       },
     });
   }

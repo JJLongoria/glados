@@ -12,9 +12,11 @@ import type {
   CronRun,
   CronScheduleType,
   GladosConfig,
+  GlobalSearchResponse,
   LocalModelDiscovery,
   McpServerConfig,
   McpServerStatus,
+  MemoryConsolidationStatus,
   OAuthFlowMethod,
   OAuthFlowState,
   PermissionMode,
@@ -23,6 +25,7 @@ import type {
   SkillDefinition,
   SkillsShListing,
   SkillSummary,
+  SystemTelemetry,
   ToolDescriptor,
   VaultGraph,
   VaultNote,
@@ -198,6 +201,36 @@ export const api = {
     }),
 
   reindexVault: () => requestJson<{ ok: boolean; count: number }>("/api/vault/reindex", { method: "POST" }),
+
+  getConsolidationStatus: () =>
+    requestJson<{ status: MemoryConsolidationStatus }>("/api/vault/consolidate/status"),
+
+  runMemoryConsolidation: (opts?: { hours?: number; force?: boolean }) =>
+    requestJson<{
+      status: MemoryConsolidationStatus;
+      summary: string;
+      notesTouched: string[];
+      messagesAnalyzed: number;
+      sessionsAnalyzed: number;
+      skipped: boolean;
+    }>("/api/vault/consolidate", {
+      method: "POST",
+      body: JSON.stringify(opts ?? {}),
+    }),
+
+  setNightlyConsolidation: (enabled: boolean, cronExpr?: string) =>
+    requestJson<{ status: MemoryConsolidationStatus }>("/api/vault/consolidate/schedule", {
+      method: "POST",
+      body: JSON.stringify({ enabled, cronExpr }),
+    }),
+
+  globalSearch: (query: string, limit = 6) =>
+    requestJson<GlobalSearchResponse>(
+      `/api/search?q=${encodeURIComponent(query)}&limit=${limit}`
+    ),
+
+  getSystemTelemetry: () =>
+    requestJson<{ telemetry: SystemTelemetry }>("/api/system/telemetry"),
 
   getVoiceStatus: () =>
     requestJson<{
