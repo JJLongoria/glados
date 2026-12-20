@@ -146,6 +146,17 @@ export const SubagentActivitySchema = z.object({
 });
 export type SubagentActivity = z.infer<typeof SubagentActivitySchema>;
 
+export const ChatAttachmentSchema = z.object({
+  id: z.string(),
+  name: z.string().min(1),
+  mimeType: z.string().min(1),
+  kind: z.enum(["image", "pdf", "text"]),
+  size: z.number(),
+  dataBase64: z.string().optional(),
+  textContent: z.string().optional(),
+});
+export type ChatAttachment = z.infer<typeof ChatAttachmentSchema>;
+
 export const ChatMessageSchema = z.object({
   id: z.string(),
   sessionId: z.string(),
@@ -324,6 +335,7 @@ export const ChannelConfigSchema = z.object({
   whatsappMode: z.enum(["baileys", "cloud_api"]).default("baileys"),
   whatsappAllowSelfChat: z.boolean().default(true),
   whatsappPhoneNumberId: z.string().default(""),
+  replyWithVoice: z.enum(["never", "on_voice", "always"]).default("on_voice"),
   discordRequireMentionInGuilds: z.boolean().default(true),
   teamsAppId: z.string().default(""),
   teamsTenantId: z.string().default(""),
@@ -425,7 +437,8 @@ export const ClientWsMessageSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("chat.send"),
     sessionId: z.string().min(1),
-    content: z.string().min(1),
+    content: z.string(),
+    attachments: z.array(ChatAttachmentSchema).optional(),
     modelOverride: z.string().optional(),
     agentOverride: z.string().optional(),
     permissionMode: PermissionModeSchema.optional(),

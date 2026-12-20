@@ -40,10 +40,32 @@ const KNOWN_HALLUCINATIONS = new Set([
   "thanks for watching.",
 ]);
 
+export function downsampleFloat32(
+  input: Float32Array,
+  inputSampleRate: number,
+  targetSampleRate = 16000
+): Float32Array {
+  if (inputSampleRate === targetSampleRate || input.length === 0) {
+    return input;
+  }
+  const ratio = inputSampleRate / targetSampleRate;
+  const outLen = Math.max(1, Math.round(input.length / ratio));
+  const out = new Float32Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const srcIdx = i * ratio;
+    const idx0 = Math.floor(srcIdx);
+    const idx1 = Math.min(input.length - 1, idx0 + 1);
+    const frac = srcIdx - idx0;
+    out[i] = input[idx0]! * (1 - frac) + input[idx1]! * frac;
+  }
+  return out;
+}
+
 export function pcm16ToFloat32(buffer: ArrayBuffer | Uint8Array): Float32Array {
   const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
-  // Skip standard 44-byte RIFF/WAVE header if present
+  // Skip standard 44-byte RIFF/WAVE header if present and respect its sample rate
   let offset = 0;
+  let sampleRate = 16000;
   if (
     bytes.byteLength > 44 &&
     bytes[0] === 0x52 &&
@@ -51,6 +73,8 @@ export function pcm16ToFloat32(buffer: ArrayBuffer | Uint8Array): Float32Array {
     bytes[2] === 0x46 &&
     bytes[3] === 0x46
   ) {
+    const hdr = new DataView(bytes.buffer, bytes.byteOffset, 44);
+    sampleRate = hdr.getUint32(24, true) || 16000;
     offset = 44;
   }
 
@@ -60,7 +84,7 @@ export function pcm16ToFloat32(buffer: ArrayBuffer | Uint8Array): Float32Array {
   for (let i = 0; i < sampleCount; i++) {
     out[i] = view.getInt16(i * 2, true) / 32768;
   }
-  return out;
+  return downsampleFloat32(out, sampleRate, 16000);
 }
 
 export function cleanWhisperTranscript(raw: string): string {
@@ -138,8 +162,67 @@ export class LocalWhisperStt {
     pcmBytes: ArrayBuffer | Uint8Array,
     language = "spanish"
   ): Promise<TranscribeResult> {
-    const start = Date.now();
     const audio = pcm16ToFloat32(pcmBytes);
+    return this.transcribeFloat32(audio, language);
+  }
+
+  /**
+   * Decodes OGG/Opus (Telegram / WhatsApp voice notes), WAV, or raw 16kHz PCM16
+   * and transcribes locally with Whisper.
+   */
+  async transcribeAudioBuffer(
+    rawBytes: ArrayBuffer | Uint8Array,
+    mimeType = "",
+    language = "spanish"
+  ): Promise<TranscribeResult> {
+    const bytes = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
+    const isOggMagic =
+      bytes.byteLength >= 4 &&
+      bytes[0] === 0x4f &&
+      bytes[1] === 0x67 &&
+      bytes[2] === 0x67 &&
+      bytes[3] === 0x53;
+    const isOggMime = /ogg|opus/i.test(mimeType);
+
+    if (isOggMagic || isOggMime) {
+      const { OggOpusDecoder } = await import("ogg-opus-decoder");
+      const decoder = new OggOpusDecoder();
+      await decoder.ready;
+      try {
+        const decoded = await decoder.decodeFile(bytes);
+        const channels = decoded.channelData;
+        if (!channels || channels.length === 0 || !channels[0]) {
+          return { text: "", durationMs: 0, model: this.modelId, audioSeconds: 0 };
+        }
+        let mono: Float32Array;
+        if (channels.length === 1) {
+          mono = channels[0];
+        } else {
+          const len = channels[0].length;
+          mono = new Float32Array(len);
+          for (let i = 0; i < len; i++) {
+            let sum = 0;
+            for (let ch = 0; ch < channels.length; ch++) {
+              sum += channels[ch]![i] ?? 0;
+            }
+            mono[i] = sum / channels.length;
+          }
+        }
+        const audio16k = downsampleFloat32(mono, decoded.sampleRate || 48000, 16000);
+        return this.transcribeFloat32(audio16k, language);
+      } finally {
+        decoder.free();
+      }
+    }
+
+    return this.transcribePcm16(bytes, language);
+  }
+
+  async transcribeFloat32(
+    audio: Float32Array,
+    language = "spanish"
+  ): Promise<TranscribeResult> {
+    const start = Date.now();
     const audioSeconds = Number((audio.length / 16000).toFixed(2));
 
     if (audio.length < 2400) {

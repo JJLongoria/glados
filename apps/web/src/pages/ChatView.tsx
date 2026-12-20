@@ -7,11 +7,14 @@ import {
   ChevronDown,
   ChevronRight,
   Cpu,
+  FileText,
   GitBranch,
+  Image as ImageIcon,
   Loader2,
   Mic,
   MicOff,
   Monitor,
+  Paperclip,
   Plus,
   Send,
   Shield,
@@ -26,6 +29,7 @@ import {
 } from "lucide-react";
 import type {
   AgentDefinition,
+  ChatAttachment,
   ChatMessage,
   ChatSession,
   DesktopMode,
@@ -163,6 +167,10 @@ export function ChatView({
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
+  const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
+  const [uploadingAttachment, setUploadingAttachment] = useState(false);
+  const [isDragOver, setIsDragOver] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const [selectedAgent, setSelectedAgent] = useState<string>("glados");
   const [modelOverride, setModelOverride] = useState<string>("");
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(config.permissionMode);
@@ -413,27 +421,57 @@ export function ChatView({
     }
   };
 
+  const addFilesAsAttachments = async (files: FileList | File[]) => {
+    const list = Array.from(files).slice(0, 5);
+    if (list.length === 0) return;
+    setUploadingAttachment(true);
+    setStreamError(null);
+    try {
+      const uploaded: ChatAttachment[] = [];
+      for (const file of list) {
+        const att = await api.uploadChatAttachment(file);
+        uploaded.push(att);
+      }
+      setAttachments((prev) => [...prev, ...uploaded].slice(0, 6));
+    } catch (err) {
+      setStreamError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUploadingAttachment(false);
+    }
+  };
+
   const dispatchMessage = (rawText: string) => {
     const trimmed = rawText.trim();
-    if (!trimmed || !activeSessionId || isStreaming || !wsConnected) return;
+    if ((!trimmed && attachments.length === 0) || !activeSessionId || isStreaming || !wsConnected) {
+      return;
+    }
 
     voice.stopSpeaking();
+
+    const currentAttachments = [...attachments];
+    const badges =
+      currentAttachments.length > 0
+        ? `${currentAttachments.map((a) => `[Adjunto: ${a.name}]`).join(" ")}\n`
+        : "";
+    const displayContent = `${badges}${trimmed}`.trim() || "[Adjuntos]";
 
     const optimisticUserMsg: ChatMessage = {
       id: `local-${Date.now()}`,
       sessionId: activeSessionId,
       role: "user",
-      content: trimmed,
+      content: displayContent,
       createdAt: new Date().toISOString(),
     };
     setMessages((prev) => [...prev, optimisticUserMsg]);
     setInput("");
+    setAttachments([]);
     setStreamError(null);
 
     sendWs({
       type: "chat.send",
       sessionId: activeSessionId,
       content: trimmed,
+      attachments: currentAttachments.length > 0 ? currentAttachments : undefined,
       agentOverride: selectedAgent !== "glados" ? selectedAgent : undefined,
       modelOverride: modelOverride || undefined,
       permissionMode,
@@ -932,8 +970,24 @@ export function ChatView({
           <div ref={bottomRef} />
         </div>
 
-        {/* Input Composer */}
-        <div className="p-4 border-t border-[#252e40] bg-[#0e121a] space-y-2">
+        {/* Input Composer (supports drag-and-drop & Ctrl+V image/PDF attachments) */}
+        <div
+          onDragOver={(e) => {
+            e.preventDefault();
+            setIsDragOver(true);
+          }}
+          onDragLeave={() => setIsDragOver(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setIsDragOver(false);
+            if (e.dataTransfer.files?.length) {
+              void addFilesAsAttachments(e.dataTransfer.files);
+            }
+          }}
+          className={`p-4 border-t bg-[#0e121a] space-y-2 transition ${
+            isDragOver ? "border-[#00c8ff] bg-cyan-950/20" : "border-[#252e40]"
+          }`}
+        >
           {(voice.listening || voice.transcribing || voice.voiceError || killNotice || desktopMode !== "off") && (
             <div className="max-w-4xl mx-auto flex items-center justify-between text-[11px] px-1">
               <div className="flex items-center gap-3">
@@ -960,7 +1014,53 @@ export function ChatView({
             </div>
           )}
 
-          <div className="max-w-4xl mx-auto flex items-end gap-2.5">
+          {attachments.length > 0 && (
+            <div className="max-w-4xl mx-auto flex flex-wrap gap-2">
+              {attachments.map((att) => (
+                <div
+                  key={att.id}
+                  className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-[#151a25] border border-[#2c364d] text-xs text-slate-200"
+                >
+                  {att.kind === "image" && att.dataBase64 ? (
+                    <img
+                      src={`data:${att.mimeType};base64,${att.dataBase64}`}
+                      alt={att.name}
+                      className="w-6 h-6 rounded object-cover"
+                    />
+                  ) : att.kind === "image" ? (
+                    <ImageIcon className="w-3.5 h-3.5 text-[#00c8ff]" />
+                  ) : (
+                    <FileText className="w-3.5 h-3.5 text-[#ff8c1a]" />
+                  )}
+                  <span className="max-w-44 truncate font-mono text-[11px]">{att.name}</span>
+                  <button
+                    type="button"
+                    onClick={() => setAttachments((prev) => prev.filter((x) => x.id !== att.id))}
+                    className="text-slate-400 hover:text-red-300 cursor-pointer"
+                    title="Quitar adjunto"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            accept="image/*,.pdf,.txt,.md,.json,.csv,.ts,.tsx,.js,.py,.log"
+            className="hidden"
+            onChange={(e) => {
+              if (e.target.files?.length) {
+                void addFilesAsAttachments(e.target.files);
+                e.target.value = "";
+              }
+            }}
+          />
+
+          <div className="max-w-4xl mx-auto flex items-end gap-2">
             <button
               type="button"
               disabled={!voice.sttSupported || voice.transcribing || isStreaming || !wsConnected}
@@ -991,10 +1091,37 @@ export function ChatView({
               )}
             </button>
 
+            <button
+              type="button"
+              disabled={uploadingAttachment || isStreaming || !wsConnected}
+              onClick={() => fileInputRef.current?.click()}
+              title="Adjuntar imagen, PDF o texto (o arrastra / pega con Ctrl+V)"
+              className="h-11 w-11 shrink-0 rounded-xl border bg-[#151a25] border-[#252e40] hover:border-[#ff8c1a] text-slate-200 flex items-center justify-center transition disabled:opacity-40 cursor-pointer"
+            >
+              {uploadingAttachment ? (
+                <Loader2 className="w-4 h-4 animate-spin text-[#00c8ff]" />
+              ) : (
+                <Paperclip className="w-4 h-4" />
+              )}
+            </button>
+
             <textarea
               rows={2}
               value={voice.listening && voice.interimTranscript ? voice.interimTranscript : input}
               onChange={(e) => setInput(e.target.value)}
+              onPaste={(e) => {
+                const files: File[] = [];
+                for (const item of Array.from(e.clipboardData?.items ?? [])) {
+                  if (item.kind === "file") {
+                    const f = item.getAsFile();
+                    if (f) files.push(f);
+                  }
+                }
+                if (files.length > 0) {
+                  e.preventDefault();
+                  void addFilesAsAttachments(files);
+                }
+              }}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey) {
                   e.preventDefault();
@@ -1003,7 +1130,7 @@ export function ChatView({
               }}
               placeholder={
                 wsConnected
-                  ? "Escribe o pulsa el micrófono para hablar con GLaDOS (usa @coder o activa Escritorio arriba)…"
+                  ? "Escribe, pega una captura (Ctrl+V), arrastra un PDF/imagen o pulsa el micro…"
                   : "Reconectando con el daemon GLaDOS…"
               }
               className="flex-1 resize-none rounded-xl bg-[#151a25] border border-[#252e40] focus:border-[#ff8c1a] px-4 py-3 text-sm text-white placeholder-slate-500 focus:outline-none"
@@ -1020,7 +1147,7 @@ export function ChatView({
             ) : (
               <button
                 type="button"
-                disabled={!input.trim() || !wsConnected}
+                disabled={(!input.trim() && attachments.length === 0) || !wsConnected}
                 onClick={handleSend}
                 className="h-11 px-4 rounded-xl bg-[#ff8c1a] hover:bg-[#ff9c38] text-[#0b0d11] text-sm font-semibold flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
               >

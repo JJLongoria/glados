@@ -47,7 +47,12 @@ interface BaileysSocketLike {
   ev: {
     on: (event: string, listener: (...args: unknown[]) => void) => void;
   };
-  sendMessage: (jid: string, content: { text: string }) => Promise<{ key?: { id?: string } } | undefined>;
+  sendMessage: (
+    jid: string,
+    content:
+      | { text: string }
+      | { audio: Buffer; mimetype: string; ptt?: boolean }
+  ) => Promise<{ key?: { id?: string } } | undefined>;
   end?: (err?: Error) => void;
 }
 
@@ -261,6 +266,7 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
               conversation?: string;
               extendedTextMessage?: { text?: string };
               imageMessage?: { caption?: string };
+              audioMessage?: { mimetype?: string; ptt?: boolean; seconds?: number };
             };
           }>;
         };
@@ -277,14 +283,6 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
           if (!remoteJid || remoteJid === "status@broadcast") continue;
           if (msgId && this.sentMessageIds.has(msgId)) continue;
 
-          const text = (
-            msg.message?.conversation ??
-            msg.message?.extendedTextMessage?.text ??
-            msg.message?.imageMessage?.caption ??
-            ""
-          ).trim();
-          if (!text) continue;
-
           const cleanRemoteJid = stripJidDevice(remoteJid);
           const remoteKey = extractPhoneFromJid(cleanRemoteJid);
           const altKey = msg.key?.remoteJidAlt ? extractPhoneFromJid(msg.key.remoteJidAlt) : "";
@@ -300,18 +298,66 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
 
           // Preserve @lid suffix for modern WhatsApp privacy JIDs so sendMessage never sends @s.whatsapp.net for a LID
           const peerId = cleanRemoteJid.endsWith("@lid") ? cleanRemoteJid : remoteKey;
+          const peerName = isSelfChat ? "Yo (Auto-chat)" : msg.pushName || `+${remoteKey}`;
 
-          void this.ctx.onInbound({
-            channelId: "whatsapp",
-            peerId,
-            peerName: isSelfChat ? "Yo (Auto-chat)" : msg.pushName || `+${remoteKey}`,
-            replyTargetId: cleanRemoteJid,
-            text,
-            isSelfChat,
-            reply: async (replyText) => {
-              await this.sendMessage(cleanRemoteJid, replyText);
-            },
-          });
+          const rawText = (
+            msg.message?.conversation ??
+            msg.message?.extendedTextMessage?.text ??
+            msg.message?.imageMessage?.caption ??
+            ""
+          ).trim();
+
+          if (rawText) {
+            void this.ctx.onInbound({
+              channelId: "whatsapp",
+              peerId,
+              peerName,
+              replyTargetId: cleanRemoteJid,
+              text: rawText,
+              isSelfChat,
+              reply: async (replyText) => {
+                await this.sendMessage(cleanRemoteJid, replyText);
+              },
+              replyAudio: async (mp3Buffer) => {
+                await this.sendAudio(cleanRemoteJid, mp3Buffer);
+              },
+            });
+            continue;
+          }
+
+          // Voice note / audio message -> download via Baileys & transcribe locally with Whisper
+          if (msg.message?.audioMessage && this.ctx.transcribeAudio) {
+            const mime = msg.message.audioMessage.mimetype || "audio/ogg; codecs=opus";
+            void (async () => {
+              try {
+                const buf = (await baileys.downloadMediaMessage(
+                  msg as never,
+                  "buffer",
+                  {}
+                )) as Buffer;
+                if (!buf || buf.length === 0) return;
+                const transcript = await this.ctx.transcribeAudio!(new Uint8Array(buf), mime);
+                if (!transcript.trim()) return;
+                await this.ctx.onInbound({
+                  channelId: "whatsapp",
+                  peerId,
+                  peerName,
+                  replyTargetId: cleanRemoteJid,
+                  text: transcript.trim(),
+                  isSelfChat,
+                  isVoiceMessage: true,
+                  reply: async (replyText) => {
+                    await this.sendMessage(cleanRemoteJid, replyText);
+                  },
+                  replyAudio: async (mp3Buffer) => {
+                    await this.sendAudio(cleanRemoteJid, mp3Buffer);
+                  },
+                });
+              } catch {
+                // Ignore failed media download cleanly
+              }
+            })();
+          }
         }
       });
     } catch (err) {
@@ -463,6 +509,18 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
       const sent = await this.sock.sendMessage(jid, { text: chunk });
       this.rememberSentId(sent?.key?.id);
     }
+  }
+
+  async sendAudio(targetId: string, mp3Buffer: Buffer): Promise<void> {
+    if (!this.sock || this.state.state !== "connected") return;
+    const jid = normalizeWhatsAppJid(targetId || sockUserJid(this.sock.user?.id));
+    if (!jid) return;
+    const sent = await this.sock.sendMessage(jid, {
+      audio: mp3Buffer,
+      mimetype: "audio/mpeg",
+      ptt: false,
+    });
+    this.rememberSentId(sent?.key?.id);
   }
 }
 

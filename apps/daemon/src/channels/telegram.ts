@@ -15,6 +15,16 @@ interface TelegramUpdate {
     message_id: number;
     text?: string;
     caption?: string;
+    voice?: {
+      file_id: string;
+      mime_type?: string;
+      duration?: number;
+    };
+    audio?: {
+      file_id: string;
+      mime_type?: string;
+      duration?: number;
+    };
     from?: {
       id: number;
       is_bot?: boolean;
@@ -188,8 +198,6 @@ export class TelegramChannelAdapter implements ChannelAdapter {
           this.offset = Math.max(this.offset, upd.update_id + 1);
           const msg = upd.message;
           if (!msg || msg.from?.is_bot) continue;
-          const text = (msg.text ?? msg.caption ?? "").trim();
-          if (!text) continue;
 
           const chatId = String(msg.chat.id);
           const peerName =
@@ -198,6 +206,43 @@ export class TelegramChannelAdapter implements ChannelAdapter {
               : [msg.from?.first_name, msg.from?.last_name].filter(Boolean).join(" ") ||
                 msg.chat.title ||
                 chatId;
+
+          let text = (msg.text ?? msg.caption ?? "").trim();
+          let isVoiceMessage = false;
+
+          // Transcribe incoming voice notes locally with Whisper
+          const audioAttachment = msg.voice ?? msg.audio;
+          if (!text && audioAttachment?.file_id && this.ctx.transcribeAudio) {
+            void this.apiCall(token, "sendChatAction", { chat_id: chatId, action: "typing" }).catch(
+              () => {}
+            );
+            try {
+              const fileInfo = await this.apiCall<{ file_path?: string }>(token, "getFile", {
+                file_id: audioAttachment.file_id,
+              });
+              if (fileInfo.file_path) {
+                const fileRes = await fetch(
+                  `https://api.telegram.org/file/bot${token}/${fileInfo.file_path}`,
+                  { signal: AbortSignal.timeout(20_000) }
+                );
+                if (fileRes.ok) {
+                  const audioBytes = new Uint8Array(await fileRes.arrayBuffer());
+                  const transcript = await this.ctx.transcribeAudio(
+                    audioBytes,
+                    audioAttachment.mime_type || "audio/ogg"
+                  );
+                  if (transcript.trim()) {
+                    text = transcript.trim();
+                    isVoiceMessage = true;
+                  }
+                }
+              }
+            } catch {
+              // Ignore failed voice note download/decode cleanly
+            }
+          }
+
+          if (!text) continue;
 
           // Handle one-click QR deep-link auto-pairing: /start pair_<secret>
           if (this.activePairingCode) {
@@ -233,8 +278,12 @@ export class TelegramChannelAdapter implements ChannelAdapter {
             peerName,
             replyTargetId: chatId,
             text,
+            isVoiceMessage,
             reply: async (replyText) => {
               await this.sendMessage(chatId, replyText);
+            },
+            replyAudio: async (mp3Buffer) => {
+              await this.sendAudio(chatId, mp3Buffer);
             },
           });
         }
@@ -276,6 +325,32 @@ export class TelegramChannelAdapter implements ChannelAdapter {
         chat_id: chatId,
         text: chunk,
       });
+    }
+  }
+
+  async sendAudio(targetId: string, mp3Buffer: Buffer): Promise<void> {
+    const token = this.getToken();
+    const chatId = targetId.trim();
+    if (!chatId) return;
+
+    const form = new FormData();
+    form.append("chat_id", chatId);
+    form.append("title", "GLaDOS");
+    form.append("performer", "Aperture Science");
+    form.append(
+      "audio",
+      new Blob([new Uint8Array(mp3Buffer)], { type: "audio/mpeg" }),
+      "glados-reply.mp3"
+    );
+
+    const res = await fetch(`https://api.telegram.org/bot${token}/sendAudio`, {
+      method: "POST",
+      body: form,
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      throw new Error(`Telegram sendAudio failed (${res.status}): ${errText.slice(0, 180)}`);
     }
   }
 }

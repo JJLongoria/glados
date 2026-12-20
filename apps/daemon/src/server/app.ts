@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import crypto from "node:crypto";
 import path from "node:path";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
@@ -6,6 +7,7 @@ import { z } from "zod";
 import {
   AgentDefinitionSchema,
   ChannelIdSchema,
+  type ChatAttachment,
   CronScheduleTypeSchema,
   McpServerConfigSchema,
   OAuthFlowMethodSchema,
@@ -184,6 +186,12 @@ const NeuralTtsSpeakSchema = z.object({
   voice: z.string().optional(),
   rate: z.number().min(0.5).max(2).optional(),
   pitch: z.number().min(0.4).max(2).optional(),
+});
+
+const AttachmentUploadSchema = z.object({
+  name: z.string().min(1).max(200),
+  mimeType: z.string().default("application/octet-stream"),
+  dataBase64: z.string().min(1),
 });
 
 export function createHonoApp(deps: AppDependencies): Hono {
@@ -514,6 +522,76 @@ export function createHonoApp(deps: AppDependencies): Hono {
         "Cache-Control": "no-store",
       },
     });
+  });
+
+  // --------------------------------------------------------------------------
+  // Multimodal Chat Attachments (Images, PDFs via unpdf, Text/Code files)
+  // --------------------------------------------------------------------------
+
+  app.post("/api/chat/attachments", async (c) => {
+    const body = AttachmentUploadSchema.parse(await c.req.json());
+    const cleanBase64 = body.dataBase64.replace(/^data:[^;]+;base64,/, "").trim();
+    const buffer = Buffer.from(cleanBase64, "base64");
+    if (buffer.byteLength === 0) {
+      return c.json({ error: "Archivo adjunto vacío." }, 400);
+    }
+    if (buffer.byteLength > 12 * 1024 * 1024) {
+      return c.json({ error: "Archivo demasiado grande (máximo 12 MB)." }, 413);
+    }
+
+    const lowerName = body.name.toLowerCase();
+    const mime = body.mimeType.toLowerCase();
+
+    if (mime.startsWith("image/") || /\.(png|jpe?g|webp|gif)$/.test(lowerName)) {
+      const resolvedMime = mime.startsWith("image/")
+        ? mime
+        : lowerName.endsWith(".png")
+          ? "image/png"
+          : lowerName.endsWith(".webp")
+            ? "image/webp"
+            : "image/jpeg";
+      const attachment: ChatAttachment = {
+        id: crypto.randomUUID(),
+        name: body.name,
+        mimeType: resolvedMime,
+        kind: "image",
+        size: buffer.byteLength,
+        dataBase64: cleanBase64,
+      };
+      return c.json({ attachment });
+    }
+
+    if (mime === "application/pdf" || lowerName.endsWith(".pdf")) {
+      const { extractText } = await import("unpdf");
+      const extracted = await extractText(new Uint8Array(buffer), { mergePages: true });
+      const rawText = Array.isArray(extracted.text)
+        ? extracted.text.join("\n\n")
+        : String(extracted.text ?? "");
+      const clipped = rawText.trim().slice(0, 36_000);
+      const attachment: ChatAttachment = {
+        id: crypto.randomUUID(),
+        name: body.name,
+        mimeType: "application/pdf",
+        kind: "pdf",
+        size: buffer.byteLength,
+        textContent:
+          clipped ||
+          `[PDF "${body.name}" (${extracted.totalPages ?? 0} páginas) sin texto extraíble; puede ser un PDF escaneado como imagen]`,
+      };
+      return c.json({ attachment, totalPages: extracted.totalPages ?? 0 });
+    }
+
+    // Text / Markdown / JSON / CSV / Source code
+    const textContent = buffer.toString("utf8").slice(0, 36_000);
+    const attachment: ChatAttachment = {
+      id: crypto.randomUUID(),
+      name: body.name,
+      mimeType: mime || "text/plain",
+      kind: "text",
+      size: buffer.byteLength,
+      textContent,
+    };
+    return c.json({ attachment });
   });
 
   // --------------------------------------------------------------------------

@@ -11,6 +11,8 @@ import {
 import type { SecretsStore } from "../config/secrets.js";
 import type { GladosDatabase } from "../db/database.js";
 import type { ReactEngine } from "../engine/react-loop.js";
+import type { LocalWhisperStt } from "../voice/stt.js";
+import type { NeuralTtsService } from "../voice/tts.js";
 import type { ChannelAdapter, InboundChannelMessage } from "./types.js";
 import { TelegramChannelAdapter } from "./telegram.js";
 import { DiscordChannelAdapter } from "./discord.js";
@@ -55,6 +57,8 @@ export class ChannelManager {
   private readonly peerSessions = new Map<string, string>();
   private readonly recentActivity: ChannelActivity[] = [];
   private readonly turnExecutor: ChannelTurnExecutor;
+  private readonly stt?: LocalWhisperStt;
+  private readonly tts?: NeuralTtsService;
 
   constructor(
     private readonly configFile: string,
@@ -64,8 +68,12 @@ export class ChannelManager {
     options?: {
       reactEngine?: ReactEngine;
       customExecutor?: ChannelTurnExecutor;
+      stt?: LocalWhisperStt;
+      tts?: NeuralTtsService;
     }
   ) {
+    this.stt = options?.stt;
+    this.tts = options?.tts;
     for (const id of CHANNEL_IDS) {
       this.configs.set(id, ChannelConfigSchema.parse({ id }));
     }
@@ -97,6 +105,12 @@ export class ChannelManager {
       getConfig: () => this.getConfig(id),
       getSecret: (key: string) => this.secrets.get(this.secretKey(id, key)),
       onInbound: (msg: InboundChannelMessage) => this.handleInbound(msg),
+      transcribeAudio: this.stt
+        ? async (bytes: Uint8Array, mimeType?: string) => {
+            const res = await this.stt!.transcribeAudioBuffer(bytes, mimeType, "spanish");
+            return res.text;
+          }
+        : undefined,
       onPairingAuthorized: async (peerId: string, peerName: string, replyTargetId: string) => {
         const current = this.getConfig(id);
         const nextPeers = [...new Set([...current.allowedPeers, peerId.trim()])];
@@ -410,7 +424,7 @@ export class ChannelManager {
       peerId: msg.peerId,
       peerName: msg.peerName,
       direction: "in",
-      preview: msg.text.slice(0, 140),
+      preview: `${msg.isVoiceMessage ? "🎤 " : ""}${msg.text}`.slice(0, 140),
     });
 
     // Save defaultNotifyTarget automatically if empty so Cron notifications know where to reach you
@@ -447,6 +461,20 @@ export class ChannelManager {
       });
       const finalReply = replyText.trim() || "(Sin respuesta textual)";
       await msg.reply(finalReply);
+
+      // Optional Neural TTS voice reply (default: reply with voice when user sent a voice note)
+      const wantsVoiceReply =
+        config.replyWithVoice === "always" ||
+        (config.replyWithVoice === "on_voice" && Boolean(msg.isVoiceMessage));
+      if (wantsVoiceReply && msg.replyAudio && this.tts) {
+        try {
+          const mp3 = await this.tts.synthesize({ text: finalReply });
+          await msg.replyAudio(mp3);
+        } catch {
+          // Text reply already succeeded; ignore transient audio upload error
+        }
+      }
+
       this.pushActivity({
         channelId: msg.channelId,
         peerId: msg.peerId,

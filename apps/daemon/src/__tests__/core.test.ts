@@ -27,7 +27,7 @@ import {
   serializePromptForCli,
 } from "../models/cli-language-model.js";
 import { translateHotkeyToSendKeys } from "../tools/desktop.js";
-import { cleanWhisperTranscript, pcm16ToFloat32 } from "../voice/stt.js";
+import { cleanWhisperTranscript, downsampleFloat32, pcm16ToFloat32 } from "../voice/stt.js";
 import { formatEdgePitch, formatEdgeRate, NeuralTtsService, sanitizeTextForTts } from "../voice/tts.js";
 import { SkillsRegistry } from "../skills/loader.js";
 import { parseSkillsShSpec } from "../skills/skills-sh.js";
@@ -895,6 +895,89 @@ await server.connect(transport);
     expect(channels.isPeerAuthorized(channels.getConfig("whatsapp"), "34600999999", false)).toBe(false);
     expect(normalizeWhatsAppJid("+34 600-112-233")).toBe("34600112233@s.whatsapp.net");
     expect(splitTextChunks("word ".repeat(30), 40).every((c) => c.length <= 40)).toBe(true);
+
+    // Phase 7: Downsample 48kHz -> 16kHz + /api/chat/attachments + voice note reply behavior
+    const samples48k = new Float32Array(480);
+    expect(downsampleFloat32(samples48k, 48000, 16000).length).toBe(160);
+
+    const mockTts = {
+      listVoices: () => [],
+      synthesize: async () => Buffer.from("FAKE_MP3_BYTES"),
+    } as unknown as NeuralTtsService;
+
+    const voiceChannels = new ChannelManager(
+      paths.channelsConfigFile,
+      paths.channelsDir,
+      secrets,
+      db,
+      {
+        customExecutor: async ({ text }) => `Respuesta a: ${text}`,
+        tts: mockTts,
+      }
+    );
+
+    const audioSent: Buffer[] = [];
+    await voiceChannels.handleInbound({
+      channelId: "telegram",
+      peerId: "99887766",
+      peerName: "@kanko",
+      replyTargetId: "99887766",
+      text: "Hola desde audio",
+      isVoiceMessage: true,
+      reply: async () => {},
+      replyAudio: async (buf) => {
+        audioSent.push(buf);
+      },
+    });
+    expect(audioSent).toHaveLength(1);
+    expect(audioSent[0]?.toString("utf8")).toBe("FAKE_MP3_BYTES");
+
+    // Verify /api/chat/attachments parses images and text documents
+    const oauthManager = new OAuthManager(secrets);
+    const configStore = new ConfigStore(paths, secrets, oauthManager);
+    vault = new VaultService(configStore.get().vaultPath, db);
+    const modelResolver = new ModelResolver(configStore, secrets, oauthManager);
+    const registry = new AgentRegistry(paths.agentsDir, vault, configStore);
+    const hitl = new HitlGate();
+    const catalog = new ToolCatalog(vault, registry, hitl);
+    const app = createHonoApp({
+      configStore,
+      secrets,
+      oauthManager,
+      database: db,
+      vault,
+      modelResolver,
+      agentRegistry: registry,
+      toolCatalog: catalog,
+      hitlGate: hitl,
+    });
+
+    const imgRes = await app.request("/api/chat/attachments", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "captura.png",
+        mimeType: "image/png",
+        dataBase64: Buffer.from("PNGDATA").toString("base64"),
+      }),
+    });
+    expect(imgRes.status).toBe(200);
+    const imgBody = (await imgRes.json()) as { attachment: { kind: string; name: string } };
+    expect(imgBody.attachment.kind).toBe("image");
+
+    const txtRes = await app.request("/api/chat/attachments", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "notas.txt",
+        mimeType: "text/plain",
+        dataBase64: Buffer.from("Contenido importante de Aperture").toString("base64"),
+      }),
+    });
+    expect(txtRes.status).toBe(200);
+    const txtBody = (await txtRes.json()) as { attachment: { kind: string; textContent: string } };
+    expect(txtBody.attachment.kind).toBe("text");
+    expect(txtBody.attachment.textContent).toContain("Aperture");
   });
 });
 

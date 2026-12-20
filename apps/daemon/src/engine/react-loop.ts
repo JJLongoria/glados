@@ -3,6 +3,7 @@ import fs from "node:fs";
 import { jsonSchema, streamText, tool, type CoreMessage, type ToolSet } from "ai";
 import type {
   AgentDefinition,
+  ChatAttachment,
   ChatMessage,
   DesktopMode,
   McpServerStatus,
@@ -35,6 +36,7 @@ const MICROCOMPACT_TRIGGER_MESSAGES = 18;
 export interface RunChatParams {
   sessionId: string;
   userContent: string;
+  attachments?: ChatAttachment[];
   modelOverride?: string;
   agentOverride?: string;
   permissionMode?: PermissionMode;
@@ -227,8 +229,13 @@ export class ReactEngine {
       throw new Error(`Session not found: ${params.sessionId}`);
     }
 
+    const attachments = params.attachments ?? [];
+    const effectiveUserText =
+      params.userContent.trim() ||
+      (attachments.length > 0 ? "Analiza los archivos adjuntos." : "");
+
     const { agent, cleanedMessage: agentCleaned } = this.resolveTargetAgent(
-      params.userContent,
+      effectiveUserText,
       params.agentOverride ?? (session.agentName !== "glados" ? session.agentName : undefined)
     );
 
@@ -245,17 +252,23 @@ export class ReactEngine {
       }
     }
 
+    const attachmentBadges =
+      attachments.length > 0
+        ? `${attachments.map((a) => `[Adjunto: ${a.name}]`).join(" ")}\n`
+        : "";
+    const persistedContent = `${attachmentBadges}${params.userContent.trim()}`.trim() || "[Adjuntos]";
+
     // Persist user message first
     this.database.appendMessage({
       sessionId: params.sessionId,
       role: "user",
-      content: params.userContent,
+      content: persistedContent,
     });
 
     // Auto-title brand new sessions from the first user prompt
     const history = this.database.getMessages(params.sessionId);
     if (history.length === 1 && session.title === "Nueva prueba") {
-      const autoTitle = params.userContent.replace(/\s+/g, " ").trim().slice(0, 56);
+      const autoTitle = persistedContent.replace(/\s+/g, " ").trim().slice(0, 56);
       if (autoTitle) {
         this.database.updateSession(params.sessionId, { title: autoTitle });
       }
@@ -279,10 +292,39 @@ export class ReactEngine {
       model: effectiveModelId,
     });
 
-    const coreMessages: CoreMessage[] = history.slice(-24).map((m, idx, arr) => ({
-      role: m.role,
-      content: idx === arr.length - 1 && m.role === "user" ? cleanedMessage : m.content,
-    }));
+    // Build multimodal content for the latest user turn if attachments are present
+    const docSections: string[] = [];
+    const imageParts: Array<{ type: "image"; image: Buffer; mimeType: string }> = [];
+    for (const att of attachments) {
+      if (att.kind === "image" && att.dataBase64) {
+        imageParts.push({
+          type: "image",
+          image: Buffer.from(att.dataBase64, "base64"),
+          mimeType: att.mimeType,
+        });
+      } else if ((att.kind === "pdf" || att.kind === "text") && att.textContent) {
+        docSections.push(
+          `--- Archivo adjunto (${att.kind.toUpperCase()}): ${att.name} ---\n${att.textContent}`
+        );
+      }
+    }
+    const finalUserText =
+      docSections.length > 0
+        ? `${cleanedMessage}\n\n${docSections.join("\n\n")}`
+        : cleanedMessage;
+
+    const coreMessages: CoreMessage[] = history.slice(-24).map((m, idx, arr) => {
+      if (idx === arr.length - 1 && m.role === "user") {
+        if (imageParts.length > 0) {
+          return {
+            role: "user",
+            content: [{ type: "text", text: finalUserText }, ...imageParts],
+          };
+        }
+        return { role: "user", content: finalUserText };
+      }
+      return { role: m.role, content: m.content };
+    });
 
     const toolCallsLog: ToolCallRecord[] = [];
     const subagentsLog: SubagentActivity[] = [];

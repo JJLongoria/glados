@@ -99,6 +99,7 @@ export function ChannelsView({ config, providers, agents }: ChannelsViewProps) {
   const [whatsappMode, setWhatsappMode] = useState<"baileys" | "cloud_api">("baileys");
   const [whatsappAllowSelfChat, setWhatsappAllowSelfChat] = useState(true);
   const [whatsappPhoneNumberId, setWhatsappPhoneNumberId] = useState("");
+  const [replyWithVoice, setReplyWithVoice] = useState<"never" | "on_voice" | "always">("on_voice");
   const [discordRequireMention, setDiscordRequireMention] = useState(true);
   const [teamsAppId, setTeamsAppId] = useState("");
   const [teamsTenantId, setTeamsTenantId] = useState("");
@@ -137,6 +138,7 @@ export function ChannelsView({ config, providers, agents }: ChannelsViewProps) {
     setWhatsappMode(c.whatsappMode);
     setWhatsappAllowSelfChat(c.whatsappAllowSelfChat);
     setWhatsappPhoneNumberId(c.whatsappPhoneNumberId);
+    setReplyWithVoice(c.replyWithVoice ?? "on_voice");
     setDiscordRequireMention(c.discordRequireMentionInGuilds);
     setTeamsAppId(c.teamsAppId);
     setTeamsTenantId(c.teamsTenantId);
@@ -216,6 +218,7 @@ export function ChannelsView({ config, providers, agents }: ChannelsViewProps) {
           whatsappMode,
           whatsappAllowSelfChat,
           whatsappPhoneNumberId: whatsappPhoneNumberId.trim(),
+          replyWithVoice,
           discordRequireMentionInGuilds: discordRequireMention,
           teamsAppId: teamsAppId.trim(),
           teamsTenantId: teamsTenantId.trim(),
@@ -778,6 +781,23 @@ export function ChannelsView({ config, providers, agents }: ChannelsViewProps) {
                     <Bell className="w-3.5 h-3.5 text-[#00c8ff]" />
                     Reenviar avisos de Rutinas (Cron) a este canal
                   </label>
+
+                  {(selectedId === "telegram" || selectedId === "whatsapp") && (
+                    <label className="flex items-center gap-2">
+                      <span className="text-slate-400">Responder con audio (Neural TTS):</span>
+                      <select
+                        value={replyWithVoice}
+                        onChange={(e) =>
+                          setReplyWithVoice(e.target.value as "never" | "on_voice" | "always")
+                        }
+                        className="px-2 py-1 rounded-md bg-[#090b10] border border-[#252e40] text-xs text-white focus:outline-none"
+                      >
+                        <option value="on_voice">Si envío nota de voz</option>
+                        <option value="always">Siempre</option>
+                        <option value="never">Solo texto</option>
+                      </select>
+                    </label>
+                  )}
 
                   <label className="flex items-center gap-2 text-amber-200/90 cursor-pointer">
                     <input

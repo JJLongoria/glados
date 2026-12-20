@@ -4,6 +4,7 @@ import type {
   ChannelConfig,
   ChannelId,
   ChannelPublicStatus,
+  ChatAttachment,
   ChatMessage,
   ChatSession,
   CliStatus,
@@ -461,6 +462,24 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ targetId, text }),
     }),
+
+  uploadChatAttachment: async (file: File): Promise<ChatAttachment> => {
+    const dataBase64 = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result ?? ""));
+      reader.onerror = () => reject(new Error(`No se pudo leer ${file.name}`));
+      reader.readAsDataURL(file);
+    });
+    const res = await requestJson<{ attachment: ChatAttachment }>("/api/chat/attachments", {
+      method: "POST",
+      body: JSON.stringify({
+        name: file.name || "adjunto.png",
+        mimeType: file.type || "application/octet-stream",
+        dataBase64,
+      }),
+    });
+    return res.attachment;
+  },
 
   transcribeAudio: async (pcm16: Int16Array, lang = "spanish") => {
     const body = pcm16.buffer.slice(

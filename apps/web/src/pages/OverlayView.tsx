@@ -3,11 +3,13 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
   ExternalLink,
+  FileText,
   Loader2,
   Mic,
   MicOff,
   Minimize2,
   Monitor,
+  Paperclip,
   Send,
   ShieldAlert,
   Square,
@@ -17,6 +19,7 @@ import {
   X,
 } from "lucide-react";
 import type {
+  ChatAttachment,
   DesktopMode,
   GladosConfig,
   HitlDecision,
@@ -61,7 +64,10 @@ interface OverlayViewProps {
 export function OverlayView({ config, sendWs, subscribeWs, wsConnected }: OverlayViewProps) {
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [input, setInput] = useState("");
+  const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
+  const [uploadingAttachment, setUploadingAttachment] = useState(false);
   const [desktopMode, setDesktopMode] = useState<DesktopMode>("confirm");
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const [isStreaming, setIsStreaming] = useState(false);
   const [replyText, setReplyText] = useState("");
   const [lastUserPrompt, setLastUserPrompt] = useState("");
@@ -122,8 +128,12 @@ export function OverlayView({ config, sendWs, subscribeWs, wsConnected }: Overla
       bridge.setHeight(420);
       return;
     }
+    if (attachments.length > 0) {
+      bridge.setHeight(180);
+      return;
+    }
     bridge.setHeight(138);
-  }, [collapsed, pendingHitl, replyText, liveTools.length, errorText, voice.voiceError, isStreaming]);
+  }, [collapsed, pendingHitl, replyText, liveTools.length, errorText, voice.voiceError, isStreaming, attachments.length]);
 
   // Listen to Electron global hotkeys (Focus Input on Alt+Space, Kill Switch on Ctrl+Shift+Esc)
   useEffect(() => {
@@ -240,12 +250,34 @@ export function OverlayView({ config, sendWs, subscribeWs, wsConnected }: Overla
     });
   }, [subscribeWs, voice]);
 
+  const addOverlayFiles = async (files: FileList | File[]) => {
+    const list = Array.from(files).slice(0, 4);
+    if (list.length === 0) return;
+    setUploadingAttachment(true);
+    setErrorText(null);
+    try {
+      const uploaded: ChatAttachment[] = [];
+      for (const f of list) {
+        uploaded.push(await api.uploadChatAttachment(f));
+      }
+      setAttachments((prev) => [...prev, ...uploaded].slice(0, 4));
+    } catch (err) {
+      setErrorText(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUploadingAttachment(false);
+    }
+  };
+
   const dispatchMessage = (raw: string) => {
     const text = raw.trim();
-    if (!text || !sessionId || isStreaming || !wsConnected) return;
+    if ((!text && attachments.length === 0) || !sessionId || isStreaming || !wsConnected) return;
     voice.stopSpeaking();
-    setLastUserPrompt(text);
+    const currentAttachments = [...attachments];
+    setLastUserPrompt(
+      text || currentAttachments.map((a) => `[Adjunto: ${a.name}]`).join(" ")
+    );
     setInput("");
+    setAttachments([]);
     setErrorText(null);
     setCollapsed(false);
 
@@ -253,6 +285,7 @@ export function OverlayView({ config, sendWs, subscribeWs, wsConnected }: Overla
       type: "chat.send",
       sessionId,
       content: text,
+      attachments: currentAttachments.length > 0 ? currentAttachments : undefined,
       permissionMode: config.permissionMode,
       desktopMode,
     });
@@ -393,7 +426,21 @@ export function OverlayView({ config, sendWs, subscribeWs, wsConnected }: Overla
         {!collapsed && (
           <>
             {/* Command Input Row */}
-            <div className="p-2.5 flex items-center gap-2 bg-[#11151e]">
+            <div className="p-2.5 flex items-center gap-1.5 bg-[#11151e]">
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                accept="image/*,.pdf,.txt,.md,.json,.csv"
+                className="hidden"
+                onChange={(e) => {
+                  if (e.target.files?.length) {
+                    void addOverlayFiles(e.target.files);
+                    e.target.value = "";
+                  }
+                }}
+              />
+
               <button
                 type="button"
                 disabled={!voice.sttSupported || voice.transcribing || isStreaming || !wsConnected}
@@ -422,6 +469,20 @@ export function OverlayView({ config, sendWs, subscribeWs, wsConnected }: Overla
                 )}
               </button>
 
+              <button
+                type="button"
+                disabled={uploadingAttachment || isStreaming || !wsConnected}
+                onClick={() => fileInputRef.current?.click()}
+                className="h-9 w-9 shrink-0 rounded-lg border bg-[#171c28] border-[#252e40] hover:border-[#ff8c1a] text-slate-200 flex items-center justify-center cursor-pointer disabled:opacity-40"
+                title="Adjuntar imagen/PDF o pegar captura (Ctrl+V)"
+              >
+                {uploadingAttachment ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#00c8ff]" />
+                ) : (
+                  <Paperclip className="w-3.5 h-3.5" />
+                )}
+              </button>
+
               <input
                 ref={inputRef}
                 type="text"
@@ -431,13 +492,26 @@ export function OverlayView({ config, sendWs, subscribeWs, wsConnected }: Overla
                     : input
                 }
                 onChange={(e) => setInput(e.target.value)}
+                onPaste={(e) => {
+                  const files: File[] = [];
+                  for (const item of Array.from(e.clipboardData?.items ?? [])) {
+                    if (item.kind === "file") {
+                      const f = item.getAsFile();
+                      if (f) files.push(f);
+                    }
+                  }
+                  if (files.length > 0) {
+                    e.preventDefault();
+                    void addOverlayFiles(files);
+                  }
+                }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") {
                     e.preventDefault();
                     dispatchMessage(input);
                   }
                 }}
-                placeholder="Pídele algo a GLaDOS por texto o pulsa el micro (Whisper local)…"
+                placeholder="Pídele algo a GLaDOS, pega captura (Ctrl+V) o pulsa el micro…"
                 className="flex-1 h-9 px-3 rounded-lg bg-[#090b10] border border-[#252e40] focus:border-[#ff8c1a] text-xs text-white placeholder-slate-500 focus:outline-none select-text"
               />
 
@@ -453,7 +527,7 @@ export function OverlayView({ config, sendWs, subscribeWs, wsConnected }: Overla
               ) : (
                 <button
                   type="button"
-                  disabled={!input.trim() || !wsConnected}
+                  disabled={(!input.trim() && attachments.length === 0) || !wsConnected}
                   onClick={() => dispatchMessage(input)}
                   className="h-9 px-3 rounded-lg bg-[#ff8c1a] hover:bg-[#ff9c38] text-[#0b0d11] text-xs font-semibold flex items-center gap-1 disabled:opacity-40 cursor-pointer"
                 >
@@ -461,6 +535,27 @@ export function OverlayView({ config, sendWs, subscribeWs, wsConnected }: Overla
                 </button>
               )}
             </div>
+
+            {attachments.length > 0 && (
+              <div className="px-2.5 pb-2 flex flex-wrap gap-1.5 bg-[#11151e]">
+                {attachments.map((att) => (
+                  <span
+                    key={att.id}
+                    className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[#171c28] border border-[#2c364d] text-[10px] font-mono text-slate-200"
+                  >
+                    <FileText className="w-3 h-3 text-[#ff8c1a]" />
+                    <span className="max-w-36 truncate">{att.name}</span>
+                    <button
+                      type="button"
+                      onClick={() => setAttachments((prev) => prev.filter((x) => x.id !== att.id))}
+                      className="text-slate-400 hover:text-red-300 cursor-pointer"
+                    >
+                      <X className="w-2.5 h-2.5" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
 
             {/* Inline Floating HITL Approval Bar (never hidden behind other apps!) */}
             {pendingHitl && (

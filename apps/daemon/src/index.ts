@@ -106,7 +106,7 @@ export function startGladosDaemon(options?: {
     paths.channelsDir,
     secrets,
     database,
-    { reactEngine }
+    { reactEngine, stt, tts }
   );
   channelManager.startAllEnabledBackground();
 
@@ -214,6 +214,7 @@ export function startGladosDaemon(options?: {
           .runChatTurn({
             sessionId: msg.sessionId,
             userContent: msg.content,
+            attachments: msg.attachments,
             modelOverride: msg.modelOverride,
             agentOverride: msg.agentOverride,
             permissionMode: msg.permissionMode,

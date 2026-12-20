@@ -7,7 +7,9 @@ export interface InboundChannelMessage {
   replyTargetId: string;
   text: string;
   isSelfChat?: boolean;
+  isVoiceMessage?: boolean;
   reply: (text: string) => Promise<void>;
+  replyAudio?: (mp3Buffer: Buffer, caption?: string) => Promise<void>;
 }
 
 export interface ChannelRuntimeSnapshot {
@@ -24,6 +26,7 @@ export interface ChannelAdapterContext {
   getConfig: () => ChannelConfig;
   getSecret: (key: string) => string | undefined;
   onInbound: (msg: InboundChannelMessage) => Promise<void>;
+  transcribeAudio?: (bytes: Uint8Array, mimeType?: string) => Promise<string>;
   onPairingAuthorized?: (peerId: string, peerName: string, replyTargetId: string) => Promise<void>;
   onStateChange?: () => void;
 }
