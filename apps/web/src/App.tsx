@@ -1,0 +1,482 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Bell,
+  BookOpen,
+  Bot,
+  CalendarClock,
+  Cpu,
+  Layers,
+  Loader2,
+  MessageSquare,
+  Plug,
+  Radio,
+  Sparkles,
+  Volume2,
+  Wifi,
+  WifiOff,
+  X,
+} from "lucide-react";
+import type {
+  AgentDefinition,
+  GladosConfig,
+  PublicProviderStatus,
+  ServerWsMessage,
+  ToolDescriptor,
+} from "@glados/shared";
+import { api, getWsUrl } from "./api.js";
+import { speakTextWithSavedPrefs } from "./hooks/useVoice.js";
+import { SetupWizard } from "./pages/SetupWizard.js";
+import { ChatView } from "./pages/ChatView.js";
+import { VaultView } from "./pages/VaultView.js";
+import { AgentsView } from "./pages/AgentsView.js";
+import { SkillsView } from "./pages/SkillsView.js";
+import { McpView } from "./pages/McpView.js";
+import { CronView } from "./pages/CronView.js";
+import { ChannelsView } from "./pages/ChannelsView.js";
+import { ModelsView } from "./pages/ModelsView.js";
+import { OverlayView } from "./pages/OverlayView.js";
+
+type NavTab = "chat" | "vault" | "agents" | "skills" | "mcp" | "cron" | "channels" | "models";
+
+interface ProactiveToast {
+  runId: string;
+  jobName: string;
+  status: "ok" | "error";
+  summary: string;
+  createdAt: string;
+}
+
+export function App() {
+  const [tab, setTab] = useState<NavTab>("chat");
+  const [config, setConfig] = useState<GladosConfig | null>(null);
+  const [providers, setProviders] = useState<PublicProviderStatus[]>([]);
+  const [agents, setAgents] = useState<AgentDefinition[]>([]);
+  const [tools, setTools] = useState<ToolDescriptor[]>([]);
+  const [bootError, setBootError] = useState<string | null>(null);
+  const [wsConnected, setWsConnected] = useState(false);
+  const [overlayAvailable, setOverlayAvailable] = useState(false);
+  const [overlayRunning, setOverlayRunning] = useState(false);
+  const [overlayBusy, setOverlayBusy] = useState(false);
+  const [proactiveToasts, setProactiveToasts] = useState<ProactiveToast[]>([]);
+  const [unreadCronCount, setUnreadCronCount] = useState(0);
+
+  const overlayRunningRef = useRef(overlayRunning);
+  overlayRunningRef.current = overlayRunning;
+  const overlayAvailableRef = useRef(overlayAvailable);
+  overlayAvailableRef.current = overlayAvailable;
+
+  const wsRef = useRef<WebSocket | null>(null);
+  const listenersRef = useRef(new Set<(msg: ServerWsMessage) => void>());
+
+  const refreshConfig = useCallback(async () => {
+    const res = await api.getConfig();
+    setConfig(res.config);
+    setProviders(res.providers);
+  }, []);
+
+  const refreshAgents = useCallback(async () => {
+    const res = await api.listAgents();
+    setAgents(res.agents);
+  }, []);
+
+  const refreshOverlayStatus = useCallback(async () => {
+    try {
+      const status = await api.getOverlayStatus();
+      setOverlayAvailable(status.available);
+      setOverlayRunning(status.running);
+    } catch {
+      // ignore transient errors
+    }
+  }, []);
+
+  const toggleOverlay = useCallback(async () => {
+    if (overlayBusy) return;
+    setOverlayBusy(true);
+    try {
+      const status = overlayRunning
+        ? await api.stopOverlay()
+        : await api.startOverlay(window.location.origin);
+      setOverlayAvailable(status.available);
+      setOverlayRunning(status.running);
+    } catch {
+      await refreshOverlayStatus();
+    } finally {
+      setOverlayBusy(false);
+    }
+  }, [overlayBusy, overlayRunning, refreshOverlayStatus]);
+
+  const bootstrap = useCallback(async () => {
+    try {
+      setBootError(null);
+      const [cfgRes, agentsRes, toolsRes] = await Promise.all([
+        api.getConfig(),
+        api.listAgents(),
+        api.getTools(),
+      ]);
+      setConfig(cfgRes.config);
+      setProviders(cfgRes.providers);
+      setAgents(agentsRes.agents);
+      setTools(toolsRes.tools);
+    } catch (err) {
+      setBootError(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
+
+  useEffect(() => {
+    void bootstrap();
+  }, [bootstrap]);
+
+  // Keep Overlay HUD status synced when tab regains focus or periodically
+  useEffect(() => {
+    if (
+      typeof window !== "undefined" &&
+      new URLSearchParams(window.location.search).get("mode") === "overlay"
+    ) {
+      return;
+    }
+    void refreshOverlayStatus();
+    const onFocus = () => void refreshOverlayStatus();
+    window.addEventListener("focus", onFocus);
+    const interval = setInterval(() => void refreshOverlayStatus(), 6000);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      clearInterval(interval);
+    };
+  }, [refreshOverlayStatus]);
+
+  // Persistent WebSocket with auto-reconnect
+  useEffect(() => {
+    let closed = false;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const connect = () => {
+      if (closed) return;
+      const ws = new WebSocket(getWsUrl());
+      wsRef.current = ws;
+
+      ws.onopen = () => setWsConnected(true);
+      ws.onclose = () => {
+        setWsConnected(false);
+        if (!closed) {
+          reconnectTimer = setTimeout(connect, 1500);
+        }
+      };
+      ws.onerror = () => ws.close();
+      ws.onmessage = (event) => {
+        try {
+          const parsed = JSON.parse(String(event.data)) as ServerWsMessage;
+          for (const listener of listenersRef.current) {
+            listener(parsed);
+          }
+        } catch {
+          // ignore malformed event
+        }
+      };
+    };
+
+    connect();
+    return () => {
+      closed = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      wsRef.current?.close();
+    };
+  }, []);
+
+  const sendWs = useCallback((payload: unknown) => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload));
+    }
+  }, []);
+
+  const subscribeWs = useCallback((handler: (msg: ServerWsMessage) => void) => {
+    listenersRef.current.add(handler);
+    return () => {
+      listenersRef.current.delete(handler);
+    };
+  }, []);
+
+  // Proactive cron notifications toast inside main Web UI
+  useEffect(() => {
+    const isOverlay =
+      typeof window !== "undefined" &&
+      new URLSearchParams(window.location.search).get("mode") === "overlay";
+    if (isOverlay) return;
+
+    return subscribeWs((msg) => {
+      if (msg.type !== "cron.notification") return;
+      setProactiveToasts((prev) => [
+        {
+          runId: msg.runId,
+          jobName: msg.jobName,
+          status: msg.status,
+          summary: msg.summary,
+          createdAt: msg.createdAt,
+        },
+        ...prev.slice(0, 2),
+      ]);
+      setUnreadCronCount((c) => c + 1);
+
+      // Speak in browser when Overlay isn't handling it (avoids double-speaking)
+      const overlayWillHandle = overlayRunningRef.current || (msg.openHud && overlayAvailableRef.current);
+      if (msg.speakResult && !overlayWillHandle) {
+        speakTextWithSavedPrefs(`${msg.jobName}. ${msg.summary}`);
+      }
+      if (msg.openHud) {
+        void refreshOverlayStatus();
+      }
+    });
+  }, [refreshOverlayStatus, subscribeWs]);
+
+  if (bootError) {
+    return (
+      <div className="min-h-screen bg-[#0b0d11] flex items-center justify-center p-6">
+        <div className="max-w-md w-full p-6 rounded-2xl bg-[#11151e] border border-red-700/60 space-y-3 text-center">
+          <h1 className="text-base font-semibold text-red-300">
+            No se pudo conectar con el daemon GLaDOS
+          </h1>
+          <p className="text-xs text-slate-400">{bootError}</p>
+          <button
+            type="button"
+            onClick={() => void bootstrap()}
+            className="px-4 py-2 rounded-lg bg-[#ff8c1a] text-[#0b0d11] text-xs font-semibold cursor-pointer"
+          >
+            Reintentar
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (!config) {
+    return (
+      <div className="min-h-screen bg-[#0b0d11] flex items-center justify-center text-sm text-slate-400">
+        Inicializando núcleo GLaDOS…
+      </div>
+    );
+  }
+
+  const isOverlayMode =
+    typeof window !== "undefined" &&
+    new URLSearchParams(window.location.search).get("mode") === "overlay";
+
+  if (isOverlayMode) {
+    return (
+      <OverlayView
+        config={config}
+        sendWs={sendWs}
+        subscribeWs={subscribeWs}
+        wsConnected={wsConnected}
+      />
+    );
+  }
+
+  if (!config.setupCompleted) {
+    return (
+      <SetupWizard
+        config={config}
+        providers={providers}
+        onRefreshProviders={refreshConfig}
+        onComplete={async () => {
+          await bootstrap();
+        }}
+      />
+    );
+  }
+
+  const navItems: Array<{ id: NavTab; label: string; icon: typeof MessageSquare }> = [
+    { id: "chat", label: "Consola", icon: MessageSquare },
+    { id: "vault", label: "Vault", icon: BookOpen },
+    { id: "agents", label: "Agentes", icon: Bot },
+    { id: "skills", label: "Skills", icon: Sparkles },
+    { id: "mcp", label: "MCP", icon: Plug },
+    { id: "cron", label: "Rutinas", icon: CalendarClock },
+    { id: "channels", label: "Canales", icon: Radio },
+    { id: "models", label: "Modelos", icon: Cpu },
+  ];
+
+  return (
+    <div className="h-screen w-screen overflow-hidden bg-[#0b0d11] text-slate-100 flex">
+      {/* Left Rail Navigation */}
+      <nav className="w-18 shrink-0 border-r border-[#252e40] bg-[#090b10] flex flex-col items-center py-4 justify-between">
+        <div className="flex flex-col items-center gap-5">
+          <div
+            className="w-10 h-10 rounded-full bg-[#151a25] border-2 border-[#ff8c1a] flex items-center justify-center glados-eye-pulse"
+            title="GLaDOS v0.1 — Aperture Agentic OS"
+          >
+            <div className="w-3.5 h-3.5 rounded-full bg-[#ff8c1a]" />
+          </div>
+
+          <div className="flex flex-col gap-2">
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const active = tab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    setTab(item.id);
+                    if (item.id === "cron") setUnreadCronCount(0);
+                  }}
+                  className={`relative w-12 h-12 rounded-xl flex flex-col items-center justify-center gap-1 transition cursor-pointer ${
+                    active
+                      ? "bg-[#1a2232] text-[#ff8c1a] border border-[#ff8c1a]/50"
+                      : "text-slate-400 hover:text-slate-200 hover:bg-[#131823] border border-transparent"
+                  }`}
+                  title={item.label}
+                >
+                  <Icon className="w-4 h-4" />
+                  <span className="text-[9px] font-medium">{item.label}</span>
+                  {item.id === "cron" && unreadCronCount > 0 && (
+                    <span className="absolute -top-1 -right-1 min-w-4 h-4 px-1 rounded-full bg-[#ff8c1a] text-[#0b0d11] text-[9px] font-bold flex items-center justify-center">
+                      {unreadCronCount}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="flex flex-col items-center gap-3">
+          {overlayAvailable && (
+            <button
+              type="button"
+              disabled={overlayBusy}
+              onClick={() => void toggleOverlay()}
+              className={`w-12 h-12 rounded-xl flex flex-col items-center justify-center gap-1 transition cursor-pointer disabled:opacity-50 border ${
+                overlayRunning
+                  ? "bg-emerald-950/60 text-emerald-300 border-emerald-500/60 hover:bg-red-950/50 hover:text-red-200 hover:border-red-500/60"
+                  : "bg-[#131823] text-slate-300 border-[#252e40] hover:text-[#00c8ff] hover:border-[#00c8ff]/60"
+              }`}
+              title={
+                overlayRunning
+                  ? "Overlay HUD activo — clic para cerrarlo"
+                  : "Abrir Overlay flotante (HUD de escritorio)"
+              }
+            >
+              {overlayBusy ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Layers className="w-4 h-4" />
+              )}
+              <span className="text-[9px] font-medium">
+                {overlayRunning ? "HUD ON" : "HUD"}
+              </span>
+            </button>
+          )}
+
+          <div
+            className="flex flex-col items-center gap-1 text-[9px]"
+            title={wsConnected ? "WebSocket conectado" : "WebSocket desconectado"}
+          >
+            {wsConnected ? (
+              <Wifi className="w-4 h-4 text-emerald-400" />
+            ) : (
+              <WifiOff className="w-4 h-4 text-red-400" />
+            )}
+            <span className={wsConnected ? "text-emerald-400" : "text-red-400"}>
+              {wsConnected ? "LIVE" : "OFF"}
+            </span>
+          </div>
+        </div>
+      </nav>
+
+      {/* Active Workspace Pane (keep ChatView mounted so streaming/session state persists across tabs) */}
+      <main className="flex-1 min-w-0 h-full overflow-hidden">
+        <div className={tab === "chat" ? "h-full" : "hidden"}>
+          <ChatView
+            config={config}
+            providers={providers}
+            agents={agents}
+            onRefreshConfig={refreshConfig}
+            sendWs={sendWs}
+            subscribeWs={subscribeWs}
+            wsConnected={wsConnected}
+          />
+        </div>
+        {tab === "vault" && <VaultView />}
+        {tab === "agents" && (
+          <AgentsView
+            config={config}
+            providers={providers}
+            agents={agents}
+            tools={tools}
+            onRefreshAgents={refreshAgents}
+            onOpenVaultSoul={() => setTab("vault")}
+          />
+        )}
+        {tab === "skills" && <SkillsView />}
+        {tab === "mcp" && <McpView />}
+        {tab === "cron" && <CronView config={config} providers={providers} agents={agents} />}
+        {tab === "channels" && (
+          <ChannelsView config={config} providers={providers} agents={agents} />
+        )}
+        {tab === "models" && (
+          <ModelsView
+            config={config}
+            providers={providers}
+            onRefreshConfig={refreshConfig}
+          />
+        )}
+      </main>
+
+      {/* Floating Proactive Cron Notifications */}
+      {proactiveToasts.length > 0 && (
+        <div className="fixed top-4 right-4 z-50 w-88 space-y-2 pointer-events-auto">
+          {proactiveToasts.map((toast) => (
+            <div
+              key={toast.runId}
+              className={`p-3.5 rounded-2xl border shadow-[0_12px_36px_rgba(0,0,0,0.65)] backdrop-blur-md space-y-1.5 ${
+                toast.status === "error"
+                  ? "bg-[#1c1014]/95 border-red-600/70"
+                  : "bg-[#101520]/95 border-[#ff8c1a]/70"
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-white flex items-center gap-1.5 truncate">
+                  <Bell className="w-3.5 h-3.5 text-[#ff8c1a] shrink-0" />
+                  {toast.jobName}
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setProactiveToasts((prev) => prev.filter((t) => t.runId !== toast.runId))
+                  }
+                  className="text-slate-400 hover:text-white cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <p className="text-[11px] text-slate-300 line-clamp-3">{toast.summary}</p>
+              <div className="flex items-center justify-between pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => speakTextWithSavedPrefs(`${toast.jobName}. ${toast.summary}`)}
+                  className="text-[10px] text-slate-400 hover:text-emerald-300 flex items-center gap-1 cursor-pointer"
+                  title="Leer aviso en voz alta"
+                >
+                  <Volume2 className="w-3 h-3" />
+                  Leer
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTab("cron");
+                    setUnreadCronCount(0);
+                    setProactiveToasts((prev) => prev.filter((t) => t.runId !== toast.runId));
+                  }}
+                  className="text-[10px] font-semibold text-[#00c8ff] hover:underline cursor-pointer"
+                >
+                  Ver historial en Rutinas →
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+

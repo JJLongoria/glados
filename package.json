@@ -1,0 +1,24 @@
+{
+  "name": "glados",
+  "version": "0.1.0",
+  "private": true,
+  "description": "GLaDOS — Local-first Agentic OS with hybrid orchestration, Obsidian memory, and model-agnostic brain",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:daemon": "npm --workspace=@glados/daemon run dev",
+    "dev:web": "npm --workspace=@glados/web run dev",
+    "overlay": "npm --workspace=@glados/overlay run start",
+    "build": "npm --workspace=@glados/shared run build && npm --workspace=@glados/daemon run build && npm --workspace=@glados/web run build",
+    "start": "npm --workspace=@glados/daemon run start",
+    "typecheck": "npm --workspace=@glados/shared run typecheck && npm --workspace=@glados/daemon run typecheck && npm --workspace=@glados/web run typecheck && npm --workspace=@glados/overlay run typecheck",
+    "test": "npm --workspace=@glados/daemon run test"
+  }
+}
+

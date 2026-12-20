@@ -1,0 +1,613 @@
+import { DatabaseSync } from "node:sqlite";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import type {
+  ChatMessage,
+  ChatSession,
+  CronJob,
+  CronRun,
+  CronScheduleType,
+  SubagentActivity,
+  ToolCallRecord,
+} from "@glados/shared";
+
+interface CronJobRow {
+  id: string;
+  name: string;
+  prompt: string;
+  schedule_type: CronScheduleType;
+  cron_expr: string | null;
+  run_at: string | null;
+  enabled: number;
+  agent_name: string;
+  model_override: string | null;
+  allow_mutations: number;
+  speak_result: number;
+  open_hud: number;
+  append_to_daily: number;
+  last_run_at: string | null;
+  next_run_at: string | null;
+  last_status: "ok" | "error" | null;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface CronRunRow {
+  id: string;
+  job_id: string;
+  job_name: string;
+  session_id: string | null;
+  status: "ok" | "error";
+  output: string;
+  error: string | null;
+  started_at: string;
+  finished_at: string;
+  duration_ms: number;
+}
+
+interface SessionRow {
+  id: string;
+  title: string;
+  agent_name: string;
+  model_override: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface MessageRow {
+  id: string;
+  session_id: string;
+  role: "user" | "assistant" | "system";
+  content: string;
+  agent_name: string | null;
+  model: string | null;
+  tool_calls_json: string | null;
+  subagents_json: string | null;
+  created_at: string;
+}
+
+/**
+ * Local SQLite database backed by Node's built-in `node:sqlite` with FTS5.
+ * Stores chat sessions, messages (FTS5-indexed), and Obsidian vault search/backlinks index.
+ */
+export class GladosDatabase {
+  readonly db: DatabaseSync;
+
+  constructor(dbPath: string) {
+    if (dbPath !== ":memory:") {
+      fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    }
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec("PRAGMA journal_mode = WAL;");
+    this.db.exec("PRAGMA foreign_keys = ON;");
+    this.migrate();
+  }
+
+  private migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        agent_name TEXT NOT NULL DEFAULT 'glados',
+        model_override TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS messages (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL,
+        agent_name TEXT,
+        model TEXT,
+        tool_calls_json TEXT,
+        subagents_json TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_messages_session_created
+        ON messages(session_id, created_at);
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+        message_id UNINDEXED,
+        session_id UNINDEXED,
+        content
+      );
+
+      CREATE TABLE IF NOT EXISTS vault_notes (
+        path TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        tags_json TEXT NOT NULL,
+        frontmatter_json TEXT NOT NULL,
+        content TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        size INTEGER NOT NULL
+      );
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS vault_fts USING fts5(
+        path UNINDEXED,
+        title,
+        tags,
+        content
+      );
+
+      CREATE TABLE IF NOT EXISTS vault_links (
+        source_path TEXT NOT NULL,
+        target_key TEXT NOT NULL,
+        PRIMARY KEY (source_path, target_key)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_vault_links_target
+        ON vault_links(target_key);
+
+      CREATE TABLE IF NOT EXISTS cron_jobs (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        schedule_type TEXT NOT NULL,
+        cron_expr TEXT,
+        run_at TEXT,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        agent_name TEXT NOT NULL DEFAULT 'glados',
+        model_override TEXT,
+        allow_mutations INTEGER NOT NULL DEFAULT 0,
+        speak_result INTEGER NOT NULL DEFAULT 0,
+        open_hud INTEGER NOT NULL DEFAULT 0,
+        append_to_daily INTEGER NOT NULL DEFAULT 0,
+        last_run_at TEXT,
+        next_run_at TEXT,
+        last_status TEXT,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS cron_runs (
+        id TEXT PRIMARY KEY,
+        job_id TEXT NOT NULL REFERENCES cron_jobs(id) ON DELETE CASCADE,
+        job_name TEXT NOT NULL,
+        session_id TEXT,
+        status TEXT NOT NULL,
+        output TEXT NOT NULL,
+        error TEXT,
+        started_at TEXT NOT NULL,
+        finished_at TEXT NOT NULL,
+        duration_ms INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_cron_runs_job_started
+        ON cron_runs(job_id, started_at DESC);
+    `);
+  }
+
+  close(): void {
+    try {
+      this.db.close();
+    } catch {
+      // already closed
+    }
+  }
+
+  // ==========================================================================
+  // Sessions
+  // ==========================================================================
+
+  createSession(params?: {
+    title?: string;
+    agentName?: string;
+    modelOverride?: string;
+  }): ChatSession {
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    const title = params?.title?.trim() || "Nueva prueba";
+    const agentName = params?.agentName || "glados";
+    const modelOverride = params?.modelOverride ?? null;
+
+    this.db
+      .prepare(
+        `INSERT INTO sessions (id, title, agent_name, model_override, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(id, title, agentName, modelOverride, now, now);
+
+    return {
+      id,
+      title,
+      agentName,
+      modelOverride: modelOverride ?? undefined,
+      createdAt: now,
+      updatedAt: now,
+    };
+  }
+
+  listSessions(): ChatSession[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM sessions ORDER BY updated_at DESC`)
+      .all() as unknown as SessionRow[];
+    return rows.map((row) => ({
+      id: row.id,
+      title: row.title,
+      agentName: row.agent_name,
+      modelOverride: row.model_override ?? undefined,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    }));
+  }
+
+  getSession(id: string): ChatSession | undefined {
+    const row = this.db
+      .prepare(`SELECT * FROM sessions WHERE id = ?`)
+      .get(id) as unknown as SessionRow | undefined;
+    if (!row) return undefined;
+    return {
+      id: row.id,
+      title: row.title,
+      agentName: row.agent_name,
+      modelOverride: row.model_override ?? undefined,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  updateSession(
+    id: string,
+    patch: { title?: string; agentName?: string; modelOverride?: string | null }
+  ): ChatSession | undefined {
+    const existing = this.getSession(id);
+    if (!existing) return undefined;
+    const now = new Date().toISOString();
+    const title = patch.title ?? existing.title;
+    const agentName = patch.agentName ?? existing.agentName;
+    const modelOverride =
+      patch.modelOverride === undefined
+        ? existing.modelOverride ?? null
+        : patch.modelOverride;
+
+    this.db
+      .prepare(
+        `UPDATE sessions SET title = ?, agent_name = ?, model_override = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(title, agentName, modelOverride, now, id);
+
+    return this.getSession(id);
+  }
+
+  deleteSession(id: string): void {
+    this.db.prepare(`DELETE FROM messages_fts WHERE session_id = ?`).run(id);
+    this.db.prepare(`DELETE FROM sessions WHERE id = ?`).run(id);
+  }
+
+  // ==========================================================================
+  // Messages
+  // ==========================================================================
+
+  appendMessage(input: {
+    sessionId: string;
+    role: "user" | "assistant" | "system";
+    content: string;
+    agentName?: string;
+    model?: string;
+    toolCalls?: ToolCallRecord[];
+    subagents?: SubagentActivity[];
+  }): ChatMessage {
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    const toolCallsJson =
+      input.toolCalls && input.toolCalls.length > 0 ? JSON.stringify(input.toolCalls) : null;
+    const subagentsJson =
+      input.subagents && input.subagents.length > 0 ? JSON.stringify(input.subagents) : null;
+
+    this.db
+      .prepare(
+        `INSERT INTO messages (id, session_id, role, content, agent_name, model, tool_calls_json, subagents_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.sessionId,
+        input.role,
+        input.content,
+        input.agentName ?? null,
+        input.model ?? null,
+        toolCallsJson,
+        subagentsJson,
+        now
+      );
+
+    this.db
+      .prepare(`INSERT INTO messages_fts (message_id, session_id, content) VALUES (?, ?, ?)`)
+      .run(id, input.sessionId, input.content);
+
+    this.db.prepare(`UPDATE sessions SET updated_at = ? WHERE id = ?`).run(now, input.sessionId);
+
+    return {
+      id,
+      sessionId: input.sessionId,
+      role: input.role,
+      content: input.content,
+      agentName: input.agentName,
+      model: input.model,
+      toolCalls: input.toolCalls,
+      subagents: input.subagents,
+      createdAt: now,
+    };
+  }
+
+  getMessages(sessionId: string): ChatMessage[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC`)
+      .all(sessionId) as unknown as MessageRow[];
+
+    return rows.map((row) => ({
+      id: row.id,
+      sessionId: row.session_id,
+      role: row.role,
+      content: row.content,
+      agentName: row.agent_name ?? undefined,
+      model: row.model ?? undefined,
+      toolCalls: row.tool_calls_json
+        ? (JSON.parse(row.tool_calls_json) as ToolCallRecord[])
+        : undefined,
+      subagents: row.subagents_json
+        ? (JSON.parse(row.subagents_json) as SubagentActivity[])
+        : undefined,
+      createdAt: row.created_at,
+    }));
+  }
+
+  searchMessages(query: string, limit = 10): Array<{ sessionId: string; snippet: string }> {
+    const sanitized = sanitizeFtsQuery(query);
+    if (!sanitized) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT session_id, snippet(messages_fts, 2, '[', ']', '...', 18) AS snippet
+         FROM messages_fts
+         WHERE messages_fts MATCH ?
+         ORDER BY bm25(messages_fts)
+         LIMIT ?`
+      )
+      .all(sanitized, limit) as unknown as Array<{ session_id: string; snippet: string }>;
+
+    return rows.map((r) => ({ sessionId: r.session_id, snippet: r.snippet }));
+  }
+
+  // ==========================================================================
+  // Cron Jobs & Runs
+  // ==========================================================================
+
+  private mapCronJobRow(row: CronJobRow): CronJob {
+    return {
+      id: row.id,
+      name: row.name,
+      prompt: row.prompt,
+      scheduleType: row.schedule_type,
+      cronExpr: row.cron_expr,
+      runAt: row.run_at,
+      enabled: row.enabled === 1,
+      agentName: row.agent_name,
+      modelOverride: row.model_override,
+      allowMutations: row.allow_mutations === 1,
+      speakResult: row.speak_result === 1,
+      openHud: row.open_hud === 1,
+      appendToDaily: row.append_to_daily === 1,
+      lastRunAt: row.last_run_at,
+      nextRunAt: row.next_run_at,
+      lastStatus: row.last_status,
+      lastError: row.last_error,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  private mapCronRunRow(row: CronRunRow): CronRun {
+    return {
+      id: row.id,
+      jobId: row.job_id,
+      jobName: row.job_name,
+      sessionId: row.session_id,
+      status: row.status,
+      output: row.output,
+      error: row.error,
+      startedAt: row.started_at,
+      finishedAt: row.finished_at,
+      durationMs: row.duration_ms,
+    };
+  }
+
+  listCronJobs(): CronJob[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM cron_jobs ORDER BY enabled DESC, created_at DESC`)
+      .all() as unknown as CronJobRow[];
+    return rows.map((r) => this.mapCronJobRow(r));
+  }
+
+  getCronJob(id: string): CronJob | undefined {
+    const row = this.db
+      .prepare(`SELECT * FROM cron_jobs WHERE id = ?`)
+      .get(id) as unknown as CronJobRow | undefined;
+    return row ? this.mapCronJobRow(row) : undefined;
+  }
+
+  createCronJob(input: {
+    name: string;
+    prompt: string;
+    scheduleType: CronScheduleType;
+    cronExpr?: string | null;
+    runAt?: string | null;
+    enabled?: boolean;
+    agentName?: string;
+    modelOverride?: string | null;
+    allowMutations?: boolean;
+    speakResult?: boolean;
+    openHud?: boolean;
+    appendToDaily?: boolean;
+    nextRunAt?: string | null;
+  }): CronJob {
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO cron_jobs (
+          id, name, prompt, schedule_type, cron_expr, run_at, enabled,
+          agent_name, model_override, allow_mutations, speak_result, open_hud,
+          append_to_daily, next_run_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.name,
+        input.prompt,
+        input.scheduleType,
+        input.cronExpr ?? null,
+        input.runAt ?? null,
+        input.enabled === false ? 0 : 1,
+        input.agentName ?? "glados",
+        input.modelOverride ?? null,
+        input.allowMutations ? 1 : 0,
+        input.speakResult ? 1 : 0,
+        input.openHud ? 1 : 0,
+        input.appendToDaily ? 1 : 0,
+        input.nextRunAt ?? null,
+        now,
+        now
+      );
+    return this.getCronJob(id)!;
+  }
+
+  updateCronJob(
+    id: string,
+    patch: Partial<{
+      name: string;
+      prompt: string;
+      scheduleType: CronScheduleType;
+      cronExpr: string | null;
+      runAt: string | null;
+      enabled: boolean;
+      agentName: string;
+      modelOverride: string | null;
+      allowMutations: boolean;
+      speakResult: boolean;
+      openHud: boolean;
+      appendToDaily: boolean;
+      lastRunAt: string | null;
+      nextRunAt: string | null;
+      lastStatus: "ok" | "error" | null;
+      lastError: string | null;
+    }>
+  ): CronJob | undefined {
+    const current = this.getCronJob(id);
+    if (!current) return undefined;
+    const merged: CronJob = {
+      ...current,
+      ...patch,
+      updatedAt: new Date().toISOString(),
+    };
+    this.db
+      .prepare(
+        `UPDATE cron_jobs SET
+          name = ?, prompt = ?, schedule_type = ?, cron_expr = ?, run_at = ?,
+          enabled = ?, agent_name = ?, model_override = ?, allow_mutations = ?,
+          speak_result = ?, open_hud = ?, append_to_daily = ?,
+          last_run_at = ?, next_run_at = ?, last_status = ?, last_error = ?,
+          updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        merged.name,
+        merged.prompt,
+        merged.scheduleType,
+        merged.cronExpr,
+        merged.runAt,
+        merged.enabled ? 1 : 0,
+        merged.agentName,
+        merged.modelOverride,
+        merged.allowMutations ? 1 : 0,
+        merged.speakResult ? 1 : 0,
+        merged.openHud ? 1 : 0,
+        merged.appendToDaily ? 1 : 0,
+        merged.lastRunAt,
+        merged.nextRunAt,
+        merged.lastStatus,
+        merged.lastError,
+        merged.updatedAt,
+        id
+      );
+    return this.getCronJob(id);
+  }
+
+  deleteCronJob(id: string): boolean {
+    const res = this.db.prepare(`DELETE FROM cron_jobs WHERE id = ?`).run(id);
+    return Number(res.changes) > 0;
+  }
+
+  recordCronRun(input: {
+    jobId: string;
+    jobName: string;
+    sessionId?: string | null;
+    status: "ok" | "error";
+    output: string;
+    error?: string | null;
+    startedAt: string;
+    finishedAt: string;
+    durationMs: number;
+  }): CronRun {
+    const id = crypto.randomUUID();
+    this.db
+      .prepare(
+        `INSERT INTO cron_runs (
+          id, job_id, job_name, session_id, status, output, error,
+          started_at, finished_at, duration_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.jobId,
+        input.jobName,
+        input.sessionId ?? null,
+        input.status,
+        input.output,
+        input.error ?? null,
+        input.startedAt,
+        input.finishedAt,
+        input.durationMs
+      );
+    // Keep at most 100 recent runs total to avoid unbounded growth
+    this.db
+      .prepare(
+        `DELETE FROM cron_runs WHERE id NOT IN (
+          SELECT id FROM cron_runs ORDER BY started_at DESC LIMIT 100
+        )`
+      )
+      .run();
+    const row = this.db
+      .prepare(`SELECT * FROM cron_runs WHERE id = ?`)
+      .get(id) as unknown as CronRunRow;
+    return this.mapCronRunRow(row);
+  }
+
+  listCronRuns(jobId?: string, limit = 30): CronRun[] {
+    const rows = jobId
+      ? (this.db
+          .prepare(`SELECT * FROM cron_runs WHERE job_id = ? ORDER BY started_at DESC LIMIT ?`)
+          .all(jobId, limit) as unknown as CronRunRow[])
+      : (this.db
+          .prepare(`SELECT * FROM cron_runs ORDER BY started_at DESC LIMIT ?`)
+          .all(limit) as unknown as CronRunRow[]);
+    return rows.map((r) => this.mapCronRunRow(r));
+  }
+}
+
+export function sanitizeFtsQuery(input: string): string {
+  const tokens = input
+    .trim()
+    .replace(/[^\p{L}\p{N}_-]+/gu, " ")
+    .split(/\s+/)
+    .filter((token) => token.length > 0);
+  if (tokens.length === 0) return "";
+  return tokens.map((token) => `"${token.replace(/"/g, "")}"*`).join(" OR ");
+}
+

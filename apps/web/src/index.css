@@ -1,0 +1,116 @@
+@import "tailwindcss";
+
+@theme {
+  --color-aperture-bg: #0b0d11;
+  --color-aperture-panel: #11151e;
+  --color-aperture-surface: #171c28;
+  --color-aperture-border: #252e40;
+  --color-aperture-amber: #ff8c1a;
+  --color-aperture-cyan: #00c8ff;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #2c3548 transparent;
+}
+
+.aperture-grid {
+  background-image:
+    linear-gradient(to right, rgba(255, 140, 26, 0.04) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(0, 200, 255, 0.03) 1px, transparent 1px);
+  background-size: 32px 32px;
+}
+
+@keyframes corePulse {
+  0%, 100% {
+    box-shadow: 0 0 8px rgba(255, 140, 26, 0.45), 0 0 20px rgba(255, 140, 26, 0.2);
+  }
+  50% {
+    box-shadow: 0 0 16px rgba(255, 140, 26, 0.85), 0 0 36px rgba(255, 140, 26, 0.35);
+  }
+}
+
+.glados-eye-pulse {
+  animation: corePulse 2.2s ease-in-out infinite;
+}
+
+/* Markdown styling inside chat */
+.glados-md p {
+  margin-bottom: 0.65rem;
+  line-height: 1.6;
+}
+.glados-md p:last-child {
+  margin-bottom: 0;
+}
+.glados-md ul,
+.glados-md ol {
+  margin: 0.5rem 0 0.75rem 1.25rem;
+}
+.glados-md ul {
+  list-style-type: disc;
+}
+.glados-md ol {
+  list-style-type: decimal;
+}
+.glados-md li {
+  margin-bottom: 0.25rem;
+}
+.glados-md code {
+  background: rgba(0, 200, 255, 0.1);
+  border: 1px solid rgba(0, 200, 255, 0.2);
+  color: #7ee8ff;
+  border-radius: 0.3rem;
+  padding: 0.1rem 0.35rem;
+  font-size: 0.85em;
+}
+.glados-md pre {
+  background: #090b0f;
+  border: 1px solid #252e40;
+  border-radius: 0.5rem;
+  padding: 0.85rem 1rem;
+  overflow-x: auto;
+  margin: 0.65rem 0;
+}
+.glados-md pre code {
+  background: transparent;
+  border: none;
+  color: #e2e8f0;
+  padding: 0;
+}
+.glados-md h1,
+.glados-md h2,
+.glados-md h3 {
+  font-weight: 600;
+  color: #f8fafc;
+  margin-top: 0.9rem;
+  margin-bottom: 0.45rem;
+}
+.glados-md h1 { font-size: 1.25rem; }
+.glados-md h2 { font-size: 1.1rem; }
+.glados-md h3 { font-size: 1rem; }
+.glados-md a {
+  color: #00c8ff;
+  text-decoration: underline;
+}
+.glados-md blockquote {
+  border-left: 3px solid #ff8c1a;
+  padding-left: 0.85rem;
+  color: #cbd5e1;
+  margin: 0.5rem 0;
+}
+.glados-md table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.65rem 0;
+  font-size: 0.875rem;
+}
+.glados-md th,
+.glados-md td {
+  border: 1px solid #252e40;
+  padding: 0.4rem 0.6rem;
+  text-align: left;
+}
+.glados-md th {
+  background: #171c28;
+}
+

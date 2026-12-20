@@ -1,0 +1,398 @@
+import { useMemo, useState } from "react";
+import { Bot, Cpu, Plus, Save, Sparkles, Trash2 } from "lucide-react";
+import type {
+  AgentDefinition,
+  GladosConfig,
+  PublicProviderStatus,
+  ToolDescriptor,
+} from "@glados/shared";
+import { api } from "../api.js";
+
+interface AgentsViewProps {
+  config: GladosConfig;
+  providers: PublicProviderStatus[];
+  agents: AgentDefinition[];
+  tools: ToolDescriptor[];
+  onRefreshAgents: () => Promise<void>;
+  onOpenVaultSoul: () => void;
+}
+
+export function AgentsView({
+  config,
+  providers,
+  agents,
+  tools,
+  onRefreshAgents,
+  onOpenVaultSoul,
+}: AgentsViewProps) {
+  const [selectedName, setSelectedName] = useState<string>("glados");
+  const [creating, setCreating] = useState(false);
+
+  const selected = useMemo(
+    () => agents.find((a) => a.name === selectedName) ?? agents[0],
+    [agents, selectedName]
+  );
+
+  const [name, setName] = useState("");
+  const [displayName, setDisplayName] = useState("");
+  const [description, setDescription] = useState("");
+  const [model, setModel] = useState("");
+  const [temperature, setTemperature] = useState(0.3);
+  const [selectedTools, setSelectedTools] = useState<string[]>([]);
+  const [instructions, setInstructions] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const modelSuggestions = useMemo(() => {
+    const list = new Set<string>([config.defaultModel]);
+    if (config.fastModel) list.add(config.fastModel);
+    for (const p of providers) {
+      for (const m of p.defaultModels) {
+        list.add(`${p.id}/${m}`);
+      }
+    }
+    return [...list];
+  }, [config.defaultModel, config.fastModel, providers]);
+
+  const loadIntoForm = (agent: AgentDefinition) => {
+    setCreating(false);
+    setSelectedName(agent.name);
+    setName(agent.name);
+    setDisplayName(agent.displayName);
+    setDescription(agent.description);
+    setModel(agent.model ?? "");
+    setTemperature(agent.temperature ?? 0.3);
+    setSelectedTools(agent.tools);
+    setInstructions(agent.instructions);
+    setError(null);
+    setFeedback(null);
+  };
+
+  const startNewAgent = () => {
+    setCreating(true);
+    setSelectedName("");
+    setName("wheatley");
+    setDisplayName("Wheatley Core");
+    setDescription("Agente personalizado de Aperture Labs");
+    setModel("");
+    setTemperature(0.4);
+    setSelectedTools(["fs_read", "fs_glob", "fs_grep", "vault_search", "vault_read"]);
+    setInstructions("Eres un agente especialista diseñado por el usuario.");
+    setError(null);
+    setFeedback(null);
+  };
+
+  const toggleTool = (toolName: string) => {
+    setSelectedTools((prev) =>
+      prev.includes(toolName) ? prev.filter((t) => t !== toolName) : [...prev, toolName]
+    );
+  };
+
+  const handleSave = async () => {
+    setSaving(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      const saved = await api.saveAgent({
+        name: name.trim().toLowerCase(),
+        displayName: displayName.trim(),
+        description: description.trim(),
+        model: model.trim() || undefined,
+        temperature,
+        tools: selectedTools,
+        instructions: instructions.trim(),
+      });
+      await onRefreshAgents();
+      setCreating(false);
+      setSelectedName(saved.agent.name);
+      setFeedback(`Agente @${saved.agent.name} guardado en ~/.glados/agents/${saved.agent.name}.md`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDelete = async (targetName: string) => {
+    if (!window.confirm(`¿Eliminar el agente @${targetName}?`)) return;
+    await api.deleteAgent(targetName);
+    await onRefreshAgents();
+    setSelectedName("glados");
+  };
+
+  const isEditingGlados = !creating && selected?.name === "glados";
+
+  return (
+    <div className="flex h-full min-h-0">
+      {/* Left Agent Fleet List */}
+      <aside className="w-72 shrink-0 border-r border-[#252e40] bg-[#0e121a] flex flex-col">
+        <div className="p-3 border-b border-[#252e40]">
+          <button
+            type="button"
+            onClick={startNewAgent}
+            className="w-full py-2 px-3 rounded-lg bg-[#171c28] hover:bg-[#1e2636] border border-[#252e40] hover:border-[#00c8ff]/70 text-xs font-medium text-slate-200 flex items-center justify-center gap-2 cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5 text-[#00c8ff]" />
+            Nuevo agente personalizado
+          </button>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
+          {agents.map((agent) => {
+            const active = !creating && selected?.name === agent.name;
+            return (
+              <button
+                key={agent.name}
+                type="button"
+                onClick={() => loadIntoForm(agent)}
+                className={`w-full text-left p-3 rounded-xl border transition cursor-pointer ${
+                  active
+                    ? "bg-[#1a2232] border-[#ff8c1a]/60 text-white"
+                    : "bg-[#121620] border-[#252e40] text-slate-300 hover:border-slate-500"
+                }`}
+              >
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <Bot
+                      className={`w-4 h-4 ${
+                        agent.isSystem ? "text-[#ff8c1a]" : "text-[#00c8ff]"
+                      }`}
+                    />
+                    <span className="text-xs font-semibold">
+                      {agent.isSystem ? agent.displayName : `@${agent.name}`}
+                    </span>
+                  </div>
+                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#0b0d11] text-slate-400">
+                    {agent.tools.length} tools
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-400 mt-1 line-clamp-2">{agent.description}</p>
+                <div className="text-[10px] font-mono text-cyan-300/80 mt-1.5 truncate">
+                  {agent.model ? agent.model : `Hereda (${config.defaultModel})`}
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </aside>
+
+      {/* Right Editor */}
+      <div className="flex-1 overflow-y-auto p-6">
+        {isEditingGlados && selected ? (
+          <div className="max-w-3xl space-y-5">
+            <div className="p-6 rounded-2xl bg-[#11151e] border border-[#ff8c1a]/40 space-y-3">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-full bg-[#1a1f2d] border-2 border-[#ff8c1a] flex items-center justify-center">
+                  <div className="w-3.5 h-3.5 rounded-full bg-[#ff8c1a]" />
+                </div>
+                <div>
+                  <h2 className="text-lg font-semibold text-white">GLaDOS — Núcleo Principal</h2>
+                  <p className="text-xs text-slate-400">
+                    Orquestadora principal con acceso completo a herramientas, memoria Obsidian,
+                    subagentes efímeros y delegación a agentes del sistema.
+                  </p>
+                </div>
+              </div>
+              <div className="pt-2 flex flex-wrap items-center gap-3 text-xs">
+                <span className="px-2.5 py-1 rounded-md bg-[#0b0d11] border border-[#252e40] font-mono text-amber-300">
+                  Modelo actual: {config.defaultModel}
+                </span>
+                <button
+                  type="button"
+                  onClick={onOpenVaultSoul}
+                  className="px-3 py-1.5 rounded-lg bg-[#ff8c1a] hover:bg-[#ff9c38] text-[#0b0d11] font-semibold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  Editar personalidad en SOUL.md
+                </button>
+              </div>
+            </div>
+
+            <div className="p-5 rounded-xl bg-[#0e121a] border border-[#252e40]">
+              <div className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-2">
+                Vista previa de SOUL.md
+              </div>
+              <pre className="text-xs text-slate-300 whitespace-pre-wrap font-mono leading-relaxed">
+                {selected.instructions}
+              </pre>
+            </div>
+          </div>
+        ) : (
+          <div className="max-w-3xl space-y-5">
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="text-lg font-semibold text-white">
+                  {creating ? "Crear agente del sistema" : `Editar agente @${name}`}
+                </h2>
+                <p className="text-xs text-slate-400">
+                  Se guarda como archivo Markdown con frontmatter YAML en{" "}
+                  <code className="text-cyan-300">~/.glados/agents/{name || "agente"}.md</code>.
+                  Puedes darle un modelo distinto (cloud o local Ollama/LM Studio).
+                </p>
+              </div>
+              {!creating && name && (
+                <button
+                  type="button"
+                  onClick={() => void handleDelete(name)}
+                  className="px-3 py-1.5 rounded-lg bg-red-950/40 border border-red-800/60 hover:bg-red-900/50 text-xs text-red-200 flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Eliminar
+                </button>
+              )}
+            </div>
+
+            {error && (
+              <div className="p-3 rounded-lg bg-red-950/50 border border-red-700/60 text-red-200 text-xs">
+                {error}
+              </div>
+            )}
+            {feedback && (
+              <div className="p-3 rounded-lg bg-emerald-950/50 border border-emerald-700/60 text-emerald-200 text-xs">
+                {feedback}
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1">
+                  Slug identificador (para @menciones)
+                </label>
+                <input
+                  type="text"
+                  disabled={!creating}
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="coder"
+                  className="w-full px-3 py-2 rounded-lg bg-[#151a25] border border-[#252e40] text-sm text-white font-mono disabled:opacity-60 focus:outline-none focus:border-[#00c8ff]"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1">
+                  Nombre visible
+                </label>
+                <input
+                  type="text"
+                  value={displayName}
+                  onChange={(e) => setDisplayName(e.target.value)}
+                  placeholder="Aperture Code Core"
+                  className="w-full px-3 py-2 rounded-lg bg-[#151a25] border border-[#252e40] text-sm text-white focus:outline-none focus:border-[#00c8ff]"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-300 mb-1">
+                Descripción (GLaDOS la lee para saber cuándo delegar en este agente)
+              </label>
+              <input
+                type="text"
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg bg-[#151a25] border border-[#252e40] text-sm text-white focus:outline-none focus:border-[#00c8ff]"
+              />
+            </div>
+
+            <div className="grid grid-cols-3 gap-4">
+              <div className="col-span-2">
+                <label className="block text-xs font-medium text-slate-300 mb-1 flex items-center gap-1.5">
+                  <Cpu className="w-3.5 h-3.5 text-[#00c8ff]" />
+                  Modelo dedicado (vacío = hereda el modelo global de GLaDOS)
+                </label>
+                <input
+                  type="text"
+                  list="glados-model-suggestions"
+                  value={model}
+                  onChange={(e) => setModel(e.target.value)}
+                  placeholder={`Heredar (${config.defaultModel}) o ej. ollama/qwen3:8b`}
+                  className="w-full px-3 py-2 rounded-lg bg-[#151a25] border border-[#252e40] text-sm text-white font-mono focus:outline-none focus:border-[#00c8ff]"
+                />
+                <datalist id="glados-model-suggestions">
+                  {modelSuggestions.map((m) => (
+                    <option key={m} value={m} />
+                  ))}
+                </datalist>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1">
+                  Temperatura ({temperature.toFixed(2)})
+                </label>
+                <input
+                  type="range"
+                  min={0}
+                  max={1.2}
+                  step={0.05}
+                  value={temperature}
+                  onChange={(e) => setTemperature(Number(e.target.value))}
+                  className="w-full mt-2 accent-[#ff8c1a]"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-300 mb-2">
+                Herramientas autorizadas ({selectedTools.length})
+              </label>
+              <div className="grid grid-cols-2 gap-2">
+                {tools
+                  .filter((t) => t.name !== "delegate_to_agent")
+                  .map((tool) => {
+                    const checked = selectedTools.includes(tool.name);
+                    return (
+                      <label
+                        key={tool.name}
+                        className={`p-2.5 rounded-lg border text-xs flex items-start gap-2.5 cursor-pointer ${
+                          checked
+                            ? "bg-[#182131] border-[#00c8ff]/60 text-white"
+                            : "bg-[#11151e] border-[#252e40] text-slate-400"
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleTool(tool.name)}
+                          className="mt-0.5 accent-[#00c8ff]"
+                        />
+                        <div className="min-w-0">
+                          <div className="font-mono text-cyan-200">{tool.name}</div>
+                          <div className="text-[11px] text-slate-400 line-clamp-1">
+                            {tool.description}
+                          </div>
+                        </div>
+                      </label>
+                    );
+                  })}
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-300 mb-1">
+                Personalidad e Instrucciones (Markdown)
+              </label>
+              <textarea
+                rows={9}
+                value={instructions}
+                onChange={(e) => setInstructions(e.target.value)}
+                className="w-full p-3 rounded-lg bg-[#151a25] border border-[#252e40] text-sm text-white font-mono focus:outline-none focus:border-[#ff8c1a]"
+              />
+            </div>
+
+            <div className="flex justify-end">
+              <button
+                type="button"
+                disabled={saving || !name.trim() || !displayName.trim()}
+                onClick={() => void handleSave()}
+                className="px-5 py-2 rounded-lg bg-[#ff8c1a] hover:bg-[#ff9c38] text-[#0b0d11] text-sm font-semibold flex items-center gap-2 disabled:opacity-40 cursor-pointer"
+              >
+                <Save className="w-4 h-4" />
+                Guardar agente
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+

@@ -1,0 +1,723 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import { jsonSchema, streamText, tool, type CoreMessage, type ToolSet } from "ai";
+import type {
+  AgentDefinition,
+  ChatMessage,
+  DesktopMode,
+  McpServerStatus,
+  PermissionMode,
+  ServerWsMessage,
+  SkillDefinition,
+  SkillSummary,
+  SubagentActivity,
+  ToolCallRecord,
+} from "@glados/shared";
+import type { ConfigStore } from "../config/store.js";
+import type { GladosDatabase } from "../db/database.js";
+import type { VaultService } from "../memory/vault.js";
+import type { ModelResolver } from "../models/resolver.js";
+import type { AgentRegistry } from "../agents/loader.js";
+import type { SkillsRegistry } from "../skills/loader.js";
+import type { McpManager } from "../mcp/manager.js";
+import type {
+  PendingImageAttachment,
+  ReadFileRecord,
+  ToolCatalog,
+  ToolExecutionContext,
+} from "../tools/catalog.js";
+import type { ToolResultStore } from "./tool-result-store.js";
+
+const MAX_MAIN_TURNS = 14;
+const MAX_CHILD_TURNS = 8;
+const MICROCOMPACT_TRIGGER_MESSAGES = 18;
+
+export interface RunChatParams {
+  sessionId: string;
+  userContent: string;
+  modelOverride?: string;
+  agentOverride?: string;
+  permissionMode?: PermissionMode;
+  desktopMode?: DesktopMode;
+  emit: (event: ServerWsMessage) => void;
+  signal?: AbortSignal;
+}
+
+/**
+ * Micro-compacts older tool outputs in long ReAct loops without paying for an extra LLM call.
+ */
+export function microcompactMessages(messages: CoreMessage[]): CoreMessage[] {
+  if (messages.length <= MICROCOMPACT_TRIGGER_MESSAGES) {
+    return messages;
+  }
+
+  const preserveTailCount = 8;
+  const cutoff = messages.length - preserveTailCount;
+
+  return messages.map((msg, idx) => {
+    if (idx >= cutoff || msg.role !== "tool" || !Array.isArray(msg.content)) {
+      return msg;
+    }
+    return {
+      ...msg,
+      content: msg.content.map((part) => {
+        if (part.type === "tool-result" && typeof part.result === "string" && part.result.length > 400) {
+          return {
+            ...part,
+            result: `[Cleared older ${part.toolName} output (${part.result.length} chars) to preserve context]`,
+          };
+        }
+        return part;
+      }),
+    };
+  });
+}
+
+function buildSystemPrompt(params: {
+  agent: AgentDefinition;
+  userProfile: string;
+  customAgents: AgentDefinition[];
+  enabledSkills: SkillSummary[];
+  connectedMcpServers: McpServerStatus[];
+  preloadedSkill?: SkillDefinition;
+  workspaceRoot: string;
+  vaultRoot: string;
+  permissionMode: PermissionMode;
+  desktopMode: DesktopMode;
+  isChild: boolean;
+}): string {
+  const staticParts: string[] = [params.agent.instructions.trim()];
+
+  if (!params.isChild && params.customAgents.length > 0) {
+    const agentLines = params.customAgents.map(
+      (a) => `- \`${a.name}\` (${a.displayName}): ${a.description}${a.model ? ` [model: ${a.model}]` : ""}`
+    );
+    staticParts.push(
+      [
+        "## Agentes del Sistema Disponibles (delegación con `delegate_to_agent`)",
+        ...agentLines,
+        "También puedes crear subagentes efímeros con `spawn_subagent` para exploraciones paralelas o aisladas.",
+      ].join("\n")
+    );
+  }
+
+  if (!params.isChild && params.enabledSkills.length > 0) {
+    const skillLines = params.enabledSkills.map(
+      (s) =>
+        `- \`${s.name}\` (${s.source}): ${s.description}${s.tags.length > 0 ? ` [${s.tags.join(", ")}]` : ""}`
+    );
+    staticParts.push(
+      [
+        "## Skills Dinámicas Instaladas (estándar SKILL.md — carga bajo demanda)",
+        ...skillLines,
+        "Cuando una tarea encaje con una de estas skills, llama primero a `skill_read({ name })` para leer su procedimiento exacto antes de actuar. Puedes crear o actualizar skills con `skill_save`.",
+      ].join("\n")
+    );
+  }
+
+  if (!params.isChild && params.connectedMcpServers.length > 0) {
+    const mcpLines = params.connectedMcpServers.map(
+      (srv) => `- \`${srv.config.name}\` (${srv.config.transport}, ${srv.toolCount} tools: ${srv.tools.slice(0, 6).map((t) => `\`${t.fullName}\``).join(", ")}${srv.toolCount > 6 ? ", …" : ""})`
+    );
+    staticParts.push(
+      [
+        "## Servidores MCP Conectados (Model Context Protocol)",
+        ...mcpLines,
+        "Puedes invocar directamente sus herramientas `mcp__<servidor>__<herramienta>` igual que cualquier herramienta nativa.",
+      ].join("\n")
+    );
+  }
+
+  if (params.preloadedSkill) {
+    staticParts.push(
+      [
+        `## SKILL ACTIVADA EXPLÍCITAMENTE POR EL USUARIO: \`/${params.preloadedSkill.name}\``,
+        `Ruta: ${params.preloadedSkill.filePath}`,
+        "Sigue exactamente estas instrucciones:",
+        "",
+        params.preloadedSkill.instructions,
+      ].join("\n")
+    );
+  }
+
+  const dynamicParts: string[] = [
+    "--- CONTEXTO DE SESIÓN ACTUAL ---",
+    `Fecha y hora local: ${new Date().toISOString()}`,
+    `Workspace activo: ${params.workspaceRoot}`,
+    `Vault Obsidian: ${params.vaultRoot}`,
+    `Modo de permisos: ${params.permissionMode}`,
+    `Control de escritorio (Skydive/Windows): ${params.desktopMode}`,
+    "Memoria neuronal (Vault Obsidian): organiza el conocimiento duradero en carpetas y subcarpetas temáticas (`vault_list_folders`, `vault_create_folder`, `vault_move`, `vault_write`) en lugar de acumular todo en la raíz, enlaza siempre conceptos relacionados con `[[wikilinks]]` para formar caminos neuronales y usa `vault_graph` para recorrer ideas conectadas.",
+    "Interfaz de voz: la consola web de GLaDOS incluye micrófono (STT) y síntesis de voz (TTS) integrada; cuando el usuario activa 'Voz: ON', tus respuestas se leen en voz alta automáticamente, así que no digas que careces de salida de voz.",
+  ];
+
+  if (params.desktopMode !== "off") {
+    dynamicParts.push(
+      [
+        "## Reglas de Control de Escritorio y Visión (IMPORTANTE — completa TODOS los pasos y verifica visualmente):",
+        "- **TIENES VISIÓN REAL:** al llamar a `desktop_screenshot(windowTitle, annotate: true)`, la imagen PNG (con cajas numeradas Set-of-Marks y coordenadas reales) se adjunta automáticamente en tu siguiente turno para que puedas VER la pantalla y confirmar si un clic o un texto entró de verdad.",
+        "- NO te detengas tras solo abrir o enfocar una ventana si el usuario pidió acciones posteriores.",
+        "- Usa las tools semánticas en vivo (`desktop_click_element`, `desktop_type_into`, `desktop_move_window`) y comprueba el campo `hasKeyboardFocus` y `otherMatches`.",
+        "- En WhatsApp Desktop: si el chat ya está abierto, NO vuelvas a clicar el nombre del contacto en la cabecera superior (eso abre Info del contacto); haz `desktop_screenshot(windowTitle: 'WhatsApp', annotate: true)` para ver qué hay en pantalla, o usa `desktop_click_element(windowTitle: 'WhatsApp', query: '<contacto>', controlType: 'dataitem')` para la lista de chats. Luego escribe con `desktop_type_into(windowTitle: 'WhatsApp', query: 'Escribir un mensaje', text: '...', clear: true, pressEnter: false)` y, si `verifySource` es `visual_recommended`, confirma visualmente con `desktop_screenshot(windowTitle: 'WhatsApp', annotate: false)`.",
+        "- En reproductores de vídeo web (Chrome/YouTube): tras enfocar/traer la ventana (`desktop_move_window` si está en otro monitor), usa `desktop_click_element(query: 'play')`, clic en centro o `desktop_media_key('play_pause')`.",
+      ].join("\n")
+    );
+  }
+
+  if (!params.isChild && params.userProfile.trim()) {
+    dynamicParts.push("", "## Perfil del Usuario (USER.md)", params.userProfile.trim());
+  }
+
+  return `${staticParts.join("\n\n")}\n\n${dynamicParts.join("\n")}`;
+}
+
+export class ReactEngine {
+  private readonly sessionReadFiles = new Map<string, Map<string, ReadFileRecord>>();
+
+  constructor(
+    private readonly configStore: ConfigStore,
+    private readonly database: GladosDatabase,
+    private readonly vault: VaultService,
+    private readonly modelResolver: ModelResolver,
+    private readonly agentRegistry: AgentRegistry,
+    private readonly toolCatalog: ToolCatalog,
+    private readonly toolResultStore: ToolResultStore,
+    private readonly skillsRegistry?: SkillsRegistry,
+    private readonly mcpManager?: McpManager
+  ) {}
+
+  private getSessionReadMap(sessionId: string): Map<string, ReadFileRecord> {
+    let map = this.sessionReadFiles.get(sessionId);
+    if (!map) {
+      map = new Map<string, ReadFileRecord>();
+      this.sessionReadFiles.set(sessionId, map);
+    }
+    return map;
+  }
+
+  private resolveTargetAgent(
+    userContent: string,
+    agentOverride?: string
+  ): { agent: AgentDefinition; cleanedMessage: string } {
+    if (agentOverride) {
+      const explicit = this.agentRegistry.get(agentOverride);
+      if (explicit) {
+        return { agent: explicit, cleanedMessage: userContent };
+      }
+    }
+
+    const mentionMatch = userContent.match(/^@([a-z0-9_-]+)\s+([\s\S]+)$/i);
+    if (mentionMatch?.[1] && mentionMatch[2]) {
+      const candidate = this.agentRegistry.get(mentionMatch[1]);
+      if (candidate) {
+        return { agent: candidate, cleanedMessage: mentionMatch[2].trim() };
+      }
+    }
+
+    return {
+      agent: this.agentRegistry.getGladosAgent(),
+      cleanedMessage: userContent,
+    };
+  }
+
+  async runChatTurn(params: RunChatParams): Promise<ChatMessage> {
+    const config = this.configStore.get();
+    const session = this.database.getSession(params.sessionId);
+    if (!session) {
+      throw new Error(`Session not found: ${params.sessionId}`);
+    }
+
+    const { agent, cleanedMessage: agentCleaned } = this.resolveTargetAgent(
+      params.userContent,
+      params.agentOverride ?? (session.agentName !== "glados" ? session.agentName : undefined)
+    );
+
+    // Support explicit /skill-name slash invocation (e.g. "/whatsapp-desktop escribe hola")
+    let cleanedMessage = agentCleaned;
+    let preloadedSkill: SkillDefinition | undefined;
+    const slashMatch = agentCleaned.match(/^\/([a-z0-9][a-z0-9_-]*)(?:\s+([\s\S]*))?$/i);
+    if (slashMatch?.[1] && this.skillsRegistry) {
+      const matchedSkill = this.skillsRegistry.get(slashMatch[1]);
+      if (matchedSkill) {
+        preloadedSkill = matchedSkill;
+        const remainder = slashMatch[2]?.trim();
+        cleanedMessage = remainder || `Ejecuta la skill "${matchedSkill.name}".`;
+      }
+    }
+
+    // Persist user message first
+    this.database.appendMessage({
+      sessionId: params.sessionId,
+      role: "user",
+      content: params.userContent,
+    });
+
+    // Auto-title brand new sessions from the first user prompt
+    const history = this.database.getMessages(params.sessionId);
+    if (history.length === 1 && session.title === "Nueva prueba") {
+      const autoTitle = params.userContent.replace(/\s+/g, " ").trim().slice(0, 56);
+      if (autoTitle) {
+        this.database.updateSession(params.sessionId, { title: autoTitle });
+      }
+    }
+
+    const effectiveModelId =
+      params.modelOverride?.trim() ||
+      session.modelOverride?.trim() ||
+      agent.model?.trim() ||
+      config.defaultModel;
+
+    const permissionMode = params.permissionMode ?? config.permissionMode;
+    const desktopMode: DesktopMode = params.desktopMode ?? "off";
+    const runId = crypto.randomUUID();
+
+    params.emit({
+      type: "chat.started",
+      sessionId: params.sessionId,
+      runId,
+      agentName: agent.name,
+      model: effectiveModelId,
+    });
+
+    const coreMessages: CoreMessage[] = history.slice(-24).map((m, idx, arr) => ({
+      role: m.role,
+      content: idx === arr.length - 1 && m.role === "user" ? cleanedMessage : m.content,
+    }));
+
+    const toolCallsLog: ToolCallRecord[] = [];
+    const subagentsLog: SubagentActivity[] = [];
+
+    const result = await this.executeLoop({
+      sessionId: params.sessionId,
+      runId,
+      agent,
+      preloadedSkill,
+      modelId: effectiveModelId,
+      messages: coreMessages,
+      permissionMode,
+      desktopMode,
+      emit: params.emit,
+      signal: params.signal,
+      depth: 0,
+      maxTurns: MAX_MAIN_TURNS,
+      toolCallsLog,
+      subagentsLog,
+    });
+
+    const assistantMessage = this.database.appendMessage({
+      sessionId: params.sessionId,
+      role: "assistant",
+      content: result.text || "(Sin respuesta textual)",
+      agentName: agent.name,
+      model: effectiveModelId,
+      toolCalls: toolCallsLog.length > 0 ? toolCallsLog : undefined,
+      subagents: subagentsLog.length > 0 ? subagentsLog : undefined,
+    });
+
+    params.emit({
+      type: "chat.done",
+      sessionId: params.sessionId,
+      runId,
+      message: assistantMessage,
+      usage: result.usage,
+    });
+
+    return assistantMessage;
+  }
+
+  private async executeLoop(params: {
+    sessionId: string;
+    runId: string;
+    agent: AgentDefinition;
+    preloadedSkill?: SkillDefinition;
+    modelId: string;
+    messages: CoreMessage[];
+    permissionMode: PermissionMode;
+    desktopMode: DesktopMode;
+    emit: (event: ServerWsMessage) => void;
+    signal?: AbortSignal;
+    depth: number;
+    maxTurns: number;
+    subagentId?: string;
+    toolCallsLog: ToolCallRecord[];
+    subagentsLog: SubagentActivity[];
+  }): Promise<{ text: string; usage: { inputTokens: number; outputTokens: number } }> {
+    const config = this.configStore.get();
+    const resolved = this.modelResolver.resolve(params.modelId);
+    const { user: userProfile } = this.vault.getCorePromptFiles();
+    const isChild = params.depth > 0;
+
+    const connectedMcpServers =
+      !isChild && this.mcpManager
+        ? this.mcpManager.listStatuses().filter((s) => s.status === "connected" && s.toolCount > 0)
+        : [];
+
+    const systemPrompt = buildSystemPrompt({
+      agent: params.agent,
+      userProfile,
+      customAgents: isChild ? [] : this.agentRegistry.listCustomAgents(),
+      enabledSkills: isChild || !this.skillsRegistry ? [] : this.skillsRegistry.listEnabledSummaries(),
+      connectedMcpServers,
+      preloadedSkill: isChild ? undefined : params.preloadedSkill,
+      workspaceRoot: config.workspacePath,
+      vaultRoot: this.vault.getRoot(),
+      permissionMode: params.permissionMode,
+      desktopMode: params.desktopMode,
+      isChild,
+    });
+
+    const allowedTools = this.toolCatalog
+      .getAllowed(params.agent.tools)
+      .filter((def) => {
+        if (def.descriptor.category !== "desktop") return true;
+        if (params.desktopMode === "off") return false;
+        if (params.desktopMode === "observe") return def.descriptor.readOnly;
+        return true;
+      });
+    const aiTools: ToolSet = {};
+    for (const def of allowedTools) {
+      aiTools[def.descriptor.name] = tool({
+        description: def.descriptor.description,
+        parameters: def.parameters,
+      });
+    }
+
+    // Attach dynamic tools from all connected MCP servers
+    if (this.mcpManager && (!isChild || params.agent.name === "glados")) {
+      for (const mcpTool of this.mcpManager.listConnectedTools()) {
+        aiTools[mcpTool.fullName] = tool({
+          description: `[MCP:${mcpTool.serverName}] ${mcpTool.description}`,
+          parameters: jsonSchema(mcpTool.inputSchema),
+        });
+      }
+    }
+
+    const messages: CoreMessage[] = [...params.messages];
+    const readFiles = this.getSessionReadMap(params.sessionId);
+    let finalText = "";
+    let totalInputTokens = 0;
+    let totalOutputTokens = 0;
+
+    const runChildAgent: ToolExecutionContext["runChildAgent"] = async (childParams) => {
+      const subagentId = crypto.randomUUID().slice(0, 8);
+      const isNamedAgent = childParams.agentName !== "subagent";
+      const childModelId =
+        childParams.modelOverride?.trim() ||
+        (isNamedAgent ? params.modelId : config.fastModel?.trim() || params.modelId) ||
+        config.defaultModel;
+
+      const activity: SubagentActivity = {
+        subagentId,
+        agentName: childParams.agentName,
+        goal: childParams.goal,
+        model: childModelId,
+        status: "running",
+      };
+      params.subagentsLog.push(activity);
+
+      params.emit({
+        type: "chat.subagent_start",
+        sessionId: params.sessionId,
+        runId: params.runId,
+        subagentId,
+        agentName: childParams.agentName,
+        goal: childParams.goal,
+        model: childModelId,
+      });
+
+      try {
+        const childAgentDef: AgentDefinition = {
+          name: childParams.agentName,
+          displayName: childParams.agentName,
+          description: childParams.goal,
+          model: childModelId,
+          temperature: childParams.temperature ?? 0.2,
+          tools: childParams.tools ?? [],
+          instructions:
+            childParams.instructions ??
+            "You are a focused Aperture Science subagent. Accomplish the task and return a concise summary.",
+          isSystem: false,
+        };
+
+        const childResult = await this.executeLoop({
+          sessionId: params.sessionId,
+          runId: params.runId,
+          agent: childAgentDef,
+          modelId: childModelId,
+          messages: [{ role: "user", content: childParams.goal }],
+          permissionMode: params.permissionMode,
+          desktopMode: params.desktopMode,
+          emit: params.emit,
+          signal: params.signal,
+          depth: params.depth + 1,
+          maxTurns: MAX_CHILD_TURNS,
+          subagentId,
+          toolCallsLog: params.toolCallsLog,
+          subagentsLog: params.subagentsLog,
+        });
+
+        totalInputTokens += childResult.usage.inputTokens;
+        totalOutputTokens += childResult.usage.outputTokens;
+
+        activity.status = "completed";
+        activity.summary = childResult.text.slice(0, 600);
+        params.emit({
+          type: "chat.subagent_end",
+          sessionId: params.sessionId,
+          runId: params.runId,
+          subagentId,
+          summary: activity.summary,
+          isError: false,
+        });
+
+        return childResult.text || "(Subagent completed with empty output)";
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        activity.status = "error";
+        activity.isError = true;
+        activity.summary = message;
+        params.emit({
+          type: "chat.subagent_end",
+          sessionId: params.sessionId,
+          runId: params.runId,
+          subagentId,
+          summary: message,
+          isError: true,
+        });
+        throw error;
+      }
+    };
+
+    for (let turn = 0; turn < params.maxTurns; turn++) {
+      if (params.signal?.aborted) {
+        throw new Error("Execution aborted by user.");
+      }
+
+      const compacted = microcompactMessages(messages);
+      const stream = streamText({
+        model: resolved.languageModel,
+        system: systemPrompt,
+        messages: compacted,
+        tools: Object.keys(aiTools).length > 0 ? aiTools : undefined,
+        temperature: params.agent.temperature ?? 0.3,
+        abortSignal: params.signal,
+      });
+
+      let stepText = "";
+      for await (const part of stream.fullStream) {
+        if (part.type === "text-delta") {
+          stepText += part.textDelta;
+          if (!isChild) {
+            params.emit({
+              type: "chat.delta",
+              sessionId: params.sessionId,
+              runId: params.runId,
+              text: part.textDelta,
+              subagentId: params.subagentId,
+            });
+          }
+        } else if (part.type === "error") {
+          throw part.error instanceof Error ? part.error : new Error(String(part.error));
+        }
+      }
+
+      const [toolCalls, usage] = await Promise.all([stream.toolCalls, stream.usage]);
+      totalInputTokens += Number.isFinite(usage.promptTokens) ? usage.promptTokens : 0;
+      totalOutputTokens += Number.isFinite(usage.completionTokens) ? usage.completionTokens : 0;
+
+      if (stepText) {
+        finalText = finalText ? `${finalText}\n\n${stepText}` : stepText;
+      }
+
+      if (!toolCalls || toolCalls.length === 0) {
+        break;
+      }
+
+      messages.push({
+        role: "assistant",
+        content: [
+          ...(stepText ? [{ type: "text" as const, text: stepText }] : []),
+          ...toolCalls.map((tc) => ({
+            type: "tool-call" as const,
+            toolCallId: tc.toolCallId,
+            toolName: tc.toolName,
+            args: tc.args,
+          })),
+        ],
+      });
+
+      const pendingImages: PendingImageAttachment[] = [];
+
+      const execCtx: ToolExecutionContext = {
+        sessionId: params.sessionId,
+        runId: params.runId,
+        workspaceRoot: config.workspacePath,
+        permissionMode: params.permissionMode,
+        desktopMode: params.desktopMode,
+        readFiles,
+        pendingImages,
+        emit: params.emit,
+        signal: params.signal,
+        depth: params.depth,
+        subagentId: params.subagentId,
+        runChildAgent,
+      };
+
+      // Execute consecutive pure read-only non-desktop calls in parallel, while preserving
+      // strict sequential order whenever mutating or desktop_* calls appear in the batch.
+      // (Prevents e.g. [desktop_type_into, desktop_wait, desktop_screenshot] from running screenshot before typing!)
+      const hasOrderSensitiveTool = toolCalls.some((tc) => {
+        const def = this.toolCatalog.get(tc.toolName);
+        if (!def) {
+          const mcpTool = this.mcpManager?.findTool(tc.toolName);
+          return !mcpTool?.readOnlyHint;
+        }
+        return !def.descriptor.readOnly || def.descriptor.category === "desktop";
+      });
+
+      const executeSingle = async (tc: (typeof toolCalls)[number]) => {
+        const startedAt = Date.now();
+        params.emit({
+          type: "chat.tool_start",
+          sessionId: params.sessionId,
+          runId: params.runId,
+          toolCallId: tc.toolCallId,
+          toolName: tc.toolName,
+          args: tc.args,
+          subagentId: params.subagentId,
+        });
+
+        const def = this.toolCatalog.get(tc.toolName);
+        let outcome: { output: string; isError: boolean };
+        if (def) {
+          outcome = await this.toolCatalog.invokeWithGuards(def, tc.args, execCtx);
+        } else if (tc.toolName.startsWith("mcp__") && this.mcpManager) {
+          outcome = await this.toolCatalog.invokeMcpToolWithGuards(tc.toolName, tc.args, execCtx);
+        } else {
+          outcome = { output: `Unknown tool: ${tc.toolName}`, isError: true };
+        }
+
+        const safeOutput = this.toolResultStore.maybeOffload(
+          params.sessionId,
+          tc.toolCallId,
+          outcome.output
+        );
+        const durationMs = Date.now() - startedAt;
+
+        const record: ToolCallRecord = {
+          toolCallId: tc.toolCallId,
+          toolName: tc.toolName,
+          args: tc.args,
+          result: safeOutput.slice(0, 4000),
+          isError: outcome.isError,
+          durationMs,
+          subagentId: params.subagentId,
+        };
+        params.toolCallsLog.push(record);
+
+        params.emit({
+          type: "chat.tool_result",
+          sessionId: params.sessionId,
+          runId: params.runId,
+          toolCallId: tc.toolCallId,
+          toolName: tc.toolName,
+          result: safeOutput.slice(0, 4000),
+          isError: outcome.isError,
+          durationMs,
+          subagentId: params.subagentId,
+        });
+
+        return {
+          toolCallId: tc.toolCallId,
+          toolName: tc.toolName,
+          output: safeOutput,
+          isError: outcome.isError,
+        };
+      };
+
+      const executedResults: Array<Awaited<ReturnType<typeof executeSingle>>> = [];
+      if (hasOrderSensitiveTool) {
+        for (const tc of toolCalls) {
+          executedResults.push(await executeSingle(tc));
+        }
+      } else {
+        executedResults.push(...(await Promise.all(toolCalls.map((tc) => executeSingle(tc)))));
+      }
+
+      const resultById = new Map(executedResults.map((r) => [r.toolCallId, r]));
+
+      messages.push({
+        role: "tool",
+        content: toolCalls.map((tc) => {
+          const r = resultById.get(tc.toolCallId)!;
+          return {
+            type: "tool-result" as const,
+            toolCallId: r.toolCallId,
+            toolName: r.toolName,
+            result: r.output,
+            isError: r.isError,
+          };
+        }),
+      });
+
+      // Inject captured screenshots as real multimodal image attachments for the next ReAct turn
+      if (pendingImages.length > 0) {
+        // Prune older injected screenshot messages so we never bloat context with stale PNGs
+        for (let idx = messages.length - 1; idx >= 0; idx--) {
+          const m = messages[idx];
+          if (
+            m &&
+            m.role === "user" &&
+            Array.isArray(m.content) &&
+            m.content.some((p) => p.type === "image")
+          ) {
+            messages[idx] = {
+              role: "user",
+              content: "[Previous desktop screenshot cleared to save vision tokens]",
+            };
+          }
+        }
+
+        const imageParts: Array<
+          | { type: "text"; text: string }
+          | { type: "image"; image: Buffer; mimeType: string }
+        > = [
+          {
+            type: "text",
+            text: `Visual observation from desktop_screenshot (${pendingImages.map((i) => i.label).join(", ")}). Inspect the image carefully to verify what is actually on screen.`,
+          },
+        ];
+
+        for (const img of pendingImages.slice(-2)) {
+          try {
+            if (fs.existsSync(img.path)) {
+              imageParts.push({
+                type: "image",
+                image: fs.readFileSync(img.path),
+                mimeType: img.mimeType,
+              });
+            }
+          } catch {
+            // ignore unreadable temp screenshot
+          }
+        }
+
+        if (imageParts.length > 1) {
+          messages.push({
+            role: "user",
+            content: imageParts,
+          });
+        }
+      }
+    }
+
+    return {
+      text: finalText,
+      usage: {
+        inputTokens: totalInputTokens,
+        outputTokens: totalOutputTokens,
+      },
+    };
+  }
+}
+

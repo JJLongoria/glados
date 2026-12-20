@@ -1,0 +1,498 @@
+import type {
+  AgentDefinition,
+  ChannelActivity,
+  ChannelConfig,
+  ChannelId,
+  ChannelPublicStatus,
+  ChatMessage,
+  ChatSession,
+  CliStatus,
+  CronJob,
+  CronRun,
+  CronScheduleType,
+  GladosConfig,
+  LocalModelDiscovery,
+  McpServerConfig,
+  McpServerStatus,
+  OAuthFlowMethod,
+  OAuthFlowState,
+  PermissionMode,
+  ProviderEntry,
+  PublicProviderStatus,
+  SkillDefinition,
+  SkillsShListing,
+  SkillSummary,
+  ToolDescriptor,
+  VaultGraph,
+  VaultNote,
+  VaultNoteSummary,
+  VaultSearchResult,
+} from "@glados/shared";
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      ...(init?.headers ?? {}),
+    },
+  });
+  const data = (await res.json().catch(() => ({}))) as { error?: string } & T;
+  if (!res.ok) {
+    throw new Error(data.error || `Request failed (${res.status})`);
+  }
+  return data;
+}
+
+export const api = {
+  getConfig: () =>
+    requestJson<{ config: GladosConfig; providers: PublicProviderStatus[] }>("/api/config"),
+
+  updateConfig: (patch: {
+    setupCompleted?: boolean;
+    defaultModel?: string;
+    fastModel?: string;
+    vaultPath?: string;
+    workspacePath?: string;
+    permissionMode?: PermissionMode;
+  }) =>
+    requestJson<{ config: GladosConfig; providers: PublicProviderStatus[] }>("/api/config", {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+
+  upsertProvider: (id: string, entry: ProviderEntry, apiKey?: string) =>
+    requestJson<{ provider: PublicProviderStatus }>(`/api/providers/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      body: JSON.stringify({ entry, apiKey }),
+    }),
+
+  deleteProviderKey: (id: string) =>
+    requestJson<{ provider: PublicProviderStatus | null }>(
+      `/api/providers/${encodeURIComponent(id)}/key`,
+      { method: "DELETE" }
+    ),
+
+  discoverLocalModels: () =>
+    requestJson<{ local: LocalModelDiscovery[]; clis: CliStatus[] }>("/api/models/discover"),
+
+  getCliStatus: () => requestJson<{ clis: CliStatus[] }>("/api/cli/status"),
+
+  testModel: (modelId: string) =>
+    requestJson<{ ok: boolean; reply?: string; error?: string; latencyMs: number }>(
+      "/api/models/test",
+      {
+        method: "POST",
+        body: JSON.stringify({ modelId }),
+      }
+    ),
+
+  startOAuthFlow: (method: OAuthFlowMethod) =>
+    requestJson<{ flow: OAuthFlowState }>("/api/auth/oauth/start", {
+      method: "POST",
+      body: JSON.stringify({ method }),
+    }),
+
+  pollOAuthFlow: (flowId: string) =>
+    requestJson<{ flow: OAuthFlowState }>(`/api/auth/oauth/flow/${encodeURIComponent(flowId)}`),
+
+  cancelOAuthFlow: (flowId: string) =>
+    requestJson<{ ok: boolean }>(`/api/auth/oauth/cancel/${encodeURIComponent(flowId)}`, {
+      method: "POST",
+    }),
+
+  importGhCliToken: () =>
+    requestJson<{ ok: boolean; label?: string; error?: string }>("/api/auth/oauth/gh-import", {
+      method: "POST",
+    }),
+
+  logoutOAuth: (providerId: string) =>
+    requestJson<{ ok: boolean; providers: PublicProviderStatus[] }>(
+      `/api/auth/oauth/${encodeURIComponent(providerId)}`,
+      { method: "DELETE" }
+    ),
+
+  getTools: () => requestJson<{ tools: ToolDescriptor[] }>("/api/tools"),
+
+  listAgents: () => requestJson<{ agents: AgentDefinition[] }>("/api/agents"),
+
+  saveAgent: (agent: Omit<AgentDefinition, "isSystem" | "filePath">) =>
+    requestJson<{ agent: AgentDefinition }>(`/api/agents/${encodeURIComponent(agent.name)}`, {
+      method: "PUT",
+      body: JSON.stringify(agent),
+    }),
+
+  deleteAgent: (name: string) =>
+    requestJson<{ ok: boolean }>(`/api/agents/${encodeURIComponent(name)}`, {
+      method: "DELETE",
+    }),
+
+  listSessions: () => requestJson<{ sessions: ChatSession[] }>("/api/sessions"),
+
+  createSession: (params?: { title?: string; agentName?: string; modelOverride?: string }) =>
+    requestJson<{ session: ChatSession }>("/api/sessions", {
+      method: "POST",
+      body: JSON.stringify(params ?? {}),
+    }),
+
+  updateSession: (
+    id: string,
+    patch: { title?: string; agentName?: string; modelOverride?: string | null }
+  ) =>
+    requestJson<{ session: ChatSession }>(`/api/sessions/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+
+  deleteSession: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+
+  getSessionMessages: (id: string) =>
+    requestJson<{ session: ChatSession; messages: ChatMessage[] }>(
+      `/api/sessions/${encodeURIComponent(id)}/messages`
+    ),
+
+  listVaultNotes: () =>
+    requestJson<{ vaultPath: string; notes: VaultNoteSummary[]; folders: string[] }>(
+      "/api/vault/notes"
+    ),
+
+  createVaultFolder: (path: string) =>
+    requestJson<{ folder: string; folders: string[] }>("/api/vault/folders", {
+      method: "POST",
+      body: JSON.stringify({ path }),
+    }),
+
+  moveVaultNote: (fromPath: string, toPath: string) =>
+    requestJson<{ note: VaultNote }>("/api/vault/move", {
+      method: "POST",
+      body: JSON.stringify({ fromPath, toPath }),
+    }),
+
+  getVaultGraph: (opts?: { tags?: boolean; phantoms?: boolean }) =>
+    requestJson<{ graph: VaultGraph }>(
+      `/api/vault/graph?tags=${opts?.tags ? "1" : "0"}&phantoms=${opts?.phantoms === false ? "0" : "1"}`
+    ),
+
+  searchVault: (query: string) =>
+    requestJson<{ results: VaultSearchResult[] }>(
+      `/api/vault/search?q=${encodeURIComponent(query)}`
+    ),
+
+  readVaultNote: (notePath: string) =>
+    requestJson<{ note: VaultNote }>(`/api/vault/note?path=${encodeURIComponent(notePath)}`),
+
+  writeVaultNote: (notePath: string, content: string) =>
+    requestJson<{ note: VaultNote }>("/api/vault/note", {
+      method: "PUT",
+      body: JSON.stringify({ path: notePath, content }),
+    }),
+
+  deleteVaultNote: (notePath: string) =>
+    requestJson<{ ok: boolean }>(`/api/vault/note?path=${encodeURIComponent(notePath)}`, {
+      method: "DELETE",
+    }),
+
+  reindexVault: () => requestJson<{ ok: boolean; count: number }>("/api/vault/reindex", { method: "POST" }),
+
+  getVoiceStatus: () =>
+    requestJson<{
+      ready: boolean;
+      loading: boolean;
+      model: string;
+      cacheDir: string;
+      error: string | null;
+    }>("/api/voice/status"),
+
+  warmupVoice: () =>
+    requestJson<{ ok: boolean }>("/api/voice/warmup", { method: "POST" }),
+
+  listNeuralVoices: () =>
+    requestJson<{
+      available: boolean;
+      voices: Array<{ id: string; label: string; lang: string; gender: "female" | "male" }>;
+    }>("/api/voice/tts/voices"),
+
+  synthesizeNeuralSpeech: async (
+    payload: { text: string; voice?: string; rate?: number; pitch?: number },
+    signal?: AbortSignal
+  ): Promise<ArrayBuffer> => {
+    const res = await fetch("/api/voice/tts/speak", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal,
+    });
+    if (!res.ok) {
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(data.error || `Neural TTS failed (${res.status})`);
+    }
+    return res.arrayBuffer();
+  },
+
+  getOverlayStatus: () =>
+    requestJson<{
+      available: boolean;
+      running: boolean;
+      pid: number | null;
+      error: string | null;
+    }>("/api/overlay/status"),
+
+  startOverlay: (origin?: string) =>
+    requestJson<{
+      available: boolean;
+      running: boolean;
+      pid: number | null;
+      error: string | null;
+    }>("/api/overlay/start", {
+      method: "POST",
+      body: JSON.stringify(origin ? { origin } : {}),
+    }),
+
+  stopOverlay: () =>
+    requestJson<{
+      available: boolean;
+      running: boolean;
+      pid: number | null;
+      error: string | null;
+    }>("/api/overlay/stop", { method: "POST" }),
+
+  listSkills: () =>
+    requestJson<{ skills: SkillSummary[]; skillsDir: string }>("/api/skills"),
+
+  getSkill: (name: string) =>
+    requestJson<{ skill: SkillDefinition }>(`/api/skills/${encodeURIComponent(name)}`),
+
+  saveSkill: (
+    name: string,
+    payload: {
+      description: string;
+      instructions: string;
+      tags?: string[];
+      enabled?: boolean;
+    }
+  ) =>
+    requestJson<{ skill: SkillDefinition }>(`/api/skills/${encodeURIComponent(name)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+
+  importSkill: (rawMarkdown: string, fallbackName?: string) =>
+    requestJson<{ skill: SkillDefinition }>("/api/skills/import", {
+      method: "POST",
+      body: JSON.stringify({ rawMarkdown, fallbackName }),
+    }),
+
+  toggleSkill: (name: string, enabled: boolean) =>
+    requestJson<{ skill: SkillDefinition }>(
+      `/api/skills/${encodeURIComponent(name)}/toggle`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ enabled }),
+      }
+    ),
+
+  deleteSkill: (name: string) =>
+    requestJson<{ ok: boolean }>(`/api/skills/${encodeURIComponent(name)}`, {
+      method: "DELETE",
+    }),
+
+  searchSkillsRegistry: (query: string, limit = 15) =>
+    requestJson<{ query: string; results: SkillsShListing[] }>(
+      `/api/skills/registry/search?q=${encodeURIComponent(query)}&limit=${limit}`
+    ),
+
+  installSkillFromRegistry: (spec: string) =>
+    requestJson<{
+      skill: SkillDefinition;
+      installedFiles: string[];
+      sourceUrl: string;
+    }>("/api/skills/registry/install", {
+      method: "POST",
+      body: JSON.stringify({ spec }),
+    }),
+
+  listMcpServers: () =>
+    requestJson<{ servers: McpServerStatus[]; configFile: string }>("/api/mcp/servers"),
+
+  saveMcpServer: (name: string, config: McpServerConfig & { autoConnect?: boolean }) =>
+    requestJson<{ server: McpServerStatus }>(`/api/mcp/servers/${encodeURIComponent(name)}`, {
+      method: "PUT",
+      body: JSON.stringify(config),
+    }),
+
+  importMcpJson: (rawJson: string, autoConnect = true) =>
+    requestJson<{ servers: McpServerStatus[] }>("/api/mcp/import", {
+      method: "POST",
+      body: JSON.stringify({ rawJson, autoConnect }),
+    }),
+
+  connectMcpServer: (name: string) =>
+    requestJson<{ server: McpServerStatus }>(
+      `/api/mcp/servers/${encodeURIComponent(name)}/connect`,
+      { method: "POST" }
+    ),
+
+  disconnectMcpServer: (name: string) =>
+    requestJson<{ server: McpServerStatus }>(
+      `/api/mcp/servers/${encodeURIComponent(name)}/disconnect`,
+      { method: "POST" }
+    ),
+
+  toggleMcpServer: (name: string, enabled: boolean) =>
+    requestJson<{ server: McpServerStatus }>(
+      `/api/mcp/servers/${encodeURIComponent(name)}/toggle`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ enabled }),
+      }
+    ),
+
+  deleteMcpServer: (name: string) =>
+    requestJson<{ ok: boolean }>(`/api/mcp/servers/${encodeURIComponent(name)}`, {
+      method: "DELETE",
+    }),
+
+  listCronJobs: () => requestJson<{ jobs: CronJob[]; runs: CronRun[] }>("/api/cron/jobs"),
+
+  createCronJob: (payload: {
+    name: string;
+    prompt: string;
+    scheduleType: CronScheduleType;
+    cronExpr?: string | null;
+    runAt?: string | null;
+    delayMinutes?: number;
+    enabled?: boolean;
+    agentName?: string;
+    modelOverride?: string | null;
+    allowMutations?: boolean;
+    speakResult?: boolean;
+    openHud?: boolean;
+    appendToDaily?: boolean;
+  }) =>
+    requestJson<{ job: CronJob }>("/api/cron/jobs", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  updateCronJob: (
+    id: string,
+    patch: Partial<{
+      name: string;
+      prompt: string;
+      scheduleType: CronScheduleType;
+      cronExpr: string | null;
+      runAt: string | null;
+      delayMinutes: number;
+      enabled: boolean;
+      agentName: string;
+      modelOverride: string | null;
+      allowMutations: boolean;
+      speakResult: boolean;
+      openHud: boolean;
+      appendToDaily: boolean;
+    }>
+  ) =>
+    requestJson<{ job: CronJob }>(`/api/cron/jobs/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+
+  toggleCronJob: (id: string, enabled: boolean) =>
+    requestJson<{ job: CronJob }>(`/api/cron/jobs/${encodeURIComponent(id)}/toggle`, {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    }),
+
+  runCronJobNow: (id: string) =>
+    requestJson<{ run: CronRun; job: CronJob }>(`/api/cron/jobs/${encodeURIComponent(id)}/run`, {
+      method: "POST",
+    }),
+
+  deleteCronJob: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/cron/jobs/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+
+  listChannels: () =>
+    requestJson<{ channels: ChannelPublicStatus[]; activity: ChannelActivity[] }>("/api/channels"),
+
+  updateChannel: (
+    id: ChannelId,
+    config: Partial<Omit<ChannelConfig, "id">>,
+    secrets?: Record<string, string | null>
+  ) =>
+    requestJson<{ channel: ChannelPublicStatus }>(`/api/channels/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      body: JSON.stringify({ config, secrets }),
+    }),
+
+  connectChannel: (id: ChannelId) =>
+    requestJson<{ channel: ChannelPublicStatus }>(
+      `/api/channels/${encodeURIComponent(id)}/connect`,
+      { method: "POST" }
+    ),
+
+  disconnectChannel: (id: ChannelId) =>
+    requestJson<{ channel: ChannelPublicStatus }>(
+      `/api/channels/${encodeURIComponent(id)}/disconnect`,
+      { method: "POST" }
+    ),
+
+  authorizeChannelPeer: (id: ChannelId, peerId: string) =>
+    requestJson<{ channel: ChannelPublicStatus }>(
+      `/api/channels/${encodeURIComponent(id)}/authorize`,
+      {
+        method: "POST",
+        body: JSON.stringify({ peerId }),
+      }
+    ),
+
+  resetChannelAuth: (id: ChannelId) =>
+    requestJson<{ channel: ChannelPublicStatus }>(
+      `/api/channels/${encodeURIComponent(id)}/reset-auth`,
+      { method: "POST" }
+    ),
+
+  sendChannelTest: (id: ChannelId, targetId?: string, text?: string) =>
+    requestJson<{ ok: boolean }>(`/api/channels/${encodeURIComponent(id)}/test`, {
+      method: "POST",
+      body: JSON.stringify({ targetId, text }),
+    }),
+
+  transcribeAudio: async (pcm16: Int16Array, lang = "spanish") => {
+    const body = pcm16.buffer.slice(
+      pcm16.byteOffset,
+      pcm16.byteOffset + pcm16.byteLength
+    ) as ArrayBuffer;
+    const res = await fetch(`/api/voice/transcribe?lang=${encodeURIComponent(lang)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body,
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      text?: string;
+      durationMs?: number;
+      model?: string;
+      audioSeconds?: number;
+      error?: string;
+    };
+    if (!res.ok) {
+      throw new Error(data.error || `Transcription failed (${res.status})`);
+    }
+    return {
+      text: data.text ?? "",
+      durationMs: data.durationMs ?? 0,
+      model: data.model ?? "whisper",
+      audioSeconds: data.audioSeconds ?? 0,
+    };
+  },
+};
+
+export function getWsUrl(): string {
+  const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${protocol}//${window.location.host}/ws`;
+}
+

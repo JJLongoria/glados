@@ -1,0 +1,17 @@
+{
+  "name": "@glados/overlay",
+  "version": "0.1.0",
+  "private": true,
+  "description": "GLaDOS Aperture HUD — Floating always-on-top desktop overlay with global hotkeys and targeting reticle",
+  "type": "module",
+  "main": "./src/main.mjs",
+  "scripts": {
+    "start": "node ./src/launch.mjs",
+    "dev": "node ./src/launch.mjs",
+    "typecheck": "node --check src/launch.mjs && node --check src/main.mjs && node --check src/preload.cjs"
+  },
+  "devDependencies": {
+    "electron": "^35.0.0"
+  }
+}
+

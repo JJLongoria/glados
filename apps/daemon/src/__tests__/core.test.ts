@@ -1,0 +1,900 @@
+import fs from "node:fs";
+import { createRequire } from "node:module";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { resolveGladosPaths } from "../config/paths.js";
+import { SecretsStore } from "../config/secrets.js";
+import {
+  OAuthManager,
+  decodeOpenAICodexJwt,
+  deriveCopilotBaseUrlFromToken,
+} from "../auth/oauth-manager.js";
+import { ConfigStore } from "../config/store.js";
+import { GladosDatabase } from "../db/database.js";
+import { VaultService } from "../memory/vault.js";
+import {
+  ModelResolver,
+  isAnthropicOAuthToken,
+  normalizeCodexResponsesBody,
+} from "../models/resolver.js";
+import {
+  buildClaudeStreamJsonInput,
+  extractGladosToolCalls,
+  parseClaudeCliJsonLine,
+  parseGeminiCliJsonLine,
+  serializePromptForCli,
+} from "../models/cli-language-model.js";
+import { translateHotkeyToSendKeys } from "../tools/desktop.js";
+import { cleanWhisperTranscript, pcm16ToFloat32 } from "../voice/stt.js";
+import { formatEdgePitch, formatEdgeRate, NeuralTtsService, sanitizeTextForTts } from "../voice/tts.js";
+import { SkillsRegistry } from "../skills/loader.js";
+import { parseSkillsShSpec } from "../skills/skills-sh.js";
+import { McpManager, parseMcpServersJsonImport } from "../mcp/manager.js";
+import { CronScheduler, computeNextCronRun } from "../cron/scheduler.js";
+import { ChannelManager } from "../channels/manager.js";
+import { splitTextChunks } from "../channels/types.js";
+import { normalizeWhatsAppJid } from "../channels/whatsapp.js";
+import { AgentRegistry } from "../agents/loader.js";
+import { HitlGate } from "../engine/hitl.js";
+import { ToolCatalog, type ToolExecutionContext } from "../tools/catalog.js";
+import { createHonoApp } from "../server/app.js";
+
+describe("GLaDOS Daemon Core E2E", () => {
+  let tmpDir: string;
+  let db: GladosDatabase | undefined;
+  let vault: VaultService | undefined;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "glados-test-"));
+  });
+
+  afterEach(() => {
+    vault?.stopWatching();
+    db?.close();
+    vault = undefined;
+    db = undefined;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("encrypts and reloads API keys with SecretsStore (AES-256-GCM)", () => {
+    const secretsFile = path.join(tmpDir, "secrets.enc");
+    const store1 = new SecretsStore(secretsFile);
+    store1.set("anthropic", "sk-ant-test-12345");
+    expect(store1.get("anthropic")).toBe("sk-ant-test-12345");
+
+    // Verify encrypted on disk (plaintext does not appear)
+    const rawOnDisk = fs.readFileSync(secretsFile, "utf8");
+    expect(rawOnDisk).not.toContain("sk-ant-test-12345");
+
+    // Fresh instance decrypts cleanly
+    const store2 = new SecretsStore(secretsFile);
+    expect(store2.get("anthropic")).toBe("sk-ant-test-12345");
+    store2.delete("anthropic");
+    expect(store2.get("anthropic")).toBeUndefined();
+  });
+
+  it("indexes Obsidian vault notes, FTS5 search, backlinks, and daily notes", () => {
+    const paths = resolveGladosPaths(tmpDir);
+    const secrets = new SecretsStore(paths.secretsFile);
+    const configStore = new ConfigStore(paths, secrets);
+    db = new GladosDatabase(paths.dbFile);
+    vault = new VaultService(configStore.get().vaultPath, db);
+    vault.reindexAll();
+
+    vault.writeNote(
+      "Knowledge/PortalGun.md",
+      `---\ntitle: Aperture Handheld Portal Device\ntags: [aperture, physics]\n---\n\n# Portal Gun\n\nDiseñado en [[SOUL]] para pruebas interdimensionales.\n`
+    );
+
+    const searchHits = vault.search("interdimensionales");
+    expect(searchHits.length).toBe(1);
+    expect(searchHits[0]?.path).toBe("Knowledge/PortalGun.md");
+    expect(searchHits[0]?.tags).toContain("physics");
+
+    const backlinks = vault.getBacklinks("SOUL.md");
+    expect(backlinks).toContain("Knowledge/PortalGun.md");
+
+    const daily = vault.appendDailyNote("Calibración de torretas completada.");
+    expect(daily.path).toMatch(/^Daily\/\d{4}-\d{2}-\d{2}\.md$/);
+    expect(daily.content).toContain("Calibración de torretas completada.");
+  });
+
+  it("manages persistent custom agents with per-agent model overrides", () => {
+    const paths = resolveGladosPaths(tmpDir);
+    const secrets = new SecretsStore(paths.secretsFile);
+    const configStore = new ConfigStore(paths, secrets);
+    db = new GladosDatabase(paths.dbFile);
+    vault = new VaultService(configStore.get().vaultPath, db);
+    const registry = new AgentRegistry(paths.agentsDir, vault, configStore);
+
+    const all = registry.listAll();
+    expect(all.map((a) => a.name)).toContain("glados");
+    expect(all.map((a) => a.name)).toContain("coder");
+    expect(all.map((a) => a.name)).toContain("researcher");
+
+    registry.save({
+      name: "wheatley",
+      displayName: "Wheatley Core",
+      description: "Intelligence dampening sphere",
+      model: "ollama/qwen3:8b",
+      temperature: 0.7,
+      tools: ["vault_search", "fs_read"],
+      instructions: "Try your best not to break Aperture Science.",
+    });
+
+    const loaded = registry.get("wheatley");
+    expect(loaded?.model).toBe("ollama/qwen3:8b");
+    expect(loaded?.tools).toEqual(["vault_search", "fs_read"]);
+    expect(registry.delete("wheatley")).toBe(true);
+    expect(registry.get("wheatley")).toBeUndefined();
+  });
+
+  it("enforces read-before-write guard and HITL approval flow on fs_edit", async () => {
+    const paths = resolveGladosPaths(tmpDir);
+    const secrets = new SecretsStore(paths.secretsFile);
+    const configStore = new ConfigStore(paths, secrets);
+    db = new GladosDatabase(paths.dbFile);
+    vault = new VaultService(configStore.get().vaultPath, db);
+    const registry = new AgentRegistry(paths.agentsDir, vault, configStore);
+    const hitl = new HitlGate();
+    const catalog = new ToolCatalog(vault, registry, hitl);
+
+    const workspace = path.join(tmpDir, "workspace");
+    fs.mkdirSync(workspace, { recursive: true });
+    const sampleFile = path.join(workspace, "hello.txt");
+    fs.writeFileSync(sampleFile, "Hello Black Mesa\n", "utf8");
+
+    const ctx: ToolExecutionContext = {
+      sessionId: "sess-1",
+      runId: "run-1",
+      workspaceRoot: workspace,
+      permissionMode: "ask",
+      desktopMode: "off",
+      readFiles: new Map(),
+      depth: 0,
+      emit: (event) => {
+        if (event.type === "hitl.request") {
+          setTimeout(() => hitl.respond(event.requestId, "allow_session"), 10);
+        }
+      },
+      runChildAgent: async () => "ok",
+    };
+
+    const editTool = catalog.get("fs_edit")!;
+    const readTool = catalog.get("fs_read")!;
+
+    // 1. Editing before reading MUST fail
+    const failBeforeRead = await catalog.invokeWithGuards(
+      editTool,
+      { path: "hello.txt", oldString: "Black Mesa", newString: "Aperture" },
+      ctx
+    );
+    expect(failBeforeRead.isError).toBe(true);
+    expect(failBeforeRead.output).toContain("Read-before-write guard");
+
+    // 2. Read then edit succeeds (with HITL approval)
+    const readRes = await catalog.invokeWithGuards(readTool, { path: "hello.txt" }, ctx);
+    expect(readRes.isError).toBe(false);
+    expect(readRes.output).toContain("Hello Black Mesa");
+
+    const editRes = await catalog.invokeWithGuards(
+      editTool,
+      { path: "hello.txt", oldString: "Black Mesa", newString: "Aperture" },
+      ctx
+    );
+    expect(editRes.isError).toBe(false);
+    expect(fs.readFileSync(sampleFile, "utf8")).toBe("Hello Aperture\n");
+  });
+
+  it("exposes working Hono REST API endpoints", async () => {
+    const paths = resolveGladosPaths(tmpDir);
+    const secrets = new SecretsStore(paths.secretsFile);
+    const oauthManager = new OAuthManager(secrets);
+    const configStore = new ConfigStore(paths, secrets, oauthManager);
+    db = new GladosDatabase(paths.dbFile);
+    vault = new VaultService(configStore.get().vaultPath, db);
+    vault.reindexAll();
+    const modelResolver = new ModelResolver(configStore, secrets, oauthManager);
+    const registry = new AgentRegistry(paths.agentsDir, vault, configStore);
+    const hitl = new HitlGate();
+    const catalog = new ToolCatalog(vault, registry, hitl);
+
+    const app = createHonoApp({
+      configStore,
+      secrets,
+      oauthManager,
+      database: db,
+      vault,
+      modelResolver,
+      agentRegistry: registry,
+      toolCatalog: catalog,
+      hitlGate: hitl,
+    });
+
+    const healthRes = await app.request("/api/health");
+    expect(healthRes.status).toBe(200);
+    const health = (await healthRes.json()) as { ok: boolean; name: string };
+    expect(health.ok).toBe(true);
+    expect(health.name).toBe("GLaDOS");
+
+    const createSessionRes = await app.request("/api/sessions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: "Test Chamber 01" }),
+    });
+    expect(createSessionRes.status).toBe(201);
+
+    const agentsRes = await app.request("/api/agents");
+    const agentsBody = (await agentsRes.json()) as { agents: Array<{ name: string }> };
+    expect(agentsBody.agents.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("handles OAuth subscription helpers (OpenAI Codex JWT, Copilot proxy-ep, Anthropic setup-token)", () => {
+    const paths = resolveGladosPaths(tmpDir);
+    const secrets = new SecretsStore(paths.secretsFile);
+    const oauth = new OAuthManager(secrets);
+
+    // Build synthetic JWT payload
+    const header = Buffer.from(JSON.stringify({ alg: "RS256" })).toString("base64url");
+    const payload = Buffer.from(
+      JSON.stringify({
+        exp: 1900000000,
+        "https://api.openai.com/profile": { email: "chell@aperture.science" },
+        "https://api.openai.com/auth": {
+          chatgpt_account_id: "acct_aperture_01",
+          chatgpt_plan_type: "plus",
+        },
+      })
+    ).toString("base64url");
+    const fakeJwt = `${header}.${payload}.sig`;
+
+    const decoded = decodeOpenAICodexJwt(fakeJwt);
+    expect(decoded.email).toBe("chell@aperture.science");
+    expect(decoded.accountId).toBe("acct_aperture_01");
+    expect(decoded.planType).toBe("plus");
+
+    oauth.saveCredential({
+      providerId: "openai-codex",
+      accessToken: fakeJwt,
+      refreshToken: "rt_test",
+      email: decoded.email,
+      planType: decoded.planType,
+      accountId: decoded.accountId,
+      updatedAt: Date.now(),
+    });
+    expect(oauth.getStatusSummary("openai-codex")).toEqual({
+      connected: true,
+      label: "chell@aperture.science (plus)",
+    });
+
+    // Codex Responses body normalization (store:false + lifted instructions)
+    const normalized = JSON.parse(
+      normalizeCodexResponsesBody(
+        JSON.stringify({
+          model: "gpt-5.4",
+          input: [
+            { role: "system", content: "You are GLaDOS." },
+            { role: "user", content: "Hello" },
+          ],
+        })
+      )
+    ) as { store: boolean; instructions: string; input: Array<{ role: string }> };
+    expect(normalized.store).toBe(false);
+    expect(normalized.instructions).toBe("You are GLaDOS.");
+    expect(normalized.input).toHaveLength(1);
+    expect(normalized.input[0]?.role).toBe("user");
+
+    // Copilot proxy-ep derivation & Anthropic setup-token detection
+    expect(
+      deriveCopilotBaseUrlFromToken("tid=123;proxy-ep=proxy.individual.githubcopilot.com;exp=999")
+    ).toBe("https://api.individual.githubcopilot.com");
+    expect(isAnthropicOAuthToken("sk-ant-oat01-example-token")).toBe(true);
+    expect(isAnthropicOAuthToken("sk-ant-api03-example-key")).toBe(false);
+  });
+
+  it("parses claude-cli and gemini-cli JSONL streams and GLaDOS tool-call blocks", () => {
+    const claudeDelta = parseClaudeCliJsonLine(
+      JSON.stringify({
+        type: "stream_event",
+        event: {
+          type: "content_block_delta",
+          delta: { type: "text_delta", text: "Hello Chell" },
+        },
+      })
+    );
+    expect(claudeDelta.deltaText).toBe("Hello Chell");
+
+    const claudeResult = parseClaudeCliJsonLine(
+      JSON.stringify({
+        type: "result",
+        is_error: false,
+        result: "Final text",
+        usage: { input_tokens: 120, output_tokens: 45 },
+      })
+    );
+    expect(claudeResult.fallbackFullText).toBe("Final text");
+    expect(claudeResult.usage).toEqual({ promptTokens: 120, completionTokens: 45 });
+
+    const geminiDelta = parseGeminiCliJsonLine(
+      JSON.stringify({
+        type: "message",
+        role: "assistant",
+        delta: true,
+        content: "Testing Aperture",
+      })
+    );
+    expect(geminiDelta.deltaText).toBe("Testing Aperture");
+
+    const extracted = extractGladosToolCalls(
+      'Voy a buscar en tu vault.\n```glados-tool-call\n{"name":"vault_search","args":{"query":"portal"}}\n```'
+    );
+    expect(extracted.cleanedText).toBe("Voy a buscar en tu vault.");
+    expect(extracted.toolCalls).toHaveLength(1);
+    expect(extracted.toolCalls[0]?.toolName).toBe("vault_search");
+    expect(JSON.parse(extracted.toolCalls[0]!.args)).toEqual({ query: "portal" });
+
+    // Verify ModelResolver resolves both CLI backends cleanly
+    const paths = resolveGladosPaths(tmpDir);
+    const secrets = new SecretsStore(paths.secretsFile);
+    const oauth = new OAuthManager(secrets);
+    const configStore = new ConfigStore(paths, secrets, oauth);
+    const resolver = new ModelResolver(configStore, secrets, oauth);
+    expect(resolver.resolve("claude-cli/sonnet").providerId).toBe("claude-cli");
+    expect(resolver.resolve("gemini-cli/gemini-2.5-flash").providerId).toBe("gemini-cli");
+
+    // Verify multimodal image serialization for claude-cli stream-json vision
+    const serialized = serializePromptForCli([
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "What is on screen?" },
+          { type: "image", image: new Uint8Array([137, 80, 78, 71]), mimeType: "image/png" },
+        ],
+      },
+    ]);
+    expect(serialized.images).toHaveLength(1);
+    const streamInput = JSON.parse(buildClaudeStreamJsonInput(serialized)) as {
+      type: string;
+      message: { role: string; content: Array<{ type: string; source?: { media_type: string; data: string } }> };
+    };
+    expect(streamInput.type).toBe("user");
+    expect(streamInput.message.content[1]?.type).toBe("image");
+    expect(streamInput.message.content[1]?.source?.media_type).toBe("image/png");
+    expect(streamInput.message.content[1]?.source?.data).toBe(
+      Buffer.from([137, 80, 78, 71]).toString("base64")
+    );
+  });
+
+  it("enforces desktopMode safety gates (off / observe) and translates hotkeys", async () => {
+    const paths = resolveGladosPaths(tmpDir);
+    const secrets = new SecretsStore(paths.secretsFile);
+    const configStore = new ConfigStore(paths, secrets);
+    db = new GladosDatabase(paths.dbFile);
+    vault = new VaultService(configStore.get().vaultPath, db);
+    const registry = new AgentRegistry(paths.agentsDir, vault, configStore);
+    const hitl = new HitlGate();
+    const catalog = new ToolCatalog(vault, registry, hitl);
+
+    expect(translateHotkeyToSendKeys("ctrl+c")).toBe("^c");
+    expect(translateHotkeyToSendKeys("alt+f4")).toBe("%{F4}");
+    expect(translateHotkeyToSendKeys("ctrl+shift+enter")).toBe("^+{ENTER}");
+
+    const clickTool = catalog.get("desktop_click")!;
+    const clickElementTool = catalog.get("desktop_click_element")!;
+    const typeIntoTool = catalog.get("desktop_type_into")!;
+    const readElementTool = catalog.get("desktop_read_element")!;
+    const moveWindowTool = catalog.get("desktop_move_window")!;
+    const listTool = catalog.get("desktop_list_windows")!;
+
+    expect(clickElementTool.descriptor.readOnly).toBe(false);
+    expect(typeIntoTool.descriptor.readOnly).toBe(false);
+    expect(readElementTool.descriptor.readOnly).toBe(true);
+    expect(moveWindowTool.descriptor.readOnly).toBe(false);
+
+    const baseCtx: ToolExecutionContext = {
+      sessionId: "sess-desk",
+      runId: "run-desk",
+      workspaceRoot: tmpDir,
+      permissionMode: "auto",
+      desktopMode: "off",
+      readFiles: new Map(),
+      depth: 0,
+      emit: () => {},
+      runChildAgent: async () => "ok",
+    };
+
+    // OFF blocks even read-only desktop tools
+    const offRes = await catalog.invokeWithGuards(listTool, {}, baseCtx);
+    expect(offRes.isError).toBe(true);
+    expect(offRes.output).toContain("Desktop mode is OFF");
+
+    // OBSERVE blocks mutating desktop tools (desktop_click & desktop_type_into)
+    const obsRes = await catalog.invokeWithGuards(
+      clickTool,
+      { x: 10, y: 10 },
+      { ...baseCtx, desktopMode: "observe" }
+    );
+    expect(obsRes.isError).toBe(true);
+    expect(obsRes.output).toContain("OBSERVE");
+
+    const obsTypeRes = await catalog.invokeWithGuards(
+      typeIntoTool,
+      { query: "Escribir un mensaje", text: "hola" },
+      { ...baseCtx, desktopMode: "observe" }
+    );
+    expect(obsTypeRes.isError).toBe(true);
+    expect(obsTypeRes.output).toContain("OBSERVE");
+  });
+
+  it("converts PCM16 audio and filters Whisper silence hallucinations", () => {
+    const pcm = new Int16Array([0, 16384, -32768, 32767]);
+    const float32 = pcm16ToFloat32(pcm.buffer);
+    expect(float32.length).toBe(4);
+    expect(float32[0]).toBeCloseTo(0, 4);
+    expect(float32[1]).toBeCloseTo(0.5, 4);
+    expect(float32[2]).toBeCloseTo(-1, 4);
+    expect(float32[3]).toBeCloseTo(1, 3);
+
+    expect(cleanWhisperTranscript("[BLANK_AUDIO]")).toBe("");
+    expect(cleanWhisperTranscript("  (música)  ")).toBe("");
+    expect(cleanWhisperTranscript("Abre WhatsApp por favor")).toBe("Abre WhatsApp por favor");
+
+    // Neural TTS helpers
+    expect(sanitizeTextForTts("# Hola **Kanko** [[Vault/Nota|Nota]] `cmd`")).toBe("Hola Kanko Nota cmd");
+    expect(formatEdgeRate(1.15)).toBe("+15%");
+    expect(formatEdgeRate(0.8)).toBe("-20%");
+    expect(formatEdgePitch(0.9)).toBe("-5Hz");
+    const ttsSvc = new NeuralTtsService();
+    expect(ttsSvc.listVoices().some((v) => v.id === "es-ES-ElviraNeural")).toBe(true);
+  });
+
+  it("discovers, imports, toggles, and exposes agentskills.io SKILL.md skills via tools and REST API", async () => {
+    const paths = resolveGladosPaths(tmpDir);
+    const wsDir = path.join(tmpDir, "workspace");
+    fs.mkdirSync(path.join(wsDir, ".agents", "skills", "repo-lint"), { recursive: true });
+    fs.writeFileSync(
+      path.join(wsDir, ".agents", "skills", "repo-lint", "SKILL.md"),
+      "---\nname: repo-lint\ndescription: Lint the current repository\ntags:\n  - ci\n---\n\nRun npm run typecheck.\n",
+      "utf8"
+    );
+
+    const skills = new SkillsRegistry(paths.skillsDir, () => wsDir);
+    const summaries = skills.listSummaries();
+    expect(summaries.some((s) => s.name === "whatsapp-desktop" && s.source === "glados")).toBe(true);
+    expect(summaries.some((s) => s.name === "daily-briefing")).toBe(true);
+    expect(summaries.some((s) => s.name === "find-skills")).toBe(true);
+    expect(summaries.some((s) => s.name === "skill-creator")).toBe(true);
+    expect(summaries.some((s) => s.name === "repo-lint" && s.source === "workspace")).toBe(true);
+
+    // Verify skills.sh spec parser handles all common formats
+    expect(parseSkillsShSpec("vercel-labs/skills@find-skills")).toMatchObject({
+      kind: "github",
+      owner: "vercel-labs",
+      repo: "skills",
+      skillId: "find-skills",
+    });
+    expect(parseSkillsShSpec("https://skills.sh/vercel-labs/agent-skills/react-best-practices")).toMatchObject({
+      kind: "github",
+      owner: "vercel-labs",
+      repo: "agent-skills",
+      skillId: "react-best-practices",
+    });
+    expect(parseSkillsShSpec("npx skills add anthropics/skills@pdf -g -y")).toMatchObject({
+      kind: "github",
+      owner: "anthropics",
+      repo: "skills",
+      skillId: "pdf",
+    });
+    expect(parseSkillsShSpec("vercel-react-kit.surge.sh/find-skills")).toMatchObject({
+      kind: "well-known",
+      source: "vercel-react-kit.surge.sh",
+      skillId: "find-skills",
+    });
+
+    // Import raw SKILL.md
+    const imported = skills.importRawMarkdown(
+      "---\nname: Coffee Timer\ndescription: Brew coffee properly\n---\n\nBoil water for 3 minutes."
+    );
+    expect(imported.name).toBe("coffee-timer");
+    expect(skills.get("coffee-timer")?.instructions).toContain("Boil water");
+
+    // Toggle off & verify enabled list excludes it
+    skills.setEnabled("coffee-timer", false);
+    expect(skills.listEnabledSummaries().some((s) => s.name === "coffee-timer")).toBe(false);
+
+    // Verify tool execution (skill_read + skill_save)
+    const secrets = new SecretsStore(paths.secretsFile);
+    const oauthManager = new OAuthManager(secrets);
+    const configStore = new ConfigStore(paths, secrets, oauthManager);
+    db = new GladosDatabase(paths.dbFile);
+    vault = new VaultService(configStore.get().vaultPath, db);
+    const registry = new AgentRegistry(paths.agentsDir, vault, configStore);
+    const hitl = new HitlGate();
+    const catalog = new ToolCatalog(vault, registry, hitl, skills);
+
+    const ctx: ToolExecutionContext = {
+      sessionId: "sess-skills",
+      runId: "run-skills",
+      workspaceRoot: wsDir,
+      permissionMode: "auto",
+      desktopMode: "off",
+      readFiles: new Map(),
+      depth: 0,
+      emit: () => {},
+      runChildAgent: async () => "ok",
+    };
+
+    const readRes = await catalog.invokeWithGuards(
+      catalog.get("skill_read")!,
+      { name: "whatsapp-desktop" },
+      ctx
+    );
+    expect(readRes.isError).toBe(false);
+    expect(readRes.output).toContain("desktop_type_into");
+
+    // Delete custom skill
+    expect(skills.delete("coffee-timer")).toBe(true);
+    expect(skills.get("coffee-timer")).toBeUndefined();
+  });
+
+  it("connects to a real stdio MCP server, discovers tools, executes through HITL guards, and imports mcpServers JSON", async () => {
+    const paths = resolveGladosPaths(tmpDir);
+
+    // 1. Verify Claude Desktop / Cursor mcpServers JSON import parser
+    const imported = parseMcpServersJsonImport(
+      JSON.stringify({
+        mcpServers: {
+          Context7: { command: "npx", args: ["-y", "@upstash/context7-mcp"] },
+          RemoteDocs: { url: "https://example.com/mcp", headers: { Authorization: "Bearer demo" } },
+        },
+      })
+    );
+    expect(imported).toHaveLength(2);
+    expect(imported[0]).toMatchObject({ name: "context7", transport: "stdio", command: "npx" });
+    expect(imported[1]).toMatchObject({
+      name: "remotedocs",
+      transport: "http",
+      url: "https://example.com/mcp",
+    });
+
+    // 2. Write a minimal real MCP stdio server script (zero external network needed)
+    const req = createRequire(import.meta.url);
+    const mcpServerUrl = pathToFileURL(
+      req.resolve("@modelcontextprotocol/sdk/server/mcp.js")
+    ).href;
+    const mcpStdioUrl = pathToFileURL(
+      req.resolve("@modelcontextprotocol/sdk/server/stdio.js")
+    ).href;
+    const zodUrl = pathToFileURL(req.resolve("zod")).href;
+    const serverScript = path.join(tmpDir, "mock-mcp-server.mjs");
+    fs.writeFileSync(
+      serverScript,
+      `import { McpServer } from ${JSON.stringify(mcpServerUrl)};
+import { StdioServerTransport } from ${JSON.stringify(mcpStdioUrl)};
+import { z } from ${JSON.stringify(zodUrl)};
+const server = new McpServer({ name: "aperture-mock", version: "1.0.0" });
+server.registerTool(
+  "echo_chamber",
+  {
+    description: "Echoes a test message inside Aperture Science",
+    inputSchema: { message: z.string() },
+    annotations: { readOnlyHint: true },
+  },
+  async ({ message }) => ({
+    content: [{ type: "text", text: "ECHO: " + message }],
+  })
+);
+const transport = new StdioServerTransport();
+await server.connect(transport);
+`,
+      "utf8"
+    );
+
+    const mcp = new McpManager(paths.mcpConfigFile);
+    try {
+      const status = await mcp.upsertServer(
+        {
+          name: "aperture",
+          transport: "stdio",
+          enabled: true,
+          command: process.execPath,
+          args: [serverScript],
+          env: {},
+          cwd: process.cwd(),
+          headers: {},
+          requireApproval: true,
+        },
+        true
+      );
+      expect(status.status).toBe("connected");
+      expect(status.toolCount).toBe(1);
+      expect(status.tools[0]?.fullName).toBe("mcp__aperture__echo_chamber");
+      expect(status.tools[0]?.readOnlyHint).toBe(true);
+
+      // Verify invocation via ToolCatalog guards (readOnlyHint skips HITL even in ask mode)
+      const secrets = new SecretsStore(paths.secretsFile);
+      const oauthManager = new OAuthManager(secrets);
+      const configStore = new ConfigStore(paths, secrets, oauthManager);
+      db = new GladosDatabase(paths.dbFile);
+      vault = new VaultService(configStore.get().vaultPath, db);
+      const registry = new AgentRegistry(paths.agentsDir, vault, configStore);
+      const hitl = new HitlGate();
+      const catalog = new ToolCatalog(vault, registry, hitl, undefined, mcp);
+
+      const ctx: ToolExecutionContext = {
+        sessionId: "sess-mcp",
+        runId: "run-mcp",
+        workspaceRoot: tmpDir,
+        permissionMode: "ask",
+        desktopMode: "off",
+        readFiles: new Map(),
+        depth: 0,
+        emit: () => {},
+        runChildAgent: async () => "ok",
+      };
+
+      const callRes = await catalog.invokeMcpToolWithGuards(
+        "mcp__aperture__echo_chamber",
+        { message: "The cake is a lie" },
+        ctx
+      );
+      expect(callRes.isError).toBe(false);
+      expect(callRes.output).toBe("ECHO: The cake is a lie");
+    } finally {
+      await mcp.closeAll();
+    }
+  });
+
+  it("manages Vault subfolders, note moves, and multi-hop neural graph traversal", async () => {
+    const paths = resolveGladosPaths(tmpDir);
+    const secrets = new SecretsStore(paths.secretsFile);
+    const oauthManager = new OAuthManager(secrets);
+    const configStore = new ConfigStore(paths, secrets, oauthManager);
+    db = new GladosDatabase(paths.dbFile);
+    vault = new VaultService(configStore.get().vaultPath, db);
+    vault.reindexAll();
+
+    // Create nested domain folders
+    expect(vault.createFolder("Empresa/Clientes")).toBe("Empresa/Clientes");
+    expect(vault.createFolder("Flujos")).toBe("Flujos");
+    expect(vault.listFolders()).toContain("Empresa/Clientes");
+    expect(vault.listFolders()).toContain("Flujos");
+
+    // Create linked notes across domains (neural chain: Cliente-Acme -> Proyecto-X -> Flujo-Deploy -> [[SinCrear]])
+    vault.writeNote(
+      "Empresa/Clientes/Acme.md",
+      "---\ntitle: Cliente Acme\ntags: [crm, prioridad]\n---\nTrabajamos en [[Proyecto-X]]."
+    );
+    vault.writeNote(
+      "Knowledge/Proyecto-X.md",
+      "---\ntitle: Proyecto X\ntags: [prioridad]\n---\nUsa el flujo [[Flujos/Deploy]] y enlaza con [[PendienteFuturo]]."
+    );
+    vault.writeNote(
+      "Flujos/Deploy.md",
+      "---\ntitle: Flujo Deploy\ntags: [devops]\n---\nPasos de despliegue."
+    );
+
+    // Move note into a different folder
+    const moved = vault.moveNote("Knowledge/Proyecto-X.md", "Empresa/Proyecto-X.md");
+    expect(moved.path).toBe("Empresa/Proyecto-X.md");
+
+    // Verify full graph (wikilinks + tag bridge + phantom node)
+    const graph = vault.getGraph({ includeTagEdges: true, includePhantoms: true });
+    expect(graph.nodes.some((n) => n.path === "Empresa/Proyecto-X.md" && n.topFolder === "Empresa")).toBe(true);
+    expect(graph.nodes.some((n) => n.phantom && n.path === "pendientefuturo.md")).toBe(true);
+    expect(
+      graph.edges.some(
+        (e) =>
+          e.kind === "wikilink" &&
+          e.source === "Empresa/Clientes/Acme.md" &&
+          e.target === "Empresa/Proyecto-X.md"
+      )
+    ).toBe(true);
+    expect(graph.edges.some((e) => e.kind === "tag" && e.label === "#prioridad")).toBe(true);
+
+    // Verify 2-hop neural traversal from Acme reaches Deploy via Proyecto-X
+    const traversal = vault.traverseConnections("Empresa/Clientes/Acme.md", 2);
+    expect(traversal.connections.some((c) => c.path === "Empresa/Proyecto-X.md" && c.hop === 1)).toBe(true);
+    expect(traversal.connections.some((c) => c.path === "Flujos/Deploy.md" && c.hop === 2)).toBe(true);
+
+    // Verify vault_graph tool works cleanly
+    const registry = new AgentRegistry(paths.agentsDir, vault, configStore);
+    const hitl = new HitlGate();
+    const catalog = new ToolCatalog(vault, registry, hitl);
+    const graphRes = await catalog.invokeWithGuards(
+      catalog.get("vault_graph")!,
+      { path: "Empresa/Clientes/Acme.md", depth: 2 },
+      {
+        sessionId: "sess-vault-graph",
+        runId: "run-vault-graph",
+        workspaceRoot: tmpDir,
+        permissionMode: "auto",
+        desktopMode: "off",
+        readFiles: new Map(),
+        depth: 0,
+        emit: () => {},
+        runChildAgent: async () => "ok",
+      }
+    );
+    expect(graphRes.isError).toBe(false);
+    expect(graphRes.output).toContain("Flujos/Deploy.md");
+  });
+
+  it("parses 5-field cron expressions, fires scheduled & one-shot jobs, logs runs, and exposes cron_* tools", async () => {
+    // 1. Test 5-field cron computation: Friday 2026-12-18 10:00 local -> next weekday 09:00 is Monday Dec 21
+    const friday10am = new Date(2026, 11, 18, 10, 0, 0);
+    const nextWeekday = new Date(computeNextCronRun("0 9 * * 1-5", friday10am));
+    expect(nextWeekday.getDay()).toBe(1); // Monday
+    expect(nextWeekday.getHours()).toBe(9);
+    expect(nextWeekday.getMinutes()).toBe(0);
+
+    // 2. Test scheduler execution, one-shot auto-disable, Daily Note append, and WS notification
+    const paths = resolveGladosPaths(tmpDir);
+    const secrets = new SecretsStore(paths.secretsFile);
+    const oauthManager = new OAuthManager(secrets);
+    const configStore = new ConfigStore(paths, secrets, oauthManager);
+    db = new GladosDatabase(paths.dbFile);
+    vault = new VaultService(configStore.get().vaultPath, db);
+    vault.reindexAll();
+
+    const emitted: Array<{ type: string; jobName?: string; speakResult?: boolean }> = [];
+    const scheduler = new CronScheduler(
+      db,
+      vault,
+      (evt) => {
+        emitted.push(evt as { type: string; jobName?: string; speakResult?: boolean });
+      },
+      {
+        customExecutor: async (job) => ({
+          output: `Completado: ${job.prompt}`,
+          sessionId: null,
+        }),
+      }
+    );
+
+    const pastIso = new Date(Date.now() - 60_000).toISOString();
+    const reminder = scheduler.createJob({
+      name: "Revisar pruebas",
+      prompt: "Comprobar estado de la cámara de pruebas",
+      scheduleType: "once",
+      runAt: pastIso,
+      speakResult: true,
+      appendToDaily: true,
+    });
+
+    await scheduler.tick();
+    // Wait briefly for async tick handler to finish
+    await new Promise((r) => setTimeout(r, 80));
+
+    const after = scheduler.findJob(reminder.id)!;
+    expect(after.enabled).toBe(false);
+    expect(after.nextRunAt).toBeNull();
+    expect(after.lastStatus).toBe("ok");
+
+    const runs = scheduler.listRuns(reminder.id);
+    expect(runs).toHaveLength(1);
+    expect(runs[0]?.output).toContain("Comprobar estado");
+    expect(emitted.some((e) => e.type === "cron.notification" && e.jobName === "Revisar pruebas" && e.speakResult)).toBe(true);
+
+    // Verify Daily Note received the summary
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const daily = vault.readNote(`Daily/${todayIso}.md`);
+    expect(daily?.content).toContain("[Rutina: Revisar pruebas]");
+
+    // 3. Test cron_* tools via ToolCatalog (ensuring allowMutations stays false for LLM-created jobs)
+    const registry = new AgentRegistry(paths.agentsDir, vault, configStore);
+    const hitl = new HitlGate();
+    const catalog = new ToolCatalog(vault, registry, hitl);
+    catalog.setCronScheduler(scheduler);
+
+    const ctx: ToolExecutionContext = {
+      sessionId: "sess-cron",
+      runId: "run-cron",
+      workspaceRoot: tmpDir,
+      permissionMode: "ask",
+      desktopMode: "off",
+      readFiles: new Map(),
+      depth: 0,
+      emit: () => {},
+      runChildAgent: async () => "ok",
+    };
+
+    const createRes = await catalog.invokeWithGuards(
+      catalog.get("cron_create")!,
+      {
+        name: "Briefing matutino",
+        prompt: "/daily-briefing",
+        scheduleType: "cron",
+        cronExpr: "0 9 * * 1-5",
+      },
+      ctx
+    );
+    expect(createRes.isError).toBe(false);
+    const createdJob = scheduler.findJob("Briefing matutino")!;
+    expect(createdJob.allowMutations).toBe(false);
+
+    const toggleRes = await catalog.invokeWithGuards(
+      catalog.get("cron_toggle")!,
+      { idOrName: "Briefing matutino", enabled: false },
+      ctx
+    );
+    expect(toggleRes.isError).toBe(false);
+    expect(scheduler.findJob(createdJob.id)?.enabled).toBe(false);
+
+    const deleteRes = await catalog.invokeWithGuards(
+      catalog.get("cron_delete")!,
+      { idOrName: createdJob.id },
+      ctx
+    );
+    expect(deleteRes.isError).toBe(false);
+    expect(scheduler.findJob(createdJob.id)).toBeUndefined();
+  });
+
+  it("manages Telegram/WhatsApp/Discord/Teams configs, encrypted secrets, allowlists, and inbound sessions", async () => {
+    const paths = resolveGladosPaths(tmpDir);
+    const secrets = new SecretsStore(paths.secretsFile);
+    db = new GladosDatabase(paths.dbFile);
+
+    const channels = new ChannelManager(
+      paths.channelsConfigFile,
+      paths.channelsDir,
+      secrets,
+      db,
+      {
+        customExecutor: async ({ text }) => `GLaDOS reply: ${text}`,
+      }
+    );
+
+    const initial = channels.listStatuses();
+    expect(initial.map((c) => c.config.id)).toEqual(["telegram", "whatsapp", "discord", "teams"]);
+
+    // Save encrypted token without starting network polling (enabled: false)
+    const updated = await channels.updateChannel(
+      "telegram",
+      { enabled: false, allowedPeers: [] },
+      { botToken: "123456:SECRET_TEST_TOKEN" }
+    );
+    expect(updated.hasSecrets.botToken).toBe(true);
+    expect(secrets.get("channel:telegram:botToken")).toBe("123456:SECRET_TEST_TOKEN");
+
+    // Unauthorized sender gets blocked and receives pairing hint
+    const blockedReplies: string[] = [];
+    await channels.handleInbound({
+      channelId: "telegram",
+      peerId: "99887766",
+      peerName: "@kanko",
+      replyTargetId: "99887766",
+      text: "Hola GLaDOS",
+      reply: async (t) => {
+        blockedReplies.push(t);
+      },
+    });
+    expect(blockedReplies[0]).toContain("99887766");
+    expect(channels.listActivity("telegram")[0]?.direction).toBe("blocked");
+
+    // Authorize peer in 1 call -> next inbound message succeeds and creates a persistent session
+    await channels.authorizePeer("telegram", "99887766");
+    const okReplies: string[] = [];
+    await channels.handleInbound({
+      channelId: "telegram",
+      peerId: "99887766",
+      peerName: "@kanko",
+      replyTargetId: "99887766",
+      text: "Estado de la cámara",
+      reply: async (t) => {
+        okReplies.push(t);
+      },
+    });
+    expect(okReplies).toEqual(["GLaDOS reply: Estado de la cámara"]);
+    expect(db.listSessions().some((s) => s.title.includes("[Telegram] @kanko"))).toBe(true);
+
+    // WhatsApp self-chat allowed by default, and JID + text chunking helpers work
+    expect(channels.isPeerAuthorized(channels.getConfig("whatsapp"), "34600112233", true)).toBe(true);
+    expect(channels.isPeerAuthorized(channels.getConfig("whatsapp"), "34600999999", false)).toBe(false);
+    expect(normalizeWhatsAppJid("+34 600-112-233")).toBe("34600112233@s.whatsapp.net");
+    expect(splitTextChunks("word ".repeat(30), 40).every((c) => c.length <= 40)).toBe(true);
+  });
+});
+

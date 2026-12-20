@@ -1,0 +1,841 @@
+import fs from "node:fs";
+import path from "node:path";
+import { Hono } from "hono";
+import { cors } from "hono/cors";
+import { z } from "zod";
+import {
+  AgentDefinitionSchema,
+  ChannelIdSchema,
+  CronScheduleTypeSchema,
+  McpServerConfigSchema,
+  OAuthFlowMethodSchema,
+  PermissionModeSchema,
+  ProviderEntrySchema,
+} from "@glados/shared";
+import type { ConfigStore } from "../config/store.js";
+import type { SecretsStore } from "../config/secrets.js";
+import type { OAuthManager } from "../auth/oauth-manager.js";
+import type { GladosDatabase } from "../db/database.js";
+import type { VaultService } from "../memory/vault.js";
+import type { ModelResolver } from "../models/resolver.js";
+import { detectInstalledClis } from "../models/cli-language-model.js";
+import type { AgentRegistry } from "../agents/loader.js";
+import type { SkillsRegistry } from "../skills/loader.js";
+import { searchSkillsSh } from "../skills/skills-sh.js";
+import type { ToolCatalog } from "../tools/catalog.js";
+import type { HitlGate } from "../engine/hitl.js";
+import type { LocalWhisperStt } from "../voice/stt.js";
+import type { NeuralTtsService } from "../voice/tts.js";
+import type { OverlayManager } from "../overlay/manager.js";
+import type { McpManager } from "../mcp/manager.js";
+import type { CronScheduler } from "../cron/scheduler.js";
+import type { ChannelManager } from "../channels/manager.js";
+import type { TeamsBotActivity } from "../channels/teams.js";
+
+export interface AppDependencies {
+  configStore: ConfigStore;
+  secrets: SecretsStore;
+  oauthManager: OAuthManager;
+  database: GladosDatabase;
+  vault: VaultService;
+  modelResolver: ModelResolver;
+  agentRegistry: AgentRegistry;
+  skillsRegistry?: SkillsRegistry;
+  skillsDir?: string;
+  mcpManager?: McpManager;
+  mcpConfigFile?: string;
+  cronScheduler?: CronScheduler;
+  channelManager?: ChannelManager;
+  toolCatalog: ToolCatalog;
+  hitlGate: HitlGate;
+  stt?: LocalWhisperStt;
+  tts?: NeuralTtsService;
+  overlayManager?: OverlayManager;
+  webDistDir?: string;
+}
+
+const MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
+};
+
+const ConfigPatchSchema = z.object({
+  setupCompleted: z.boolean().optional(),
+  defaultModel: z.string().min(3).optional(),
+  fastModel: z.string().optional(),
+  vaultPath: z.string().min(1).optional(),
+  workspacePath: z.string().min(1).optional(),
+  permissionMode: PermissionModeSchema.optional(),
+});
+
+const ProviderUpsertSchema = z.object({
+  entry: ProviderEntrySchema,
+  apiKey: z.string().optional(),
+});
+
+const ModelTestSchema = z.object({
+  modelId: z.string().min(3),
+});
+
+const SessionCreateSchema = z.object({
+  title: z.string().optional(),
+  agentName: z.string().optional(),
+  modelOverride: z.string().optional(),
+});
+
+const SessionPatchSchema = z.object({
+  title: z.string().min(1).optional(),
+  agentName: z.string().min(1).optional(),
+  modelOverride: z.string().nullable().optional(),
+});
+
+const VaultWriteSchema = z.object({
+  path: z.string().min(1),
+  content: z.string(),
+});
+
+const VaultFolderSchema = z.object({
+  path: z.string().min(1),
+});
+
+const VaultMoveSchema = z.object({
+  fromPath: z.string().min(1),
+  toPath: z.string().min(1),
+});
+
+const SkillSaveSchema = z.object({
+  description: z.string().min(1),
+  instructions: z.string().min(1),
+  tags: z.array(z.string()).optional(),
+  enabled: z.boolean().optional(),
+});
+
+const SkillImportSchema = z.object({
+  rawMarkdown: z.string().min(1),
+  fallbackName: z.string().optional(),
+});
+
+const SkillToggleSchema = z.object({
+  enabled: z.boolean(),
+});
+
+const SkillRegistryInstallSchema = z.object({
+  spec: z.string().min(1),
+});
+
+const McpImportSchema = z.object({
+  rawJson: z.string().min(1),
+  autoConnect: z.boolean().optional(),
+});
+
+const McpToggleSchema = z.object({
+  enabled: z.boolean(),
+});
+
+const McpToolCallSchema = z.object({
+  fullName: z.string().min(1),
+  args: z.record(z.string(), z.unknown()).default({}),
+});
+
+const CronCreateSchema = z.object({
+  name: z.string().min(1),
+  prompt: z.string().min(1),
+  scheduleType: CronScheduleTypeSchema,
+  cronExpr: z.string().nullable().optional(),
+  runAt: z.string().nullable().optional(),
+  delayMinutes: z.number().positive().optional(),
+  enabled: z.boolean().optional(),
+  agentName: z.string().optional(),
+  modelOverride: z.string().nullable().optional(),
+  allowMutations: z.boolean().optional(),
+  speakResult: z.boolean().optional(),
+  openHud: z.boolean().optional(),
+  appendToDaily: z.boolean().optional(),
+});
+
+const CronPatchSchema = CronCreateSchema.partial();
+
+const CronToggleSchema = z.object({
+  enabled: z.boolean(),
+});
+
+const ChannelUpdateBodySchema = z.object({
+  config: z.record(z.string(), z.unknown()).default({}),
+  secrets: z.record(z.string(), z.string().nullable()).optional(),
+});
+
+const ChannelAuthorizeSchema = z.object({
+  peerId: z.string().min(1),
+});
+
+const ChannelTestSendSchema = z.object({
+  targetId: z.string().optional(),
+  text: z.string().optional(),
+});
+
+const NeuralTtsSpeakSchema = z.object({
+  text: z.string().min(1),
+  voice: z.string().optional(),
+  rate: z.number().min(0.5).max(2).optional(),
+  pitch: z.number().min(0.4).max(2).optional(),
+});
+
+export function createHonoApp(deps: AppDependencies): Hono {
+  const app = new Hono();
+
+  app.use("/api/*", cors());
+
+  app.onError((err, c) => {
+    const message = err instanceof Error ? err.message : String(err);
+    return c.json({ error: message }, 400);
+  });
+
+  // --------------------------------------------------------------------------
+  // Health & Config
+  // --------------------------------------------------------------------------
+
+  app.get("/api/health", (c) => {
+    const config = deps.configStore.get();
+    return c.json({
+      ok: true,
+      name: "GLaDOS",
+      version: "0.1.0",
+      setupCompleted: config.setupCompleted,
+      defaultModel: config.defaultModel,
+      vaultPath: config.vaultPath,
+      workspacePath: config.workspacePath,
+    });
+  });
+
+  app.get("/api/config", (c) => {
+    return c.json({
+      config: deps.configStore.get(),
+      providers: deps.configStore.listProviders(),
+    });
+  });
+
+  app.patch("/api/config", async (c) => {
+    const body = ConfigPatchSchema.parse(await c.req.json());
+    const prevVault = deps.configStore.get().vaultPath;
+    const updated = deps.configStore.update(body);
+    if (body.vaultPath && path.resolve(body.vaultPath) !== path.resolve(prevVault)) {
+      deps.vault.setRoot(updated.vaultPath);
+    }
+    return c.json({
+      config: updated,
+      providers: deps.configStore.listProviders(),
+    });
+  });
+
+  // --------------------------------------------------------------------------
+  // Providers & Models
+  // --------------------------------------------------------------------------
+
+  app.get("/api/providers", (c) => {
+    return c.json({ providers: deps.configStore.listProviders() });
+  });
+
+  app.put("/api/providers/:id", async (c) => {
+    const id = c.req.param("id");
+    const parsed = ProviderUpsertSchema.parse(await c.req.json());
+    const status = deps.configStore.upsertProvider(
+      { ...parsed.entry, id },
+      parsed.apiKey
+    );
+    return c.json({ provider: status });
+  });
+
+  app.delete("/api/providers/:id/key", (c) => {
+    const id = c.req.param("id");
+    deps.secrets.delete(id);
+    const status = deps.configStore.getProviderStatus(id);
+    return c.json({ provider: status ?? null });
+  });
+
+  app.get("/api/models/discover", async (c) => {
+    const [local, clis] = await Promise.all([
+      deps.modelResolver.discoverLocalModels(),
+      detectInstalledClis(),
+    ]);
+    return c.json({ local, clis });
+  });
+
+  app.get("/api/cli/status", async (c) => {
+    const clis = await detectInstalledClis();
+    return c.json({ clis });
+  });
+
+  app.post("/api/models/test", async (c) => {
+    const { modelId } = ModelTestSchema.parse(await c.req.json());
+    const result = await deps.modelResolver.testModel(modelId);
+    return c.json(result, result.ok ? 200 : 400);
+  });
+
+  // --------------------------------------------------------------------------
+  // Subscription OAuth Flows (OpenAI ChatGPT Codex & GitHub Copilot)
+  // --------------------------------------------------------------------------
+
+  app.post("/api/auth/oauth/start", async (c) => {
+    const body = z.object({ method: OAuthFlowMethodSchema }).parse(await c.req.json());
+    const flow = await deps.oauthManager.startFlow(body.method);
+    return c.json({ flow });
+  });
+
+  app.get("/api/auth/oauth/flow/:flowId", (c) => {
+    const flowId = c.req.param("flowId");
+    const flow = deps.oauthManager.getFlow(flowId);
+    if (!flow) return c.json({ error: "OAuth flow not found" }, 404);
+    return c.json({ flow });
+  });
+
+  app.post("/api/auth/oauth/cancel/:flowId", (c) => {
+    const flowId = c.req.param("flowId");
+    const ok = deps.oauthManager.cancelFlow(flowId);
+    return c.json({ ok });
+  });
+
+  app.post("/api/auth/oauth/gh-import", async (c) => {
+    const result = await deps.oauthManager.importGitHubCliToken();
+    return c.json(result, result.ok ? 200 : 400);
+  });
+
+  app.delete("/api/auth/oauth/:providerId", (c) => {
+    const providerId = c.req.param("providerId");
+    deps.oauthManager.logout(providerId);
+    return c.json({ ok: true, providers: deps.configStore.listProviders() });
+  });
+
+  // --------------------------------------------------------------------------
+  // Tools & Agents
+  // --------------------------------------------------------------------------
+
+  app.get("/api/tools", (c) => {
+    return c.json({ tools: deps.toolCatalog.listDescriptors() });
+  });
+
+  app.get("/api/agents", (c) => {
+    return c.json({ agents: deps.agentRegistry.listAll() });
+  });
+
+  app.post("/api/agents", async (c) => {
+    const parsed = AgentDefinitionSchema.omit({ isSystem: true, filePath: true }).parse(
+      await c.req.json()
+    );
+    const saved = deps.agentRegistry.save(parsed);
+    return c.json({ agent: saved }, 201);
+  });
+
+  app.put("/api/agents/:name", async (c) => {
+    const name = c.req.param("name");
+    const body = (await c.req.json()) as Record<string, unknown>;
+    const parsed = AgentDefinitionSchema.omit({ isSystem: true, filePath: true }).parse({
+      ...body,
+      name,
+    });
+    const saved = deps.agentRegistry.save(parsed);
+    return c.json({ agent: saved });
+  });
+
+  app.delete("/api/agents/:name", (c) => {
+    const name = c.req.param("name");
+    const deleted = deps.agentRegistry.delete(name);
+    if (!deleted) return c.json({ error: "Agent not found" }, 404);
+    return c.json({ ok: true });
+  });
+
+  // --------------------------------------------------------------------------
+  // Chat Sessions
+  // --------------------------------------------------------------------------
+
+  app.get("/api/sessions", (c) => {
+    return c.json({ sessions: deps.database.listSessions() });
+  });
+
+  app.post("/api/sessions", async (c) => {
+    const raw = await c.req.json().catch(() => ({}));
+    const parsed = SessionCreateSchema.parse(raw);
+    const session = deps.database.createSession(parsed);
+    return c.json({ session }, 201);
+  });
+
+  app.patch("/api/sessions/:id", async (c) => {
+    const id = c.req.param("id");
+    const parsed = SessionPatchSchema.parse(await c.req.json());
+    const updated = deps.database.updateSession(id, parsed);
+    if (!updated) return c.json({ error: "Session not found" }, 404);
+    return c.json({ session: updated });
+  });
+
+  app.delete("/api/sessions/:id", (c) => {
+    const id = c.req.param("id");
+    deps.hitlGate.clearSession(id);
+    deps.database.deleteSession(id);
+    return c.json({ ok: true });
+  });
+
+  app.get("/api/sessions/:id/messages", (c) => {
+    const id = c.req.param("id");
+    const session = deps.database.getSession(id);
+    if (!session) return c.json({ error: "Session not found" }, 404);
+    return c.json({ session, messages: deps.database.getMessages(id) });
+  });
+
+  // --------------------------------------------------------------------------
+  // Obsidian Vault Memory
+  // --------------------------------------------------------------------------
+
+  app.get("/api/vault/notes", (c) => {
+    return c.json({
+      vaultPath: deps.vault.getRoot(),
+      notes: deps.vault.listNotes(),
+      folders: deps.vault.listFolders(),
+    });
+  });
+
+  app.get("/api/vault/folders", (c) => {
+    return c.json({ folders: deps.vault.listFolders() });
+  });
+
+  app.post("/api/vault/folders", async (c) => {
+    const parsed = VaultFolderSchema.parse(await c.req.json());
+    const folder = deps.vault.createFolder(parsed.path);
+    return c.json({ folder, folders: deps.vault.listFolders() }, 201);
+  });
+
+  app.post("/api/vault/move", async (c) => {
+    const parsed = VaultMoveSchema.parse(await c.req.json());
+    const note = deps.vault.moveNote(parsed.fromPath, parsed.toPath);
+    return c.json({ note });
+  });
+
+  app.get("/api/vault/graph", (c) => {
+    const includeTagEdges = c.req.query("tags") === "1" || c.req.query("tags") === "true";
+    const includePhantoms = c.req.query("phantoms") !== "0" && c.req.query("phantoms") !== "false";
+    const graph = deps.vault.getGraph({ includeTagEdges, includePhantoms });
+    return c.json({ graph });
+  });
+
+  app.get("/api/vault/search", (c) => {
+    const query = c.req.query("q") ?? "";
+    const results = query.trim() ? deps.vault.search(query, 20) : [];
+    return c.json({ results });
+  });
+
+  app.get("/api/vault/note", (c) => {
+    const notePath = c.req.query("path");
+    if (!notePath) return c.json({ error: "Missing ?path= query param" }, 400);
+    const note = deps.vault.readNote(notePath);
+    if (!note) return c.json({ error: "Note not found" }, 404);
+    return c.json({ note });
+  });
+
+  app.put("/api/vault/note", async (c) => {
+    const parsed = VaultWriteSchema.parse(await c.req.json());
+    const note = deps.vault.writeNote(parsed.path, parsed.content);
+    return c.json({ note });
+  });
+
+  app.delete("/api/vault/note", (c) => {
+    const notePath = c.req.query("path");
+    if (!notePath) return c.json({ error: "Missing ?path= query param" }, 400);
+    const ok = deps.vault.deleteNote(notePath);
+    if (!ok) return c.json({ error: "Note not found" }, 404);
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/vault/reindex", (c) => {
+    const count = deps.vault.reindexAll();
+    return c.json({ ok: true, count });
+  });
+
+  // --------------------------------------------------------------------------
+  // Local Voice STT (Whisper via Transformers.js)
+  // --------------------------------------------------------------------------
+
+  app.get("/api/voice/status", (c) => {
+    if (!deps.stt) {
+      return c.json({
+        ready: false,
+        loading: false,
+        model: "disabled",
+        cacheDir: "",
+        error: "Local STT service not initialized",
+      });
+    }
+    return c.json(deps.stt.getStatus());
+  });
+
+  app.post("/api/voice/warmup", async (c) => {
+    if (!deps.stt) return c.json({ error: "Local STT not available" }, 503);
+    await deps.stt.ensureLoaded();
+    return c.json({ ok: true, status: deps.stt.getStatus() });
+  });
+
+  app.post("/api/voice/transcribe", async (c) => {
+    if (!deps.stt) return c.json({ error: "Local STT not available" }, 503);
+    const lang = c.req.query("lang") ?? "spanish";
+    const buf = await c.req.arrayBuffer();
+    if (buf.byteLength === 0) {
+      return c.json({ error: "Empty audio payload" }, 400);
+    }
+    if (buf.byteLength > 12 * 1024 * 1024) {
+      return c.json({ error: "Audio payload too large (max 12MB)" }, 413);
+    }
+    const result = await deps.stt.transcribePcm16(buf, lang);
+    return c.json(result);
+  });
+
+  app.get("/api/voice/tts/voices", (c) => {
+    return c.json({
+      available: Boolean(deps.tts),
+      voices: deps.tts ? deps.tts.listVoices() : [],
+    });
+  });
+
+  app.post("/api/voice/tts/speak", async (c) => {
+    if (!deps.tts) return c.json({ error: "Neural TTS not initialized" }, 503);
+    const body = NeuralTtsSpeakSchema.parse(await c.req.json());
+    const mp3 = await deps.tts.synthesize({
+      text: body.text,
+      voice: body.voice,
+      rate: body.rate,
+      pitch: body.pitch,
+    });
+    return new Response(new Uint8Array(mp3), {
+      status: 200,
+      headers: {
+        "Content-Type": "audio/mpeg",
+        "Cache-Control": "no-store",
+      },
+    });
+  });
+
+  // --------------------------------------------------------------------------
+  // Desktop Overlay Companion Control (Start / Stop from Browser)
+  // --------------------------------------------------------------------------
+
+  app.get("/api/overlay/status", (c) => {
+    if (!deps.overlayManager) {
+      return c.json({ available: false, running: false, pid: null, error: null });
+    }
+    return c.json(deps.overlayManager.getStatus());
+  });
+
+  app.post("/api/overlay/start", async (c) => {
+    if (!deps.overlayManager) {
+      return c.json({ error: "Overlay manager not initialized" }, 503);
+    }
+    const body = (await c.req.json().catch(() => ({}))) as { origin?: string };
+    const status = await deps.overlayManager.start(body.origin);
+    return c.json(status);
+  });
+
+  app.post("/api/overlay/stop", async (c) => {
+    if (!deps.overlayManager) {
+      return c.json({ error: "Overlay manager not initialized" }, 503);
+    }
+    const status = await deps.overlayManager.stop();
+    return c.json(status);
+  });
+
+  // --------------------------------------------------------------------------
+  // Dynamic Skills (agentskills.io SKILL.md + skills.sh Directory)
+  // --------------------------------------------------------------------------
+
+  app.get("/api/skills/registry/search", async (c) => {
+    const query = c.req.query("q") ?? "";
+    const limit = Number(c.req.query("limit") ?? 15);
+    const results = await searchSkillsSh(query, Number.isFinite(limit) ? limit : 15);
+    return c.json({ query, results });
+  });
+
+  app.post("/api/skills/registry/install", async (c) => {
+    if (!deps.skillsRegistry) return c.json({ error: "Skills registry not initialized" }, 503);
+    const body = SkillRegistryInstallSchema.parse(await c.req.json());
+    const installed = await deps.skillsRegistry.installFromRegistry(body.spec);
+    return c.json(installed, 201);
+  });
+
+  app.get("/api/skills", (c) => {
+    const skills = deps.skillsRegistry ? deps.skillsRegistry.listSummaries() : [];
+    return c.json({ skills, skillsDir: deps.skillsDir ?? "" });
+  });
+
+  app.get("/api/skills/:name", (c) => {
+    if (!deps.skillsRegistry) return c.json({ error: "Skills registry not initialized" }, 503);
+    const skill = deps.skillsRegistry.get(c.req.param("name"));
+    if (!skill) return c.json({ error: "Skill not found" }, 404);
+    return c.json({ skill });
+  });
+
+  app.put("/api/skills/:name", async (c) => {
+    if (!deps.skillsRegistry) return c.json({ error: "Skills registry not initialized" }, 503);
+    const body = SkillSaveSchema.parse(await c.req.json());
+    const skill = deps.skillsRegistry.save({
+      name: c.req.param("name"),
+      description: body.description,
+      instructions: body.instructions,
+      tags: body.tags,
+      enabled: body.enabled,
+    });
+    return c.json({ skill });
+  });
+
+  app.post("/api/skills/import", async (c) => {
+    if (!deps.skillsRegistry) return c.json({ error: "Skills registry not initialized" }, 503);
+    const body = SkillImportSchema.parse(await c.req.json());
+    const skill = deps.skillsRegistry.importRawMarkdown(body.rawMarkdown, body.fallbackName);
+    return c.json({ skill }, 201);
+  });
+
+  app.patch("/api/skills/:name/toggle", async (c) => {
+    if (!deps.skillsRegistry) return c.json({ error: "Skills registry not initialized" }, 503);
+    const body = SkillToggleSchema.parse(await c.req.json());
+    const skill = deps.skillsRegistry.setEnabled(c.req.param("name"), body.enabled);
+    return c.json({ skill });
+  });
+
+  app.delete("/api/skills/:name", (c) => {
+    if (!deps.skillsRegistry) return c.json({ error: "Skills registry not initialized" }, 503);
+    const ok = deps.skillsRegistry.delete(c.req.param("name"));
+    if (!ok) return c.json({ error: "Skill not found in ~/.glados/skills" }, 404);
+    return c.json({ ok: true });
+  });
+
+  // --------------------------------------------------------------------------
+  // MCP (Model Context Protocol) Client Servers
+  // --------------------------------------------------------------------------
+
+  app.get("/api/mcp/servers", (c) => {
+    const servers = deps.mcpManager ? deps.mcpManager.listStatuses() : [];
+    return c.json({ servers, configFile: deps.mcpConfigFile ?? "" });
+  });
+
+  app.put("/api/mcp/servers/:name", async (c) => {
+    if (!deps.mcpManager) return c.json({ error: "MCP manager not initialized" }, 503);
+    const raw = (await c.req.json()) as Record<string, unknown>;
+    const config = McpServerConfigSchema.parse({
+      ...raw,
+      name: c.req.param("name"),
+    });
+    const autoConnect = raw.autoConnect !== false;
+    const server = await deps.mcpManager.upsertServer(config, autoConnect);
+    return c.json({ server });
+  });
+
+  app.post("/api/mcp/import", async (c) => {
+    if (!deps.mcpManager) return c.json({ error: "MCP manager not initialized" }, 503);
+    const body = McpImportSchema.parse(await c.req.json());
+    const servers = await deps.mcpManager.importJson(body.rawJson, body.autoConnect ?? true);
+    return c.json({ servers }, 201);
+  });
+
+  app.post("/api/mcp/servers/:name/connect", async (c) => {
+    if (!deps.mcpManager) return c.json({ error: "MCP manager not initialized" }, 503);
+    const server = await deps.mcpManager.connect(c.req.param("name"));
+    return c.json({ server });
+  });
+
+  app.post("/api/mcp/servers/:name/disconnect", async (c) => {
+    if (!deps.mcpManager) return c.json({ error: "MCP manager not initialized" }, 503);
+    const name = c.req.param("name");
+    await deps.mcpManager.disconnect(name);
+    const server = deps.mcpManager.getServerStatus(name);
+    if (!server) return c.json({ error: "MCP server not found" }, 404);
+    return c.json({ server });
+  });
+
+  app.patch("/api/mcp/servers/:name/toggle", async (c) => {
+    if (!deps.mcpManager) return c.json({ error: "MCP manager not initialized" }, 503);
+    const body = McpToggleSchema.parse(await c.req.json());
+    const server = await deps.mcpManager.setEnabled(c.req.param("name"), body.enabled);
+    return c.json({ server });
+  });
+
+  app.delete("/api/mcp/servers/:name", async (c) => {
+    if (!deps.mcpManager) return c.json({ error: "MCP manager not initialized" }, 503);
+    const ok = await deps.mcpManager.removeServer(c.req.param("name"));
+    if (!ok) return c.json({ error: "MCP server not found" }, 404);
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/mcp/tools/call", async (c) => {
+    if (!deps.mcpManager) return c.json({ error: "MCP manager not initialized" }, 503);
+    const body = McpToolCallSchema.parse(await c.req.json());
+    const result = await deps.mcpManager.callTool(body.fullName, body.args);
+    return c.json(result);
+  });
+
+  // --------------------------------------------------------------------------
+  // Scheduled Tasks (Cron & Proactive Reminders)
+  // --------------------------------------------------------------------------
+
+  app.get("/api/cron/jobs", (c) => {
+    if (!deps.cronScheduler) return c.json({ jobs: [], runs: [] });
+    return c.json({
+      jobs: deps.cronScheduler.listJobs(),
+      runs: deps.cronScheduler.listRuns(undefined, 30),
+    });
+  });
+
+  app.post("/api/cron/jobs", async (c) => {
+    if (!deps.cronScheduler) return c.json({ error: "Cron scheduler not initialized" }, 503);
+    const body = CronCreateSchema.parse(await c.req.json());
+    const job = deps.cronScheduler.createJob(body);
+    return c.json({ job }, 201);
+  });
+
+  app.patch("/api/cron/jobs/:id", async (c) => {
+    if (!deps.cronScheduler) return c.json({ error: "Cron scheduler not initialized" }, 503);
+    const body = CronPatchSchema.parse(await c.req.json());
+    const job = deps.cronScheduler.updateJob(c.req.param("id"), body);
+    return c.json({ job });
+  });
+
+  app.post("/api/cron/jobs/:id/toggle", async (c) => {
+    if (!deps.cronScheduler) return c.json({ error: "Cron scheduler not initialized" }, 503);
+    const body = CronToggleSchema.parse(await c.req.json());
+    const job = deps.cronScheduler.toggleJob(c.req.param("id"), body.enabled);
+    return c.json({ job });
+  });
+
+  app.post("/api/cron/jobs/:id/run", async (c) => {
+    if (!deps.cronScheduler) return c.json({ error: "Cron scheduler not initialized" }, 503);
+    const run = await deps.cronScheduler.runJobNow(c.req.param("id"), false);
+    const job = deps.cronScheduler.findJob(c.req.param("id"));
+    return c.json({ run, job });
+  });
+
+  app.delete("/api/cron/jobs/:id", (c) => {
+    if (!deps.cronScheduler) return c.json({ error: "Cron scheduler not initialized" }, 503);
+    const ok = deps.cronScheduler.deleteJob(c.req.param("id"));
+    if (!ok) return c.json({ error: "Cron job not found" }, 404);
+    return c.json({ ok: true });
+  });
+
+  app.get("/api/cron/runs", (c) => {
+    if (!deps.cronScheduler) return c.json({ runs: [] });
+    const jobId = c.req.query("jobId") || undefined;
+    const limit = Number(c.req.query("limit") ?? 30);
+    return c.json({ runs: deps.cronScheduler.listRuns(jobId, Number.isFinite(limit) ? limit : 30) });
+  });
+
+  // --------------------------------------------------------------------------
+  // External Channels (Telegram, WhatsApp, Discord, Microsoft Teams)
+  // --------------------------------------------------------------------------
+
+  app.get("/api/channels/whatsapp/webhook", async (c) => {
+    if (!deps.channelManager) return c.text("Not available", 503);
+    const verify = await deps.channelManager.getWhatsAppAdapter().handleCloudWebhookVerify({
+      mode: c.req.query("hub.mode"),
+      token: c.req.query("hub.verify_token"),
+      challenge: c.req.query("hub.challenge"),
+    });
+    if (verify.ok && verify.challenge) {
+      return c.text(verify.challenge, 200);
+    }
+    return c.text("Forbidden", 403);
+  });
+
+  app.post("/api/channels/whatsapp/webhook", async (c) => {
+    if (!deps.channelManager) return c.json({ error: "Not available" }, 503);
+    const payload = await c.req.json().catch(() => ({}));
+    void deps.channelManager.getWhatsAppAdapter().handleCloudWebhookPayload(payload);
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/channels/teams/messages", async (c) => {
+    if (!deps.channelManager) return c.json({ error: "Not available" }, 503);
+    const activity = (await c.req.json().catch(() => ({}))) as TeamsBotActivity;
+    const res = await deps.channelManager.handleTeamsWebhook(activity);
+    return c.json({ ok: true, handled: res.handled });
+  });
+
+  app.get("/api/channels", (c) => {
+    if (!deps.channelManager) return c.json({ channels: [], activity: [] });
+    return c.json({
+      channels: deps.channelManager.listStatuses(),
+      activity: deps.channelManager.listActivity(undefined, 35),
+    });
+  });
+
+  app.put("/api/channels/:id", async (c) => {
+    if (!deps.channelManager) return c.json({ error: "Channel manager not initialized" }, 503);
+    const id = ChannelIdSchema.parse(c.req.param("id"));
+    const body = ChannelUpdateBodySchema.parse(await c.req.json());
+    const channel = await deps.channelManager.updateChannel(id, body.config, body.secrets);
+    return c.json({ channel });
+  });
+
+  app.post("/api/channels/:id/connect", async (c) => {
+    if (!deps.channelManager) return c.json({ error: "Channel manager not initialized" }, 503);
+    const id = ChannelIdSchema.parse(c.req.param("id"));
+    const channel = await deps.channelManager.connect(id);
+    return c.json({ channel });
+  });
+
+  app.post("/api/channels/:id/disconnect", async (c) => {
+    if (!deps.channelManager) return c.json({ error: "Channel manager not initialized" }, 503);
+    const id = ChannelIdSchema.parse(c.req.param("id"));
+    const channel = await deps.channelManager.disconnect(id);
+    return c.json({ channel });
+  });
+
+  app.post("/api/channels/:id/authorize", async (c) => {
+    if (!deps.channelManager) return c.json({ error: "Channel manager not initialized" }, 503);
+    const id = ChannelIdSchema.parse(c.req.param("id"));
+    const body = ChannelAuthorizeSchema.parse(await c.req.json());
+    const channel = await deps.channelManager.authorizePeer(id, body.peerId);
+    return c.json({ channel });
+  });
+
+  app.post("/api/channels/:id/reset-auth", async (c) => {
+    if (!deps.channelManager) return c.json({ error: "Channel manager not initialized" }, 503);
+    const id = ChannelIdSchema.parse(c.req.param("id"));
+    const channel = await deps.channelManager.resetAuth(id);
+    return c.json({ channel });
+  });
+
+  app.post("/api/channels/:id/test", async (c) => {
+    if (!deps.channelManager) return c.json({ error: "Channel manager not initialized" }, 503);
+    const id = ChannelIdSchema.parse(c.req.param("id"));
+    const body = ChannelTestSendSchema.parse(await c.req.json().catch(() => ({})));
+    await deps.channelManager.sendTestMessage(id, body.targetId, body.text);
+    return c.json({ ok: true });
+  });
+
+  // --------------------------------------------------------------------------
+  // Serve compiled Web SPA in production (single-port architecture)
+  // --------------------------------------------------------------------------
+
+  if (deps.webDistDir && fs.existsSync(deps.webDistDir)) {
+    const distRoot = path.resolve(deps.webDistDir);
+    app.get("*", (c) => {
+      const reqPath = c.req.path === "/" ? "/index.html" : c.req.path;
+      const candidate = path.resolve(distRoot, `.${reqPath}`);
+      const rel = path.relative(distRoot, candidate);
+      let fileToServe = path.join(distRoot, "index.html");
+
+      if (!rel.startsWith("..") && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        fileToServe = candidate;
+      }
+
+      const ext = path.extname(fileToServe).toLowerCase();
+      const mime = MIME_TYPES[ext] ?? "application/octet-stream";
+      const content = fs.readFileSync(fileToServe);
+      return new Response(content, {
+        status: 200,
+        headers: { "Content-Type": mime },
+      });
+    });
+  }
+
+  return app;
+}
+

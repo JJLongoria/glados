@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <title>GLaDOS Overlay Target</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: transparent;
+        pointer-events: none;
+        user-select: none;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      }
+
+      .stage {
+        position: relative;
+        width: 100%;
+        height: 100%;
+      }
+
+      .reticle {
+        position: absolute;
+        left: 50%;
+        top: 50%;
+        transform: translate(-50%, -50%);
+        opacity: 0;
+      }
+
+      .reticle.active {
+        animation: fadeLife 1050ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+      }
+
+      .ring-outer {
+        position: absolute;
+        left: 50%;
+        top: 50%;
+        width: 84px;
+        height: 84px;
+        border-radius: 999px;
+        border: 2.5px solid #ff8c1a;
+        box-shadow:
+          0 0 18px rgba(255, 140, 26, 0.9),
+          inset 0 0 12px rgba(255, 140, 26, 0.45);
+        transform: translate(-50%, -50%) scale(0.35);
+      }
+
+      .reticle.active .ring-outer {
+        animation: pulseExpand 950ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+      }
+
+      .ring-inner {
+        position: absolute;
+        left: 50%;
+        top: 50%;
+        width: 26px;
+        height: 26px;
+        border-radius: 999px;
+        border: 2px solid #00c8ff;
+        box-shadow: 0 0 12px rgba(0, 200, 255, 0.85);
+        transform: translate(-50%, -50%);
+      }
+
+      .dot {
+        position: absolute;
+        left: 50%;
+        top: 50%;
+        width: 8px;
+        height: 8px;
+        border-radius: 999px;
+        background: #ff8c1a;
+        box-shadow: 0 0 10px #ff8c1a;
+        transform: translate(-50%, -50%);
+      }
+
+      .cross-h,
+      .cross-v {
+        position: absolute;
+        left: 50%;
+        top: 50%;
+        background: rgba(255, 140, 26, 0.85);
+        transform: translate(-50%, -50%);
+      }
+
+      .cross-h {
+        width: 44px;
+        height: 1.5px;
+      }
+
+      .cross-v {
+        width: 1.5px;
+        height: 44px;
+      }
+
+      .label {
+        position: absolute;
+        left: 50%;
+        top: calc(50% + 44px);
+        transform: translateX(-50%);
+        max-width: 210px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        padding: 3px 8px;
+        border-radius: 999px;
+        font-size: 11px;
+        font-weight: 600;
+        color: #fff4e6;
+        background: rgba(11, 13, 17, 0.92);
+        border: 1px solid rgba(255, 140, 26, 0.85);
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.65);
+      }
+
+      @keyframes pulseExpand {
+        0% {
+          transform: translate(-50%, -50%) scale(0.35);
+          opacity: 1;
+        }
+        65% {
+          transform: translate(-50%, -50%) scale(1.05);
+          opacity: 0.95;
+        }
+        100% {
+          transform: translate(-50%, -50%) scale(1.25);
+          opacity: 0;
+        }
+      }
+
+      @keyframes fadeLife {
+        0% {
+          opacity: 0;
+        }
+        12% {
+          opacity: 1;
+        }
+        78% {
+          opacity: 1;
+        }
+        100% {
+          opacity: 0;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="stage">
+      <div id="reticle" class="reticle">
+        <div class="ring-outer"></div>
+        <div class="ring-inner"></div>
+        <div class="cross-h"></div>
+        <div class="cross-v"></div>
+        <div class="dot"></div>
+        <div id="label" class="label" style="display: none"></div>
+      </div>
+    </div>
+    <script>
+      window.flashApertureTarget = function (labelText) {
+        const el = document.getElementById("reticle");
+        const lbl = document.getElementById("label");
+        if (!el || !lbl) return;
+        if (labelText && String(labelText).trim()) {
+          lbl.textContent = String(labelText).trim();
+          lbl.style.display = "block";
+        } else {
+          lbl.style.display = "none";
+        }
+        el.classList.remove("active");
+        void el.offsetWidth;
+        el.classList.add("active");
+      };
+    </script>
+  </body>
+</html>
+

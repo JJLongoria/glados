@@ -1,0 +1,1623 @@
+import fs from "node:fs";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { z } from "zod";
+import type { DesktopMode, PermissionMode, ServerWsMessage, ToolDescriptor } from "@glados/shared";
+import type { VaultService } from "../memory/vault.js";
+import type { AgentRegistry } from "../agents/loader.js";
+import type { HitlGate } from "../engine/hitl.js";
+import type { SkillsRegistry } from "../skills/loader.js";
+import type { McpManager } from "../mcp/manager.js";
+import type { CronScheduler } from "../cron/scheduler.js";
+import { searchSkillsSh } from "../skills/skills-sh.js";
+import {
+  clickAt,
+  clickElement,
+  focusWindow,
+  inspectUiTree,
+  listWindows,
+  moveWindow,
+  openApp,
+  readElement,
+  scrollWheel,
+  sendHotkey,
+  sendMediaKey,
+  takeScreenshot,
+  typeIntoElement,
+  typeText,
+  waitDesktop,
+} from "./desktop.js";
+
+export interface ReadFileRecord {
+  mtimeMs: number;
+  readAt: number;
+}
+
+export interface PendingImageAttachment {
+  path: string;
+  mimeType: string;
+  label: string;
+}
+
+export interface ToolExecutionContext {
+  sessionId: string;
+  runId: string;
+  workspaceRoot: string;
+  screenshotsDir?: string;
+  permissionMode: PermissionMode;
+  desktopMode: DesktopMode;
+  readFiles: Map<string, ReadFileRecord>;
+  pendingImages?: PendingImageAttachment[];
+  emit: (event: ServerWsMessage) => void;
+  signal?: AbortSignal;
+  depth: number;
+  subagentId?: string;
+  runChildAgent: (params: {
+    agentName: string;
+    goal: string;
+    instructions?: string;
+    tools?: string[];
+    modelOverride?: string;
+    temperature?: number;
+  }) => Promise<string>;
+}
+
+export interface GladosToolDefinition<TInput = unknown> {
+  descriptor: ToolDescriptor;
+  parameters: z.ZodType<TInput>;
+  risk: "medium" | "high";
+  summarizeApproval?: (args: TInput) => string;
+  execute: (args: TInput, ctx: ToolExecutionContext) => Promise<string>;
+}
+
+const IGNORED_DIRS = new Set([
+  ".git",
+  "node_modules",
+  "dist",
+  "build",
+  ".next",
+  ".turbo",
+  "__pycache__",
+  ".venv",
+  "venv",
+]);
+
+function resolveWorkspacePath(workspaceRoot: string, inputPath: string): string {
+  if (path.isAbsolute(inputPath)) {
+    return path.resolve(inputPath);
+  }
+  return path.resolve(workspaceRoot, inputPath);
+}
+
+function globToRegExp(pattern: string): RegExp {
+  const normalized = pattern.replace(/\\/g, "/");
+  let regexStr = "^";
+  for (let i = 0; i < normalized.length; i++) {
+    const ch = normalized[i]!;
+    const next = normalized[i + 1];
+    if (ch === "*" && next === "*") {
+      if (normalized[i + 2] === "/") {
+        regexStr += "(?:.*/)?";
+        i += 2;
+      } else {
+        regexStr += ".*";
+        i += 1;
+      }
+    } else if (ch === "*") {
+      regexStr += "[^/]*";
+    } else if (ch === "?") {
+      regexStr += "[^/]";
+    } else if (".+^${}()|[]\\".includes(ch)) {
+      regexStr += `\\${ch}`;
+    } else {
+      regexStr += ch;
+    }
+  }
+  regexStr += "$";
+  return new RegExp(regexStr, "i");
+}
+
+function walkFiles(dir: string, root: string, results: Array<{ rel: string; mtimeMs: number }>, limit = 2000): void {
+  if (results.length >= limit || !fs.existsSync(dir)) return;
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+
+  for (const entry of entries) {
+    if (results.length >= limit) break;
+    if (entry.isDirectory()) {
+      if (IGNORED_DIRS.has(entry.name)) continue;
+      walkFiles(path.join(dir, entry.name), root, results, limit);
+    } else if (entry.isFile()) {
+      const full = path.join(dir, entry.name);
+      try {
+        const stat = fs.statSync(full);
+        results.push({
+          rel: path.relative(root, full).replace(/\\/g, "/"),
+          mtimeMs: stat.mtimeMs,
+        });
+      } catch {
+        // skip unreadable file
+      }
+    }
+  }
+}
+
+function runShellCommand(
+  command: string,
+  cwd: string,
+  timeoutMs: number,
+  signal?: AbortSignal
+): Promise<{ code: number | null; stdout: string; stderr: string; timedOut: boolean }> {
+  return new Promise((resolve) => {
+    const isWin = process.platform === "win32";
+    const shellBin = isWin ? "powershell.exe" : "/bin/sh";
+    const shellArgs = isWin
+      ? ["-NoProfile", "-NonInteractive", "-Command", command]
+      : ["-c", command];
+
+    const child = spawn(shellBin, shellArgs, {
+      cwd,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString("utf8");
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill();
+    }, timeoutMs);
+
+    const onAbort = () => {
+      child.kill();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      resolve({ code, stdout, stderr, timedOut });
+    });
+
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      resolve({ code: -1, stdout, stderr: err.message, timedOut });
+    });
+  });
+}
+
+function htmlToReadableText(html: string): string {
+  return html
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<\/(p|div|h1|h2|h3|h4|h5|h6|li|tr|br)>/gi, "\n")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .replace(/[ \t]{2,}/g, " ")
+    .trim();
+}
+
+export class ToolCatalog {
+  private readonly tools = new Map<string, GladosToolDefinition<unknown>>();
+  private cronScheduler?: CronScheduler;
+
+  constructor(
+    private readonly vault: VaultService,
+    private readonly agentRegistry: AgentRegistry,
+    private readonly hitlGate: HitlGate,
+    private readonly skillsRegistry?: SkillsRegistry,
+    private readonly mcpManager?: McpManager
+  ) {
+    this.registerDefaults();
+  }
+
+  setCronScheduler(scheduler: CronScheduler): void {
+    this.cronScheduler = scheduler;
+  }
+
+  private register<T>(def: GladosToolDefinition<T>): void {
+    this.tools.set(def.descriptor.name, def as GladosToolDefinition<unknown>);
+  }
+
+  listDescriptors(): ToolDescriptor[] {
+    return [...this.tools.values()].map((t) => t.descriptor);
+  }
+
+  get(name: string): GladosToolDefinition<unknown> | undefined {
+    return this.tools.get(name);
+  }
+
+  getAllowed(toolNames: string[]): GladosToolDefinition<unknown>[] {
+    if (toolNames.length === 0) return [...this.tools.values()];
+    const allowed = new Set(toolNames);
+    return [...this.tools.values()].filter((t) => allowed.has(t.descriptor.name));
+  }
+
+  async invokeMcpToolWithGuards(
+    fullName: string,
+    rawArgs: unknown,
+    ctx: ToolExecutionContext
+  ): Promise<{ output: string; isError: boolean }> {
+    if (!this.mcpManager) {
+      return { output: `Unknown tool: ${fullName}`, isError: true };
+    }
+    const mcpTool = this.mcpManager.findTool(fullName);
+    if (!mcpTool) {
+      return { output: `Unknown or disconnected MCP tool: ${fullName}`, isError: true };
+    }
+
+    const argsObj =
+      rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)
+        ? (rawArgs as Record<string, unknown>)
+        : {};
+
+    if (mcpTool.requireApproval) {
+      const decision = await this.hitlGate.requestApproval({
+        sessionId: ctx.sessionId,
+        toolName: mcpTool.fullName,
+        summary: `MCP [${mcpTool.serverName}] → ${mcpTool.originalName}`,
+        args: argsObj,
+        risk: "medium",
+        permissionMode: ctx.permissionMode,
+        emit: ctx.emit,
+        signal: ctx.signal,
+      });
+      if (decision === "deny") {
+        return {
+          output: `User denied execution of MCP tool ${mcpTool.fullName}.`,
+          isError: true,
+        };
+      }
+    }
+
+    return this.mcpManager.callTool(fullName, argsObj);
+  }
+
+  async invokeWithGuards(
+    tool: GladosToolDefinition<unknown>,
+    rawArgs: unknown,
+    ctx: ToolExecutionContext
+  ): Promise<{ output: string; isError: boolean }> {
+    const parsed = tool.parameters.safeParse(rawArgs);
+    if (!parsed.success) {
+      return {
+        output: `Invalid tool arguments for ${tool.descriptor.name}: ${parsed.error.message}`,
+        isError: true,
+      };
+    }
+
+    if (tool.descriptor.category === "desktop") {
+      if (ctx.desktopMode === "off") {
+        return {
+          output:
+            "Desktop mode is OFF. Tell the user to enable Escritorio (Observar / Confirmar / Control) in the top bar.",
+          isError: true,
+        };
+      }
+      if (ctx.desktopMode === "observe" && !tool.descriptor.readOnly) {
+        return {
+          output: `Desktop is in OBSERVE (read-only) mode. Cannot execute ${tool.descriptor.name}. Describe the exact click/action to the user or ask them to switch Desktop mode to Confirmar or Control.`,
+          isError: true,
+        };
+      }
+    }
+
+    const effectivePermissionMode: PermissionMode =
+      tool.descriptor.category === "desktop"
+        ? ctx.desktopMode === "drive"
+          ? "auto"
+          : "ask"
+        : ctx.permissionMode;
+
+    if (tool.descriptor.requiresApproval) {
+      const summary = tool.summarizeApproval
+        ? tool.summarizeApproval(parsed.data)
+        : `Execute ${tool.descriptor.name}`;
+      const decision = await this.hitlGate.requestApproval({
+        sessionId: ctx.sessionId,
+        toolName: tool.descriptor.name,
+        summary,
+        args: parsed.data,
+        risk: tool.risk,
+        permissionMode: effectivePermissionMode,
+        emit: ctx.emit,
+        signal: ctx.signal,
+      });
+
+      if (decision === "deny") {
+        return {
+          output: `User denied permission to execute ${tool.descriptor.name}. Do not retry without explaining or asking first.`,
+          isError: true,
+        };
+      }
+    }
+
+    try {
+      const output = await tool.execute(parsed.data, ctx);
+      return { output, isError: false };
+    } catch (error) {
+      return {
+        output: `Error executing ${tool.descriptor.name}: ${error instanceof Error ? error.message : String(error)}`,
+        isError: true,
+      };
+    }
+  }
+
+  private registerDefaults(): void {
+    // 1. fs_read
+    this.register({
+      descriptor: {
+        name: "fs_read",
+        description:
+          "Read a file from disk with line numbers. Always call fs_read before editing an existing file with fs_edit or fs_write.",
+        category: "filesystem",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        path: z.string().min(1).describe("Absolute or workspace-relative file path"),
+        offset: z.number().int().min(1).optional().describe("1-based start line"),
+        limit: z.number().int().min(1).max(1000).optional().describe("Max lines to return (default 250)"),
+      }),
+      execute: async (args, ctx) => {
+        const target = resolveWorkspacePath(ctx.workspaceRoot, args.path);
+        if (!fs.existsSync(target)) {
+          throw new Error(`File not found: ${target}`);
+        }
+        const stat = fs.statSync(target);
+        if (!stat.isFile()) {
+          throw new Error(`Path is not a file: ${target}`);
+        }
+        const raw = fs.readFileSync(target, "utf8");
+        ctx.readFiles.set(target, { mtimeMs: stat.mtimeMs, readAt: Date.now() });
+
+        const lines = raw.split(/\r?\n/);
+        const startLine = args.offset ?? 1;
+        const limit = args.limit ?? 250;
+        const slice = lines.slice(startLine - 1, startLine - 1 + limit);
+        const numbered = slice.map((line, idx) => `${startLine + idx}: ${line}`).join("\n");
+        const header = `File: ${target} (lines ${startLine}-${startLine + slice.length - 1} of ${lines.length})`;
+        return `${header}\n${numbered}`;
+      },
+    });
+
+    // 2. fs_edit (with read-before-write + mtime guard)
+    this.register({
+      descriptor: {
+        name: "fs_edit",
+        description:
+          "Surgically replace an exact string in an existing file. Requires prior fs_read and checks mtime integrity.",
+        category: "filesystem",
+        readOnly: false,
+        requiresApproval: true,
+      },
+      risk: "medium",
+      parameters: z.object({
+        path: z.string().min(1).describe("File path to edit"),
+        oldString: z.string().min(1).describe("Exact text to find"),
+        newString: z.string().describe("Replacement text"),
+        replaceAll: z.boolean().optional().describe("Replace all occurrences instead of requiring uniqueness"),
+      }),
+      summarizeApproval: (args) => `Edit file ${args.path}`,
+      execute: async (args, ctx) => {
+        const target = resolveWorkspacePath(ctx.workspaceRoot, args.path);
+        if (!fs.existsSync(target)) {
+          throw new Error(`File not found: ${target}`);
+        }
+        const readRec = ctx.readFiles.get(target);
+        if (!readRec) {
+          throw new Error(`Read-before-write guard: call fs_read on "${target}" before calling fs_edit.`);
+        }
+        const stat = fs.statSync(target);
+        if (Math.abs(stat.mtimeMs - readRec.mtimeMs) > 5) {
+          throw new Error(
+            `File "${target}" changed on disk since your last fs_read. Read it again before editing.`
+          );
+        }
+
+        const original = fs.readFileSync(target, "utf8");
+        const count = original.split(args.oldString).length - 1;
+        if (count === 0) {
+          throw new Error(`oldString was not found in ${target}. Verify exact whitespace and content.`);
+        }
+        if (count > 1 && !args.replaceAll) {
+          throw new Error(
+            `oldString matched ${count} times in ${target}. Include more surrounding context or set replaceAll=true.`
+          );
+        }
+
+        const updated = args.replaceAll
+          ? original.split(args.oldString).join(args.newString)
+          : original.replace(args.oldString, args.newString);
+
+        fs.writeFileSync(target, updated, "utf8");
+        const newStat = fs.statSync(target);
+        ctx.readFiles.set(target, { mtimeMs: newStat.mtimeMs, readAt: Date.now() });
+        return `Successfully edited ${target} (${args.replaceAll ? count : 1} replacement(s)).`;
+      },
+    });
+
+    // 3. fs_write
+    this.register({
+      descriptor: {
+        name: "fs_write",
+        description:
+          "Create a new file or overwrite an existing file. Existing files require a prior fs_read in this session.",
+        category: "filesystem",
+        readOnly: false,
+        requiresApproval: true,
+      },
+      risk: "medium",
+      parameters: z.object({
+        path: z.string().min(1).describe("File path to create or overwrite"),
+        content: z.string().describe("Complete file contents"),
+      }),
+      summarizeApproval: (args) => `Write file ${args.path} (${args.content.length} chars)`,
+      execute: async (args, ctx) => {
+        const target = resolveWorkspacePath(ctx.workspaceRoot, args.path);
+        if (fs.existsSync(target)) {
+          const readRec = ctx.readFiles.get(target);
+          if (!readRec) {
+            throw new Error(`Read-before-write guard: call fs_read on existing "${target}" before overwriting.`);
+          }
+          const stat = fs.statSync(target);
+          if (Math.abs(stat.mtimeMs - readRec.mtimeMs) > 5) {
+            throw new Error(`File "${target}" changed on disk since your last fs_read. Read it again first.`);
+          }
+        }
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, args.content, "utf8");
+        const newStat = fs.statSync(target);
+        ctx.readFiles.set(target, { mtimeMs: newStat.mtimeMs, readAt: Date.now() });
+        return `Wrote ${args.content.length} characters to ${target}.`;
+      },
+    });
+
+    // 4. fs_glob
+    this.register({
+      descriptor: {
+        name: "fs_glob",
+        description: "Find files in the workspace matching a glob pattern (e.g. '**/*.ts').",
+        category: "filesystem",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        pattern: z.string().optional().describe("Glob pattern relative to base directory (default '**/*')"),
+        baseDir: z.string().optional().describe("Optional directory to search within"),
+        limit: z.number().int().min(1).max(200).optional().describe("Max files to return (default 80)"),
+      }),
+      execute: async (args, ctx) => {
+        const root = args.baseDir
+          ? resolveWorkspacePath(ctx.workspaceRoot, args.baseDir)
+          : ctx.workspaceRoot;
+        const pattern = args.pattern ?? "**/*";
+        const all: Array<{ rel: string; mtimeMs: number }> = [];
+        walkFiles(root, root, all, 2500);
+        const rx = globToRegExp(pattern);
+        const matches = all
+          .filter((item) => rx.test(item.rel))
+          .sort((a, b) => b.mtimeMs - a.mtimeMs)
+          .slice(0, args.limit ?? 80);
+
+        if (matches.length === 0) return `No files matched "${pattern}" in ${root}.`;
+        return matches.map((m) => m.rel).join("\n");
+      },
+    });
+
+    // 5. fs_grep
+    this.register({
+      descriptor: {
+        name: "fs_grep",
+        description: "Search for a text or regex pattern across files in the workspace.",
+        category: "filesystem",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        query: z.string().min(1).describe("Regex or literal substring to search"),
+        baseDir: z.string().optional().describe("Optional directory to restrict search"),
+        maxMatches: z.number().int().min(1).max(200).optional().describe("Max matching lines (default 50)"),
+      }),
+      execute: async (args, ctx) => {
+        const root = args.baseDir
+          ? resolveWorkspacePath(ctx.workspaceRoot, args.baseDir)
+          : ctx.workspaceRoot;
+        const all: Array<{ rel: string; mtimeMs: number }> = [];
+        walkFiles(root, root, all, 1500);
+
+        let regex: RegExp;
+        try {
+          regex = new RegExp(args.query, "i");
+        } catch {
+          regex = new RegExp(args.query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+        }
+
+        const maxMatches = args.maxMatches ?? 50;
+        const hits: string[] = [];
+
+        for (const file of all) {
+          if (hits.length >= maxMatches) break;
+          const full = path.join(root, file.rel);
+          let stat: fs.Stats;
+          try {
+            stat = fs.statSync(full);
+          } catch {
+            continue;
+          }
+          if (stat.size > 512_000) continue;
+          let content: string;
+          try {
+            content = fs.readFileSync(full, "utf8");
+          } catch {
+            continue;
+          }
+          if (content.includes("\u0000")) continue;
+
+          const lines = content.split(/\r?\n/);
+          for (let i = 0; i < lines.length; i++) {
+            const line = lines[i]!;
+            if (regex.test(line)) {
+              hits.push(`${file.rel}:${i + 1}: ${line.slice(0, 220)}`);
+              if (hits.length >= maxMatches) break;
+            }
+          }
+        }
+
+        if (hits.length === 0) return `No matches for "${args.query}" in ${root}.`;
+        return hits.join("\n");
+      },
+    });
+
+    // 6. shell_exec
+    this.register({
+      descriptor: {
+        name: "shell_exec",
+        description:
+          "Execute a local shell command (PowerShell on Windows, /bin/sh on Unix). Requires user approval in 'ask' mode.",
+        category: "shell",
+        readOnly: false,
+        requiresApproval: true,
+      },
+      risk: "high",
+      parameters: z.object({
+        command: z.string().min(1).describe("Shell command to run"),
+        cwd: z.string().optional().describe("Working directory (defaults to configured workspace)"),
+        timeoutMs: z.number().int().min(1000).max(120_000).optional().describe("Timeout in ms (default 30000)"),
+      }),
+      summarizeApproval: (args) => `Run shell command: ${args.command}`,
+      execute: async (args, ctx) => {
+        const cwd = args.cwd
+          ? resolveWorkspacePath(ctx.workspaceRoot, args.cwd)
+          : ctx.workspaceRoot;
+        const result = await runShellCommand(args.command, cwd, args.timeoutMs ?? 30_000, ctx.signal);
+        const parts: string[] = [];
+        parts.push(`Exit code: ${result.code ?? "null"}${result.timedOut ? " (TIMED OUT)" : ""}`);
+        if (result.stdout.trim()) parts.push(`--- STDOUT ---\n${result.stdout.trim()}`);
+        if (result.stderr.trim()) parts.push(`--- STDERR ---\n${result.stderr.trim()}`);
+        return parts.join("\n");
+      },
+    });
+
+    // 7. web_fetch
+    this.register({
+      descriptor: {
+        name: "web_fetch",
+        description: "Fetch an HTTP/HTTPS URL and return readable text content.",
+        category: "web",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        url: z.string().url().describe("HTTP or HTTPS URL to fetch"),
+      }),
+      execute: async (args, ctx) => {
+        const response = await fetch(args.url, {
+          headers: { "User-Agent": "GLaDOS-AgenticOS/0.1" },
+          signal: ctx.signal ?? AbortSignal.timeout(15_000),
+        });
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status} ${response.statusText}`);
+        }
+        const contentType = response.headers.get("content-type") ?? "";
+        const raw = await response.text();
+        const text = contentType.includes("html") ? htmlToReadableText(raw) : raw;
+        return `URL: ${args.url}\n\n${text.slice(0, 20_000)}`;
+      },
+    });
+
+    // 8. vault_search
+    this.register({
+      descriptor: {
+        name: "vault_search",
+        description:
+          "Search GLaDOS's Obsidian Markdown memory vault using SQLite FTS5 full-text search.",
+        category: "vault",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        query: z.string().min(1).describe("Keywords or topic to search in the vault"),
+        limit: z.number().int().min(1).max(20).optional().describe("Max results (default 8)"),
+      }),
+      execute: async (args) => {
+        const results = this.vault.search(args.query, args.limit ?? 8);
+        if (results.length === 0) return `No notes matched "${args.query}" in the vault.`;
+        return results
+          .map(
+            (r, idx) =>
+              `${idx + 1}. [[${r.path.replace(/\.md$/, "")}]] — ${r.title}\n   Tags: ${r.tags.join(", ") || "none"}\n   Snippet: ${r.snippet}`
+          )
+          .join("\n\n");
+      },
+    });
+
+    // 9. vault_read
+    this.register({
+      descriptor: {
+        name: "vault_read",
+        description: "Read a specific Markdown note from the Obsidian memory vault, including its backlinks.",
+        category: "vault",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        path: z.string().min(1).describe("Vault-relative note path (e.g. 'USER.md' or 'Knowledge/Topic.md')"),
+      }),
+      execute: async (args) => {
+        const note = this.vault.readNote(args.path);
+        if (!note) return `Note not found: ${args.path}`;
+        const backlinks = note.backlinks.length > 0 ? note.backlinks.join(", ") : "none";
+        return `Note: ${note.path}\nBacklinks: ${backlinks}\n---\n${note.content}`;
+      },
+    });
+
+    // 10. vault_write
+    this.register({
+      descriptor: {
+        name: "vault_write",
+        description:
+          "Create or update a Markdown note in the Obsidian memory vault. Use [[wikilinks]] and YAML frontmatter tags.",
+        category: "vault",
+        readOnly: false,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        path: z.string().min(1).describe("Vault-relative path (e.g. 'Knowledge/Project-X.md' or 'Lessons/Tip.md')"),
+        content: z.string().min(1).describe("Full Markdown content of the note"),
+      }),
+      execute: async (args) => {
+        const saved = this.vault.writeNote(args.path, args.content);
+        return `Saved vault note "${saved.path}" (${saved.size} bytes, links: ${saved.links.join(", ") || "none"}).`;
+      },
+    });
+
+    // 11. vault_append_daily
+    this.register({
+      descriptor: {
+        name: "vault_append_daily",
+        description: "Append a timestamped bullet entry to today's Daily Note in the Obsidian vault.",
+        category: "vault",
+        readOnly: false,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        entry: z.string().min(1).describe("Concise note/event/decision to log in today's daily note"),
+      }),
+      execute: async (args) => {
+        const saved = this.vault.appendDailyNote(args.entry);
+        return `Appended entry to ${saved.path}.`;
+      },
+    });
+
+    // 12. vault_backlinks
+    this.register({
+      descriptor: {
+        name: "vault_backlinks",
+        description: "List all notes in the vault that link to the specified note via [[wikilinks]].",
+        category: "vault",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        path: z.string().min(1).describe("Note path or title to inspect backlinks for"),
+      }),
+      execute: async (args) => {
+        const links = this.vault.getBacklinks(args.path);
+        if (links.length === 0) return `No backlinks found for ${args.path}.`;
+        return `Notes linking to ${args.path}:\n${links.map((l) => `- ${l}`).join("\n")}`;
+      },
+    });
+
+    // 12b. vault_list_folders
+    this.register({
+      descriptor: {
+        name: "vault_list_folders",
+        description:
+          "List all folders and subfolders in the Obsidian Vault along with note counts per folder.",
+        category: "vault",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({}),
+      execute: async () => {
+        const folders = this.vault.listFolders();
+        const notes = this.vault.listNotes();
+        const counts = new Map<string, number>();
+        for (const n of notes) {
+          const idx = n.path.lastIndexOf("/");
+          const folder = idx === -1 ? "(root)" : n.path.slice(0, idx);
+          counts.set(folder, (counts.get(folder) ?? 0) + 1);
+        }
+        return JSON.stringify(
+          {
+            folders: folders.map((f) => ({ path: f, noteCount: counts.get(f) ?? 0 })),
+            rootNoteCount: counts.get("(root)") ?? 0,
+            totalNotes: notes.length,
+          },
+          null,
+          2
+        );
+      },
+    });
+
+    // 12c. vault_create_folder
+    this.register({
+      descriptor: {
+        name: "vault_create_folder",
+        description:
+          "Create a folder or nested subfolder inside the Obsidian Vault (e.g. 'Empresa/Clientes', 'Proyectos/GLaDOS', 'Flujos').",
+        category: "vault",
+        readOnly: false,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        path: z.string().min(1).describe("Vault-relative folder path (e.g. 'Empresa/Clientes')"),
+      }),
+      execute: async (args) => {
+        const created = this.vault.createFolder(args.path);
+        return `Created vault folder "${created}".`;
+      },
+    });
+
+    // 12d. vault_move
+    this.register({
+      descriptor: {
+        name: "vault_move",
+        description:
+          "Move or rename a note to another folder/subfolder in the Obsidian Vault and update the index.",
+        category: "vault",
+        readOnly: false,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        fromPath: z.string().min(1).describe("Current vault-relative note path"),
+        toPath: z.string().min(1).describe("Destination vault-relative note path (e.g. 'Empresa/Proyecto-A.md')"),
+      }),
+      execute: async (args) => {
+        const moved = this.vault.moveNote(args.fromPath, args.toPath);
+        return `Moved note to "${moved.path}".`;
+      },
+    });
+
+    // 12e. vault_graph (neural pathway traversal)
+    this.register({
+      descriptor: {
+        name: "vault_graph",
+        description:
+          "Traverse the Obsidian knowledge graph (neural connections via [[wikilinks]] and backlinks). Provide 'path' to walk 1-2 hops from a concept, or omit 'path' for a global brain overview (top hubs & clusters).",
+        category: "vault",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        path: z.string().optional().describe("Optional starting note path to traverse connected ideas from"),
+        depth: z.number().int().min(1).max(3).optional().describe("Hop depth (default 2)"),
+      }),
+      execute: async (args) => {
+        if (args.path?.trim()) {
+          const traversal = this.vault.traverseConnections(args.path, args.depth ?? 2);
+          return JSON.stringify(traversal, null, 2);
+        }
+        const graph = this.vault.getGraph({ includeTagEdges: false, includePhantoms: false });
+        const hubs = [...graph.nodes]
+          .sort((a, b) => b.degree - a.degree)
+          .slice(0, 15)
+          .map((n) => ({
+            path: n.path,
+            title: n.title,
+            folder: n.folder || "(root)",
+            connections: n.degree,
+            tags: n.tags,
+          }));
+        return JSON.stringify(
+          {
+            totalNotes: graph.nodes.length,
+            totalWikilinks: graph.edges.length,
+            folders: graph.folders,
+            topHubs: hubs,
+          },
+          null,
+          2
+        );
+      },
+    });
+
+    // 13. spawn_subagent (ephemeral Claude-Code-style subagent)
+    this.register({
+      descriptor: {
+        name: "spawn_subagent",
+        description:
+          "Spawn an isolated ephemeral subagent to research files, analyze logs, or run a focused subtask without polluting the main conversation context.",
+        category: "orchestration",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        goal: z.string().min(1).describe("Clear, self-contained task and expected output for the subagent"),
+        tools: z
+          .array(z.string())
+          .optional()
+          .describe("Optional restricted tool names (defaults to read-only exploration tools)"),
+        model: z.string().optional().describe("Optional model ID override (e.g. 'ollama/qwen3:8b')"),
+      }),
+      execute: async (args, ctx) => {
+        if (ctx.depth >= 2) {
+          throw new Error("Maximum subagent nesting depth (2) reached.");
+        }
+        const defaultExploreTools = [
+          "fs_read",
+          "fs_glob",
+          "fs_grep",
+          "vault_search",
+          "vault_read",
+          "vault_backlinks",
+          "web_fetch",
+        ];
+        return ctx.runChildAgent({
+          agentName: "subagent",
+          goal: args.goal,
+          instructions:
+            "You are an ephemeral Aperture Science worker subagent spawned by GLaDOS. Focus strictly on the assigned goal using your tools, and return a crisp, factual, well-structured report.",
+          tools: args.tools && args.tools.length > 0 ? args.tools : defaultExploreTools,
+          modelOverride: args.model,
+          temperature: 0.2,
+        });
+      },
+    });
+
+    // 14. delegate_to_agent (persistent custom system agents from ~/.glados/agents/*.md)
+    this.register({
+      descriptor: {
+        name: "delegate_to_agent",
+        description:
+          "Delegate a task to one of the persistent custom agents defined in the system (each with its own personality, allowed tools, and dedicated model).",
+        category: "orchestration",
+        readOnly: false,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        agentName: z.string().min(1).describe("Exact slug name of the target system agent (e.g. 'coder', 'researcher')"),
+        task: z.string().min(1).describe("Complete task brief and context for the target agent"),
+      }),
+      execute: async (args, ctx) => {
+        if (ctx.depth >= 2) {
+          throw new Error("Maximum agent delegation depth (2) reached.");
+        }
+        const target = this.agentRegistry.get(args.agentName);
+        if (!target || target.name === "glados") {
+          const available = this.agentRegistry
+            .listCustomAgents()
+            .map((a) => `${a.name} (${a.description})`)
+            .join("; ");
+          throw new Error(`Unknown system agent "${args.agentName}". Available agents: ${available || "none"}`);
+        }
+
+        return ctx.runChildAgent({
+          agentName: target.name,
+          goal: args.task,
+          instructions: target.instructions,
+          tools: target.tools.filter((t) => t !== "delegate_to_agent"),
+          modelOverride: target.model,
+          temperature: target.temperature,
+        });
+      },
+    });
+
+    // 15-22. Windows Desktop Control & Screen Perception (Skydive / Freefall v1)
+    this.register({
+      descriptor: {
+        name: "desktop_list_windows",
+        description:
+          "List visible desktop windows with their title, process name, PID, focus status, and screen bounds.",
+        category: "desktop",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({}),
+      execute: async (_args, ctx) => listWindows(ctx.signal),
+    });
+
+    this.register({
+      descriptor: {
+        name: "desktop_ui_tree",
+        description:
+          "Inspect interactive Windows UI Automation elements across ALL matching windows (including msedgewebview2/WebView2 child windows). Returns compact single-line elements with fresh DPI-aware (x, y) coordinates. Use 'query' to filter across all matching windows.",
+        category: "desktop",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        windowTitle: z
+          .string()
+          .optional()
+          .describe("Substring of window title or process name (automatically includes matching WebView2 windows)"),
+        query: z
+          .string()
+          .optional()
+          .describe("Accent-insensitive filter across Name, AutomationId, HelpText, and ControlType"),
+        includeText: z
+          .boolean()
+          .optional()
+          .describe("Include static text labels (default false)"),
+        maxElements: z
+          .number()
+          .int()
+          .min(10)
+          .max(140)
+          .optional()
+          .describe("Max elements to return (default 80)"),
+      }),
+      execute: async (args, ctx) =>
+        inspectUiTree({
+          windowTitle: args.windowTitle,
+          query: args.query,
+          includeText: args.includeText,
+          maxElements: args.maxElements,
+          signal: ctx.signal,
+        }),
+    });
+
+    this.register({
+      descriptor: {
+        name: "desktop_click_element",
+        description:
+          "Find a visible UI element live by name/query (across main + WebView2 child windows), focus its window, and click its fresh center coordinates immediately. Preferred over desktop_click so coordinates never go stale.",
+        category: "desktop",
+        readOnly: false,
+        requiresApproval: true,
+      },
+      risk: "high",
+      parameters: z.object({
+        query: z.string().min(1).describe("Element name, label, or automationId substring (e.g. 'Escribir un mensaje', 'Play', contact name)"),
+        windowTitle: z.string().optional().describe("Optional window title substring (e.g. 'WhatsApp', 'Chrome')"),
+        controlType: z.string().optional().describe("Optional control type filter (e.g. 'button', 'edit', 'listitem')"),
+        button: z.enum(["left", "right", "double"]).optional().describe("Click type (default left)"),
+        index: z.number().int().min(0).optional().describe("Match index if multiple elements match (default 0)"),
+      }),
+      summarizeApproval: (args) =>
+        `Click UI element "${args.query}"${args.windowTitle ? ` in "${args.windowTitle}"` : ""}`,
+      execute: async (args, ctx) => {
+        const res = await clickElement({
+          windowTitle: args.windowTitle,
+          query: args.query,
+          controlType: args.controlType,
+          button: args.button,
+          index: args.index,
+          signal: ctx.signal,
+        });
+        const coordMatch = res.match(/at\s*\((-?\d+),\s*(-?\d+)\)/);
+        if (coordMatch?.[1] && coordMatch[2]) {
+          ctx.emit({
+            type: "desktop.highlight",
+            x: Number(coordMatch[1]),
+            y: Number(coordMatch[2]),
+            label: args.query,
+          });
+        }
+        return res;
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "desktop_type_into",
+        description:
+          "Find an editable UI element live by name/query (across main + WebView2 windows), focus it, optionally clear it, type UTF-8 text, optionally press Enter, and return its verified text value. Replaces click + select-all + type in one atomic call.",
+        category: "desktop",
+        readOnly: false,
+        requiresApproval: true,
+      },
+      risk: "high",
+      parameters: z.object({
+        query: z.string().min(1).describe("Input label or automationId substring (e.g. 'Escribir un mensaje', 'Buscar')"),
+        text: z.string().min(1).describe("Text to type into the element"),
+        windowTitle: z.string().optional().describe("Optional window title substring (e.g. 'WhatsApp')"),
+        clear: z.boolean().optional().describe("Clear existing text (Ctrl+A + Backspace) before typing (default false)"),
+        pressEnter: z.boolean().optional().describe("Press Enter after typing (default false; NEVER true if user said not to send)"),
+      }),
+      summarizeApproval: (args) =>
+        `Type "${args.text.slice(0, 50)}" into "${args.query}"${args.pressEnter ? " + Enter" : ""}`,
+      execute: async (args, ctx) => {
+        const res = await typeIntoElement({
+          windowTitle: args.windowTitle,
+          query: args.query,
+          text: args.text,
+          clear: args.clear,
+          pressEnter: args.pressEnter,
+          signal: ctx.signal,
+        });
+        try {
+          const parsed = JSON.parse(res) as { clickedAt?: [number, number] };
+          if (parsed.clickedAt && parsed.clickedAt.length === 2) {
+            ctx.emit({
+              type: "desktop.highlight",
+              x: parsed.clickedAt[0],
+              y: parsed.clickedAt[1],
+              label: `Type: ${args.query}`,
+            });
+          }
+        } catch {
+          // ignore
+        }
+        return res;
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "desktop_read_element",
+        description:
+          "Read the current live text/value of a UI element matching query (via ValuePattern / TextPattern). Use this to verify what is written inside an input box or label.",
+        category: "desktop",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        query: z.string().min(1).describe("Element name or automationId substring to inspect"),
+        windowTitle: z.string().optional().describe("Optional window title substring"),
+      }),
+      execute: async (args, ctx) =>
+        readElement({
+          windowTitle: args.windowTitle,
+          query: args.query,
+          signal: ctx.signal,
+        }),
+    });
+
+    this.register({
+      descriptor: {
+        name: "desktop_move_window",
+        description:
+          "Move and optionally resize a visible window (ideal for rescuing off-screen or secondary-monitor windows onto the primary monitor).",
+        category: "desktop",
+        readOnly: false,
+        requiresApproval: true,
+      },
+      risk: "medium",
+      parameters: z.object({
+        titleSubstring: z.string().min(1).describe("Substring of the window title or process name"),
+        x: z.number().optional().describe("Target X coordinate (defaults to centered on primary monitor)"),
+        y: z.number().optional().describe("Target Y coordinate (defaults to centered on primary monitor)"),
+        width: z.number().optional().describe("Optional new width in pixels"),
+        height: z.number().optional().describe("Optional new height in pixels"),
+        toPrimaryMonitor: z.boolean().optional().describe("Center window on primary monitor when x/y omitted (default true)"),
+      }),
+      summarizeApproval: (args) => `Move/resize window "${args.titleSubstring}"`,
+      execute: async (args, ctx) =>
+        moveWindow({
+          titleSubstring: args.titleSubstring,
+          x: args.x,
+          y: args.y,
+          width: args.width,
+          height: args.height,
+          toPrimaryMonitor: args.toPrimaryMonitor,
+          signal: ctx.signal,
+        }),
+    });
+
+    this.register({
+      descriptor: {
+        name: "desktop_wait",
+        description:
+          "Pause briefly (100-10000ms) after launching or focusing an app so its UI finishes rendering before calling desktop_ui_tree or typing.",
+        category: "desktop",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        ms: z.number().int().min(100).max(10_000).describe("Milliseconds to wait (e.g. 1200)"),
+      }),
+      execute: async (args, ctx) => waitDesktop(args.ms, ctx.signal),
+    });
+
+    this.register({
+      descriptor: {
+        name: "desktop_open_app",
+        description:
+          "Launch a Windows application, URI protocol (e.g. 'whatsapp:', 'spotify:'), or URL and wait briefly for it to open.",
+        category: "desktop",
+        readOnly: false,
+        requiresApproval: true,
+      },
+      risk: "medium",
+      parameters: z.object({
+        target: z.string().min(1).describe("App executable, URI protocol (e.g. 'whatsapp:'), or URL"),
+      }),
+      summarizeApproval: (args) => `Launch application/URI: ${args.target}`,
+      execute: async (args, ctx) => openApp(args.target, ctx.signal),
+    });
+
+    this.register({
+      descriptor: {
+        name: "desktop_media_key",
+        description:
+          "Send a native Windows hardware media key (play_pause, next, previous, stop, volume_up, volume_down, mute). Ideal for playing/pausing video players or music immediately.",
+        category: "desktop",
+        readOnly: false,
+        requiresApproval: true,
+      },
+      risk: "medium",
+      parameters: z.object({
+        action: z.enum(["play_pause", "next", "previous", "stop", "volume_up", "volume_down", "mute"]),
+      }),
+      summarizeApproval: (args) => `Send media key: ${args.action}`,
+      execute: async (args, ctx) => sendMediaKey(args.action, ctx.signal),
+    });
+
+    this.register({
+      descriptor: {
+        name: "desktop_screenshot",
+        description:
+          "Capture a PNG screenshot of a window (even on secondary monitors) or monitor AND attach the actual image directly to your visual context so you can SEE the screen. Set annotate=true to draw numbered Set-of-Marks boxes over interactive elements with their screen (x, y) coordinates.",
+        category: "desktop",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        windowTitle: z.string().optional().describe("Window title substring to capture just that window (works off primary monitor)"),
+        monitor: z.number().int().min(0).optional().describe("Optional 0-based monitor index"),
+        allMonitors: z.boolean().optional().describe("Capture the entire multi-monitor virtual desktop"),
+        annotate: z.boolean().optional().describe("Draw numbered Set-of-Marks boxes over interactive controls (default true when windowTitle is provided)"),
+      }),
+      execute: async (args, ctx) => {
+        const dir = ctx.screenshotsDir ?? path.join(ctx.workspaceRoot, ".glados-screenshots");
+        const shouldAnnotate = args.annotate ?? Boolean(args.windowTitle);
+        const shot = await takeScreenshot({
+          outputDir: dir,
+          windowTitle: args.windowTitle,
+          monitor: args.monitor,
+          allMonitors: args.allMonitors,
+          annotate: shouldAnnotate,
+          signal: ctx.signal,
+        });
+        ctx.pendingImages?.push({
+          path: shot.filePath,
+          mimeType: "image/png",
+          label: `Screenshot (${shot.region}, ${shot.width}x${shot.height}, origin=(${shot.originX},${shot.originY}))`,
+        });
+        const legendText = shot.annotations ? `\nSet-of-Marks legend: ${shot.annotations}` : "";
+        return `Screenshot captured and attached to your vision (${shot.width}x${shot.height}, origin=(${shot.originX},${shot.originY}), region=${shot.region}, file=${shot.filePath}).${legendText}`;
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "desktop_focus_window",
+        description: "Bring an open desktop window matching titleSubstring to the foreground.",
+        category: "desktop",
+        readOnly: false,
+        requiresApproval: true,
+      },
+      risk: "medium",
+      parameters: z.object({
+        titleSubstring: z.string().min(1).describe("Substring of the window title to focus"),
+      }),
+      summarizeApproval: (args) => `Focus window matching "${args.titleSubstring}"`,
+      execute: async (args, ctx) => focusWindow(args.titleSubstring, ctx.signal),
+    });
+
+    this.register({
+      descriptor: {
+        name: "desktop_click",
+        description:
+          "Move the mouse to screen coordinates (x, y) and perform a left, right, or double click. Always inspect coordinates first via desktop_ui_tree.",
+        category: "desktop",
+        readOnly: false,
+        requiresApproval: true,
+      },
+      risk: "high",
+      parameters: z.object({
+        x: z.number().describe("Screen X pixel coordinate"),
+        y: z.number().describe("Screen Y pixel coordinate"),
+        button: z.enum(["left", "right", "double"]).optional().describe("Click type (default left)"),
+      }),
+      summarizeApproval: (args) => `Mouse ${args.button ?? "left"} click at (${args.x}, ${args.y})`,
+      execute: async (args, ctx) => {
+        ctx.emit({
+          type: "desktop.highlight",
+          x: Math.round(args.x),
+          y: Math.round(args.y),
+          label: `Click (${args.button ?? "left"})`,
+        });
+        return clickAt({ x: args.x, y: args.y, button: args.button, signal: ctx.signal });
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "desktop_type",
+        description:
+          "Type text into the currently focused field/application (supports Spanish accents/Unicode) and optionally press Enter.",
+        category: "desktop",
+        readOnly: false,
+        requiresApproval: true,
+      },
+      risk: "high",
+      parameters: z.object({
+        text: z.string().min(1).describe("Text to type"),
+        pressEnter: z.boolean().optional().describe("Press Enter after typing"),
+      }),
+      summarizeApproval: (args) =>
+        `Type "${args.text.slice(0, 60)}"${args.pressEnter ? " + Enter" : ""}`,
+      execute: async (args, ctx) =>
+        typeText({ text: args.text, pressEnter: args.pressEnter, signal: ctx.signal }),
+    });
+
+    this.register({
+      descriptor: {
+        name: "desktop_hotkey",
+        description:
+          "Send a keyboard shortcut such as 'ctrl+l', 'ctrl+c', 'alt+tab', 'enter', 'escape', 'f5'.",
+        category: "desktop",
+        readOnly: false,
+        requiresApproval: true,
+      },
+      risk: "high",
+      parameters: z.object({
+        shortcut: z.string().min(1).describe("Hotkey combo like 'ctrl+l' or 'alt+f4'"),
+      }),
+      summarizeApproval: (args) => `Send keyboard shortcut: ${args.shortcut}`,
+      execute: async (args, ctx) => sendHotkey(args.shortcut, ctx.signal),
+    });
+
+    this.register({
+      descriptor: {
+        name: "desktop_scroll",
+        description: "Scroll the mouse wheel up (positive delta) or down (negative delta).",
+        category: "desktop",
+        readOnly: false,
+        requiresApproval: true,
+      },
+      risk: "medium",
+      parameters: z.object({
+        delta: z.number().describe("Positive to scroll up, negative to scroll down (e.g. -3)"),
+        x: z.number().optional().describe("Optional X coordinate to move cursor before scrolling"),
+        y: z.number().optional().describe("Optional Y coordinate to move cursor before scrolling"),
+      }),
+      summarizeApproval: (args) => `Scroll mouse wheel (delta=${args.delta})`,
+      execute: async (args, ctx) =>
+        scrollWheel({ delta: args.delta, x: args.x, y: args.y, signal: ctx.signal }),
+    });
+
+    // ---- Dynamic Skills (agentskills.io SKILL.md) ----
+
+    this.register({
+      descriptor: {
+        name: "skill_list",
+        description:
+          "List all installed GLaDOS & workspace SKILL.md skills with name, description, enabled state, and tags.",
+        category: "skills",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({}),
+      execute: async () => {
+        if (!this.skillsRegistry) return "Skills registry is not configured.";
+        const list = this.skillsRegistry.listSummaries();
+        if (list.length === 0) return "No skills installed.";
+        return JSON.stringify(list, null, 2);
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "skill_read",
+        description:
+          "Load the full SKILL.md instructions (and list companion files) for an installed skill by name.",
+        category: "skills",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        name: z.string().min(1).describe("Skill slug name (e.g. 'whatsapp-desktop')"),
+      }),
+      execute: async (args) => {
+        if (!this.skillsRegistry) return "Skills registry is not configured.";
+        const skill = this.skillsRegistry.get(args.name);
+        if (!skill) {
+          const available = this.skillsRegistry
+            .listSummaries()
+            .map((s) => s.name)
+            .join(", ");
+          throw new Error(`Skill "${args.name}" not found. Available: ${available || "none"}`);
+        }
+        const companionSection =
+          skill.companionFiles.length > 0
+            ? `\n\nCompanion files in ${skill.dirPath}:\n${skill.companionFiles.map((f) => `- ${f}`).join("\n")}`
+            : "";
+        return `# Skill: ${skill.name} (${skill.source})\nPath: ${skill.filePath}\nDescription: ${skill.description}\n\n${skill.instructions}${companionSection}`;
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "skill_save",
+        description:
+          "Create or update a reusable SKILL.md skill in ~/.glados/skills/<name>/SKILL.md (agentskills.io format).",
+        category: "skills",
+        readOnly: false,
+        requiresApproval: true,
+      },
+      risk: "medium",
+      parameters: z.object({
+        name: z.string().min(1).describe("Short lowercase slug (e.g. 'deploy-prod', 'whatsapp-desktop')"),
+        description: z.string().min(1).describe("When and why this skill should be triggered"),
+        instructions: z.string().min(1).describe("Full Markdown procedure and verification steps"),
+        tags: z.array(z.string()).optional().describe("Optional tags"),
+        enabled: z.boolean().optional().describe("Whether skill is enabled (default true)"),
+      }),
+      summarizeApproval: (args) => `Save SKILL.md "${args.name}": ${args.description.slice(0, 80)}`,
+      execute: async (args) => {
+        if (!this.skillsRegistry) return "Skills registry is not configured.";
+        const saved = this.skillsRegistry.save({
+          name: args.name,
+          description: args.description,
+          instructions: args.instructions,
+          tags: args.tags,
+          enabled: args.enabled,
+        });
+        return JSON.stringify(
+          {
+            saved: true,
+            name: saved.name,
+            filePath: saved.filePath,
+            slashCommand: `/${saved.name}`,
+          },
+          null,
+          2
+        );
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "skill_search_registry",
+        description:
+          "Search the public skills.sh Agent Skills Directory for installable community/official skills (returns name, source repo, install count, installSpec, and URL).",
+        category: "skills",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        query: z.string().min(1).describe("Search keywords (preferably in English, e.g. 'react testing', 'playwright', 'pdf')"),
+        limit: z.number().int().min(1).max(25).optional().describe("Max results (default 10)"),
+      }),
+      execute: async (args) => {
+        const results = await searchSkillsSh(args.query, args.limit ?? 10);
+        if (results.length === 0) {
+          return `No skills found on skills.sh for query "${args.query}".`;
+        }
+        return JSON.stringify(
+          {
+            query: args.query,
+            count: results.length,
+            results,
+          },
+          null,
+          2
+        );
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "skill_install_from_registry",
+        description:
+          "Download and install a SKILL.md bundle (plus companion files) from skills.sh or GitHub into ~/.glados/skills/. Accepts 'owner/repo@skill-name', 'https://skills.sh/owner/repo/skill-name', or 'npx skills add ...'.",
+        category: "skills",
+        readOnly: false,
+        requiresApproval: true,
+      },
+      risk: "medium",
+      parameters: z.object({
+        spec: z
+          .string()
+          .min(1)
+          .describe("Skill reference, e.g. 'vercel-labs/agent-skills@react-best-practices' or 'https://skills.sh/...'"),
+      }),
+      summarizeApproval: (args) => `Install skill from skills.sh: ${args.spec}`,
+      execute: async (args) => {
+        if (!this.skillsRegistry) return "Skills registry is not configured.";
+        const installed = await this.skillsRegistry.installFromRegistry(args.spec);
+        return JSON.stringify(
+          {
+            installed: true,
+            name: installed.skill.name,
+            description: installed.skill.description,
+            filePath: installed.skill.filePath,
+            installedFiles: installed.installedFiles,
+            sourceUrl: installed.sourceUrl,
+            slashCommand: `/${installed.skill.name}`,
+          },
+          null,
+          2
+        );
+      },
+    });
+
+    // ---- Scheduled Tasks (Cron & Reminders) ----
+
+    this.register({
+      descriptor: {
+        name: "cron_list",
+        description:
+          "List all scheduled routines and one-shot reminders with their schedule, nextRunAt, enabled status, and last result.",
+        category: "cron",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({}),
+      execute: async () => {
+        if (!this.cronScheduler) return "Cron scheduler is not configured.";
+        const jobs = this.cronScheduler.listJobs();
+        if (jobs.length === 0) return "No scheduled tasks or reminders configured.";
+        return JSON.stringify(jobs, null, 2);
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "cron_create",
+        description:
+          "Create a scheduled routine (5-field cronExpr like '0 9 * * 1-5') or a one-shot reminder (using delayMinutes like 20 or an ISO runAt timestamp). Always runs safely without mutating shell/files unless user enables mutations in the UI.",
+        category: "cron",
+        readOnly: false,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        name: z.string().min(1).describe("Short human-friendly title (e.g. 'Briefing mañana', 'Revisar horno')"),
+        prompt: z.string().min(1).describe("Instruction GLaDOS will execute when triggered (can use /skill-name)"),
+        scheduleType: z.enum(["cron", "once"]).describe("'cron' for recurring or 'once' for one-shot reminder"),
+        cronExpr: z.string().optional().describe("5-field cron expression in local time (required if scheduleType='cron')"),
+        delayMinutes: z.number().positive().optional().describe("Minutes from now for scheduleType='once' (e.g. 20)"),
+        runAt: z.string().optional().describe("ISO-8601 timestamp for scheduleType='once' if not using delayMinutes"),
+        agentName: z.string().optional().describe("Agent to run (default 'glados')"),
+        speakResult: z.boolean().optional().describe("Speak notification aloud when triggered (default false)"),
+        openHud: z.boolean().optional().describe("Pop open the Overlay HUD when triggered (default false)"),
+        appendToDaily: z.boolean().optional().describe("Also log result into today's Obsidian Daily Note"),
+      }),
+      execute: async (args) => {
+        if (!this.cronScheduler) return "Cron scheduler is not configured.";
+        const created = this.cronScheduler.createJob({
+          name: args.name,
+          prompt: args.prompt,
+          scheduleType: args.scheduleType,
+          cronExpr: args.cronExpr,
+          delayMinutes: args.delayMinutes,
+          runAt: args.runAt,
+          agentName: args.agentName,
+          allowMutations: false, // Safety policy: LLM-created routines stay read-only + Vault
+          speakResult: args.speakResult ?? args.scheduleType === "once",
+          openHud: args.openHud ?? false,
+          appendToDaily: args.appendToDaily ?? false,
+        });
+        return JSON.stringify(
+          {
+            created: true,
+            id: created.id,
+            name: created.name,
+            scheduleType: created.scheduleType,
+            cronExpr: created.cronExpr,
+            nextRunAt: created.nextRunAt,
+            speakResult: created.speakResult,
+          },
+          null,
+          2
+        );
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "cron_toggle",
+        description: "Enable or pause a scheduled task/reminder by its ID or name.",
+        category: "cron",
+        readOnly: false,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        idOrName: z.string().min(1).describe("Job ID or name"),
+        enabled: z.boolean().describe("true to activate, false to pause"),
+      }),
+      execute: async (args) => {
+        if (!this.cronScheduler) return "Cron scheduler is not configured.";
+        const job = this.cronScheduler.findJob(args.idOrName);
+        if (!job) throw new Error(`Scheduled task not found: "${args.idOrName}"`);
+        const updated = this.cronScheduler.toggleJob(job.id, args.enabled);
+        return JSON.stringify({
+          id: updated.id,
+          name: updated.name,
+          enabled: updated.enabled,
+          nextRunAt: updated.nextRunAt,
+        });
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "cron_delete",
+        description: "Delete a scheduled task or reminder by its ID or name.",
+        category: "cron",
+        readOnly: false,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        idOrName: z.string().min(1).describe("Job ID or name to delete"),
+      }),
+      execute: async (args) => {
+        if (!this.cronScheduler) return "Cron scheduler is not configured.";
+        const job = this.cronScheduler.findJob(args.idOrName);
+        if (!job) throw new Error(`Scheduled task not found: "${args.idOrName}"`);
+        this.cronScheduler.deleteJob(job.id);
+        return `Deleted scheduled task "${job.name}" (${job.id}).`;
+      },
+    });
+  }
+}

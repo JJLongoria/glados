@@ -1,0 +1,1084 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import {
+  Bot,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Cpu,
+  GitBranch,
+  Loader2,
+  Mic,
+  MicOff,
+  Monitor,
+  Plus,
+  Send,
+  Shield,
+  ShieldAlert,
+  SlidersHorizontal,
+  Square,
+  Trash2,
+  Volume2,
+  VolumeX,
+  Wrench,
+  X,
+} from "lucide-react";
+import type {
+  AgentDefinition,
+  ChatMessage,
+  ChatSession,
+  DesktopMode,
+  GladosConfig,
+  HitlDecision,
+  PermissionMode,
+  PublicProviderStatus,
+  ServerWsMessage,
+  SubagentActivity,
+  ToolCallRecord,
+} from "@glados/shared";
+import { api } from "../api.js";
+import { useVoice } from "../hooks/useVoice.js";
+
+interface PendingHitl {
+  requestId: string;
+  sessionId: string;
+  toolName: string;
+  summary: string;
+  args: unknown;
+  risk: "medium" | "high";
+}
+
+interface ChatViewProps {
+  config: GladosConfig;
+  providers: PublicProviderStatus[];
+  agents: AgentDefinition[];
+  onRefreshConfig: () => Promise<void>;
+  sendWs: (payload: unknown) => void;
+  subscribeWs: (handler: (msg: ServerWsMessage) => void) => () => void;
+  wsConnected: boolean;
+}
+
+function ToolCallCard({ item }: { item: ToolCallRecord }) {
+  const [open, setOpen] = useState(false);
+  const done = item.result !== undefined;
+
+  return (
+    <div className="rounded-lg border border-[#252e40] bg-[#0d1017] text-xs overflow-hidden">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="w-full px-3 py-2 flex items-center justify-between hover:bg-[#141925] cursor-pointer"
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          {open ? (
+            <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+          ) : (
+            <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+          )}
+          <Wrench className="w-3.5 h-3.5 text-[#00c8ff] shrink-0" />
+          <span className="font-mono text-cyan-200 truncate">{item.toolName}</span>
+          {item.subagentId && (
+            <span className="text-[10px] px-1.5 py-0.5 rounded bg-cyan-950/60 border border-cyan-800/50 text-cyan-300">
+              sub:{item.subagentId}
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          {item.durationMs !== undefined && (
+            <span className="text-[11px] text-slate-500">{item.durationMs}ms</span>
+          )}
+          {!done ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-[#ff8c1a]" />
+          ) : item.isError ? (
+            <X className="w-3.5 h-3.5 text-red-400" />
+          ) : (
+            <Check className="w-3.5 h-3.5 text-emerald-400" />
+          )}
+        </div>
+      </button>
+
+      {open && (
+        <div className="px-3 py-2.5 border-t border-[#252e40] space-y-2 bg-[#090b10]">
+          <div>
+            <div className="text-[10px] uppercase tracking-wider text-slate-500 mb-1">Args</div>
+            <pre className="text-[11px] text-slate-300 overflow-x-auto whitespace-pre-wrap break-all">
+              {JSON.stringify(item.args, null, 2)}
+            </pre>
+          </div>
+          {item.result !== undefined && (
+            <div>
+              <div className="text-[10px] uppercase tracking-wider text-slate-500 mb-1">
+                Resultado
+              </div>
+              <pre
+                className={`text-[11px] overflow-x-auto whitespace-pre-wrap break-words max-h-64 ${
+                  item.isError ? "text-red-300" : "text-slate-300"
+                }`}
+              >
+                {item.result}
+              </pre>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SubagentBadge({ sub }: { sub: SubagentActivity }) {
+  return (
+    <div className="rounded-lg border border-cyan-800/50 bg-cyan-950/20 px-3 py-2 text-xs flex items-start justify-between gap-3">
+      <div className="min-w-0">
+        <div className="flex items-center gap-2">
+          <GitBranch className="w-3.5 h-3.5 text-[#00c8ff] shrink-0" />
+          <span className="font-semibold text-cyan-200">@{sub.agentName}</span>
+          <span className="text-[10px] font-mono text-slate-400">{sub.model}</span>
+        </div>
+        <p className="text-slate-300 mt-1 line-clamp-2">{sub.goal}</p>
+      </div>
+      <div className="shrink-0">
+        {sub.status === "running" ? (
+          <Loader2 className="w-4 h-4 animate-spin text-[#00c8ff]" />
+        ) : sub.status === "error" ? (
+          <X className="w-4 h-4 text-red-400" />
+        ) : (
+          <Check className="w-4 h-4 text-emerald-400" />
+        )}
+      </div>
+    </div>
+  );
+}
+
+export function ChatView({
+  config,
+  providers,
+  agents,
+  onRefreshConfig,
+  sendWs,
+  subscribeWs,
+  wsConnected,
+}: ChatViewProps) {
+  const [sessions, setSessions] = useState<ChatSession[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [input, setInput] = useState("");
+  const [selectedAgent, setSelectedAgent] = useState<string>("glados");
+  const [modelOverride, setModelOverride] = useState<string>("");
+  const [permissionMode, setPermissionMode] = useState<PermissionMode>(config.permissionMode);
+  const [desktopMode, setDesktopMode] = useState<DesktopMode>("off");
+  const [voiceSettingsOpen, setVoiceSettingsOpen] = useState(false);
+  const [killNotice, setKillNotice] = useState(false);
+
+  // Live streaming state
+  const [isStreaming, setIsStreaming] = useState(false);
+  const [streamText, setStreamText] = useState("");
+  const [streamAgent, setStreamAgent] = useState("glados");
+  const [streamModel, setStreamModel] = useState(config.defaultModel);
+  const [liveTools, setLiveTools] = useState<ToolCallRecord[]>([]);
+  const [liveSubagents, setLiveSubagents] = useState<SubagentActivity[]>([]);
+  const [streamError, setStreamError] = useState<string | null>(null);
+  const [pendingHitl, setPendingHitl] = useState<PendingHitl | null>(null);
+
+  const bottomRef = useRef<HTMLDivElement>(null);
+  const sendTextRef = useRef<(text: string) => void>(() => {});
+  const lastEscRef = useRef<number>(0);
+
+  const voice = useVoice({
+    onFinalTranscript: (transcript) => {
+      sendTextRef.current(transcript);
+    },
+  });
+
+  // Kill Switch: pressing Escape twice within 600ms aborts streaming, desktop control & TTS
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      const now = Date.now();
+      if (now - lastEscRef.current < 600) {
+        if (activeSessionId) {
+          sendWs({ type: "chat.abort", sessionId: activeSessionId });
+        }
+        voice.stopSpeaking();
+        voice.stopListening();
+        setKillNotice(true);
+        setTimeout(() => setKillNotice(false), 2200);
+      }
+      lastEscRef.current = now;
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [activeSessionId, sendWs, voice]);
+
+  const availableModels = useMemo(() => {
+    const set = new Set<string>([config.defaultModel]);
+    if (config.fastModel) set.add(config.fastModel);
+    for (const p of providers) {
+      for (const m of p.defaultModels) {
+        set.add(`${p.id}/${m}`);
+      }
+    }
+    return [...set];
+  }, [config.defaultModel, config.fastModel, providers]);
+
+  const loadSessions = async (selectId?: string) => {
+    const res = await api.listSessions();
+    if (res.sessions.length === 0) {
+      const created = await api.createSession({ title: "Nueva prueba" });
+      setSessions([created.session]);
+      setActiveSessionId(created.session.id);
+      setMessages([]);
+      return;
+    }
+    setSessions(res.sessions);
+    const targetId = selectId ?? activeSessionId ?? res.sessions[0]!.id;
+    setActiveSessionId(targetId);
+  };
+
+  useEffect(() => {
+    void loadSessions();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (!activeSessionId) return;
+    void api.getSessionMessages(activeSessionId).then((res) => {
+      setMessages(res.messages);
+      setModelOverride(res.session.modelOverride ?? "");
+      setSelectedAgent(res.session.agentName || "glados");
+      setStreamError(null);
+    });
+  }, [activeSessionId]);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages, streamText, liveTools, liveSubagents]);
+
+  useEffect(() => {
+    return subscribeWs((msg) => {
+      if (msg.type === "hitl.request") {
+        setPendingHitl({
+          requestId: msg.requestId,
+          sessionId: msg.sessionId,
+          toolName: msg.toolName,
+          summary: msg.summary,
+          args: msg.args,
+          risk: msg.risk,
+        });
+        return;
+      }
+
+      if (
+        msg.type === "desktop.highlight" ||
+        msg.type === "overlay.command" ||
+        msg.type === "cron.notification"
+      ) {
+        return;
+      }
+
+      if (msg.sessionId !== activeSessionId) return;
+
+      switch (msg.type) {
+        case "chat.started":
+          setIsStreaming(true);
+          setStreamText("");
+          setLiveTools([]);
+          setLiveSubagents([]);
+          setStreamError(null);
+          setStreamAgent(msg.agentName);
+          setStreamModel(msg.model);
+          break;
+
+        case "chat.delta":
+          if (!msg.subagentId) {
+            setStreamText((prev) => prev + msg.text);
+          }
+          break;
+
+        case "chat.tool_start":
+          setLiveTools((prev) => [
+            ...prev,
+            {
+              toolCallId: msg.toolCallId,
+              toolName: msg.toolName,
+              args: msg.args,
+              subagentId: msg.subagentId,
+            },
+          ]);
+          break;
+
+        case "chat.tool_result":
+          setLiveTools((prev) =>
+            prev.map((item) =>
+              item.toolCallId === msg.toolCallId
+                ? {
+                    ...item,
+                    result: msg.result,
+                    isError: msg.isError,
+                    durationMs: msg.durationMs,
+                  }
+                : item
+            )
+          );
+          break;
+
+        case "chat.subagent_start":
+          setLiveSubagents((prev) => [
+            ...prev,
+            {
+              subagentId: msg.subagentId,
+              agentName: msg.agentName,
+              goal: msg.goal,
+              model: msg.model,
+              status: "running",
+            },
+          ]);
+          break;
+
+        case "chat.subagent_end":
+          setLiveSubagents((prev) =>
+            prev.map((sub) =>
+              sub.subagentId === msg.subagentId
+                ? {
+                    ...sub,
+                    summary: msg.summary,
+                    isError: msg.isError,
+                    status: msg.isError ? "error" : "completed",
+                  }
+                : sub
+            )
+          );
+          break;
+
+        case "chat.done":
+          setIsStreaming(false);
+          setStreamText("");
+          setLiveTools([]);
+          setLiveSubagents([]);
+          setMessages((prev) => [...prev, msg.message]);
+          voice.speak(msg.message.content);
+          void api.listSessions().then((r) => setSessions(r.sessions));
+          break;
+
+        case "chat.error":
+          setIsStreaming(false);
+          setStreamError(msg.error);
+          break;
+      }
+    });
+  }, [activeSessionId, subscribeWs]);
+
+  const handleNewSession = async () => {
+    const created = await api.createSession({
+      title: "Nueva prueba",
+      agentName: selectedAgent,
+      modelOverride: modelOverride || undefined,
+    });
+    setSessions((prev) => [created.session, ...prev]);
+    setActiveSessionId(created.session.id);
+    setMessages([]);
+    setStreamError(null);
+  };
+
+  const handleAgentChange = (nextAgent: string) => {
+    setSelectedAgent(nextAgent);
+    if (activeSessionId) {
+      void api.updateSession(activeSessionId, { agentName: nextAgent });
+    }
+  };
+
+  const handleModelChange = (nextModel: string) => {
+    setModelOverride(nextModel);
+    if (activeSessionId) {
+      void api.updateSession(activeSessionId, { modelOverride: nextModel || null });
+    }
+  };
+
+  const handleMakeDefaultModel = async () => {
+    if (!modelOverride) return;
+    await api.updateConfig({ defaultModel: modelOverride });
+    await onRefreshConfig();
+  };
+
+  const handleDeleteSession = async (id: string) => {
+    await api.deleteSession(id);
+    const remaining = sessions.filter((s) => s.id !== id);
+    if (remaining.length === 0) {
+      await handleNewSession();
+    } else {
+      setSessions(remaining);
+      if (activeSessionId === id) {
+        setActiveSessionId(remaining[0]!.id);
+      }
+    }
+  };
+
+  const dispatchMessage = (rawText: string) => {
+    const trimmed = rawText.trim();
+    if (!trimmed || !activeSessionId || isStreaming || !wsConnected) return;
+
+    voice.stopSpeaking();
+
+    const optimisticUserMsg: ChatMessage = {
+      id: `local-${Date.now()}`,
+      sessionId: activeSessionId,
+      role: "user",
+      content: trimmed,
+      createdAt: new Date().toISOString(),
+    };
+    setMessages((prev) => [...prev, optimisticUserMsg]);
+    setInput("");
+    setStreamError(null);
+
+    sendWs({
+      type: "chat.send",
+      sessionId: activeSessionId,
+      content: trimmed,
+      agentOverride: selectedAgent !== "glados" ? selectedAgent : undefined,
+      modelOverride: modelOverride || undefined,
+      permissionMode,
+      desktopMode,
+    });
+  };
+
+  sendTextRef.current = dispatchMessage;
+
+  const handleSend = () => {
+    dispatchMessage(input);
+  };
+
+  const handleAbort = () => {
+    if (!activeSessionId) return;
+    sendWs({ type: "chat.abort", sessionId: activeSessionId });
+  };
+
+  const handleHitlDecision = (decision: HitlDecision) => {
+    if (!pendingHitl) return;
+    sendWs({
+      type: "hitl.respond",
+      requestId: pendingHitl.requestId,
+      decision,
+    });
+    setPendingHitl(null);
+  };
+
+  return (
+    <div className="flex h-full min-h-0">
+      {/* Sessions Sidebar */}
+      <aside className="w-60 shrink-0 border-r border-[#252e40] bg-[#0e121a] flex flex-col">
+        <div className="p-3 border-b border-[#252e40]">
+          <button
+            type="button"
+            onClick={() => void handleNewSession()}
+            className="w-full py-2 px-3 rounded-lg bg-[#171c28] hover:bg-[#1e2636] border border-[#252e40] hover:border-[#ff8c1a]/70 text-xs font-medium text-slate-200 flex items-center justify-center gap-2 cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5 text-[#ff8c1a]" />
+            Nueva conversación
+          </button>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-2 space-y-1">
+          {sessions.map((session) => {
+            const active = session.id === activeSessionId;
+            return (
+              <div
+                key={session.id}
+                onClick={() => setActiveSessionId(session.id)}
+                className={`group flex items-center justify-between px-3 py-2 rounded-lg text-xs cursor-pointer transition ${
+                  active
+                    ? "bg-[#1a2232] text-white border border-[#ff8c1a]/50"
+                    : "text-slate-400 hover:bg-[#151a25] hover:text-slate-200 border border-transparent"
+                }`}
+              >
+                <span className="truncate">{session.title}</span>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void handleDeleteSession(session.id);
+                  }}
+                  className="opacity-0 group-hover:opacity-100 text-slate-500 hover:text-red-400 p-0.5 cursor-pointer"
+                  title="Eliminar sesión"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      </aside>
+
+      {/* Main Chat Pane */}
+      <div className="flex-1 flex flex-col min-w-0">
+        {/* Session Controls Header */}
+        <header className="px-5 py-3 border-b border-[#252e40] bg-[#11151e]/90 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="flex items-center gap-1.5 text-xs">
+              <Bot className="w-4 h-4 text-[#ff8c1a]" />
+              <select
+                value={selectedAgent}
+                onChange={(e) => handleAgentChange(e.target.value)}
+                className="bg-[#171c28] border border-[#252e40] rounded-lg px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-[#ff8c1a]"
+              >
+                {agents.map((a) => (
+                  <option key={a.name} value={a.name}>
+                    {a.name === "glados" ? "GLaDOS (Orquestadora)" : `@${a.name} — ${a.displayName}`}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="flex items-center gap-1.5 text-xs">
+              <Cpu className="w-4 h-4 text-[#00c8ff]" />
+              <select
+                value={modelOverride}
+                onChange={(e) => handleModelChange(e.target.value)}
+                className="bg-[#171c28] border border-[#252e40] rounded-lg px-2.5 py-1.5 text-xs text-slate-100 font-mono focus:outline-none focus:border-[#00c8ff] max-w-64"
+              >
+                <option value="">Por defecto ({config.defaultModel})</option>
+                {availableModels.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+              {modelOverride && modelOverride !== config.defaultModel && (
+                <button
+                  type="button"
+                  onClick={() => void handleMakeDefaultModel()}
+                  className="px-2 py-1 rounded-md bg-[#171c28] hover:bg-[#1f283a] border border-[#00c8ff]/50 text-[11px] text-cyan-200 cursor-pointer"
+                  title="Establecer este modelo como modelo global por defecto de GLaDOS"
+                >
+                  Fijar por defecto
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 flex-wrap">
+            {/* Desktop Control Mode (Skydive/Freefall v1) */}
+            <div className="flex items-center gap-1.5 text-xs">
+              <Monitor
+                className={`w-3.5 h-3.5 ${
+                  desktopMode === "off"
+                    ? "text-slate-500"
+                    : desktopMode === "drive"
+                      ? "text-red-400"
+                      : "text-[#00c8ff]"
+                }`}
+              />
+              <select
+                value={desktopMode}
+                onChange={(e) => setDesktopMode(e.target.value as DesktopMode)}
+                title="Control de escritorio Windows (Esc x2 = parada de emergencia)"
+                className={`rounded-lg px-2.5 py-1.5 text-xs border focus:outline-none ${
+                  desktopMode === "off"
+                    ? "bg-[#171c28] border-[#252e40] text-slate-400"
+                    : desktopMode === "observe"
+                      ? "bg-cyan-950/40 border-cyan-600/60 text-cyan-200"
+                      : desktopMode === "confirm"
+                        ? "bg-amber-950/40 border-amber-500/60 text-amber-200"
+                        : "bg-red-950/50 border-red-500/70 text-red-200"
+                }`}
+              >
+                <option value="off">Escritorio: OFF</option>
+                <option value="observe">Escritorio: Observar</option>
+                <option value="confirm">Escritorio: Confirmar (HITL)</option>
+                <option value="drive">Escritorio: Control Total</option>
+              </select>
+            </div>
+
+            {/* Voice Output Toggle + Settings */}
+            <div className="relative flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => {
+                  if (voice.speaking) {
+                    voice.stopSpeaking();
+                  } else {
+                    voice.setVoiceOutputEnabled((v) => !v);
+                  }
+                }}
+                className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 cursor-pointer ${
+                  voice.speaking
+                    ? "bg-[#ff8c1a]/20 border-[#ff8c1a] text-amber-200"
+                    : voice.voiceOutputEnabled
+                      ? "bg-emerald-950/40 border-emerald-600/60 text-emerald-200"
+                      : "bg-[#171c28] border-[#252e40] text-slate-400"
+                }`}
+                title={voice.speaking ? "Detener voz de GLaDOS" : "Activar/desactivar respuestas habladas"}
+              >
+                {voice.voiceOutputEnabled || voice.speaking ? (
+                  <Volume2 className="w-3.5 h-3.5" />
+                ) : (
+                  <VolumeX className="w-3.5 h-3.5" />
+                )}
+                {voice.speaking ? "Hablando…" : voice.voiceOutputEnabled ? "Voz: ON" : "Voz: OFF"}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setVoiceSettingsOpen((v) => !v)}
+                className="p-1.5 rounded-lg bg-[#171c28] border border-[#252e40] hover:border-[#00c8ff] text-slate-400 hover:text-white cursor-pointer"
+                title="Ajustes de voz de GLaDOS"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+              </button>
+
+              {voiceSettingsOpen && (
+                <div className="absolute right-0 top-10 z-40 w-80 p-4 rounded-xl bg-[#11151e] border border-[#252e40] shadow-2xl space-y-3 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-white">Voz de GLaDOS (Neural TTS)</span>
+                    <button
+                      type="button"
+                      onClick={() => setVoiceSettingsOpen(false)}
+                      className="text-slate-400 hover:text-white cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">Motor de voz</label>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => voice.setTtsEngine("edge-neural")}
+                        className={`py-1.5 rounded-lg border text-[11px] font-medium cursor-pointer ${
+                          voice.ttsEngine === "edge-neural"
+                            ? "bg-cyan-950/70 border-[#00c8ff] text-cyan-200"
+                            : "bg-[#151a25] border-[#252e40] text-slate-400"
+                        }`}
+                      >
+                        Neural (Edge)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => voice.setTtsEngine("browser")}
+                        className={`py-1.5 rounded-lg border text-[11px] font-medium cursor-pointer ${
+                          voice.ttsEngine === "browser"
+                            ? "bg-amber-950/60 border-[#ff8c1a] text-amber-200"
+                            : "bg-[#151a25] border-[#252e40] text-slate-400"
+                        }`}
+                      >
+                        Local (Windows)
+                      </button>
+                    </div>
+                  </div>
+
+                  {voice.ttsEngine === "edge-neural" ? (
+                    <>
+                      <div>
+                        <label className="block text-[11px] text-slate-400 mb-1">
+                          Voz neuronal (sin API keys)
+                        </label>
+                        <select
+                          value={voice.neuralVoice}
+                          onChange={(e) => voice.setNeuralVoice(e.target.value)}
+                          className="w-full px-2 py-1.5 rounded-lg bg-[#151a25] border border-[#252e40] text-xs text-slate-200"
+                        >
+                          {voice.neuralVoices.map((v) => (
+                            <option key={v.id} value={v.id}>
+                              {v.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <label className="flex items-center gap-2 text-amber-200 cursor-pointer pt-0.5">
+                        <input
+                          type="checkbox"
+                          checked={voice.gladosEffect}
+                          onChange={(e) => voice.setGladosEffect(e.target.checked)}
+                          className="accent-[#ff8c1a]"
+                        />
+                        <span>Filtro vocal Aperture / GLaDOS (tiempo real)</span>
+                      </label>
+                    </>
+                  ) : (
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">
+                        Voz del sistema (offline)
+                      </label>
+                      <select
+                        value={voice.selectedVoiceUri}
+                        onChange={(e) => voice.setSelectedVoiceUri(e.target.value)}
+                        className="w-full px-2 py-1.5 rounded-lg bg-[#151a25] border border-[#252e40] text-xs text-slate-200"
+                      >
+                        {voice.voices.map((v) => (
+                          <option key={v.voiceURI} value={v.voiceURI}>
+                            {v.name} ({v.lang})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="block text-[11px] text-slate-400">
+                        Velocidad ({voice.rate.toFixed(2)})
+                      </label>
+                      <input
+                        type="range"
+                        min={0.75}
+                        max={1.5}
+                        step={0.05}
+                        value={voice.rate}
+                        onChange={(e) => voice.setRate(Number(e.target.value))}
+                        className="w-full accent-[#ff8c1a]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-400">
+                        Tono ({voice.pitch.toFixed(2)})
+                      </label>
+                      <input
+                        type="range"
+                        min={0.6}
+                        max={1.4}
+                        step={0.04}
+                        value={voice.pitch}
+                        onChange={(e) => voice.setPitch(Number(e.target.value))}
+                        className="w-full accent-[#00c8ff]"
+                      />
+                    </div>
+                  </div>
+
+                  <label className="flex items-center gap-2 text-slate-300 cursor-pointer pt-1">
+                    <input
+                      type="checkbox"
+                      checked={voice.handsFreeMode}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        voice.setHandsFreeMode(checked);
+                        if (checked) voice.setVoiceOutputEnabled(true);
+                      }}
+                      className="accent-[#ff8c1a]"
+                    />
+                    <span>Modo manos libres (vuelve a escuchar al terminar)</span>
+                  </label>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      voice.speak(
+                        "Hola sujeto de pruebas. Módulo neuronal de síntesis de voz de Aperture Science en línea.",
+                        true
+                      )
+                    }
+                    className="w-full py-1.5 rounded-lg bg-[#171c28] hover:bg-[#222b3d] border border-[#00c8ff]/50 text-cyan-200 font-medium cursor-pointer"
+                  >
+                    Probar voz ahora
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setPermissionMode((m) => (m === "ask" ? "auto" : "ask"))}
+              className={`px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 cursor-pointer ${
+                permissionMode === "ask"
+                  ? "bg-amber-950/30 border-amber-600/50 text-amber-300"
+                  : "bg-cyan-950/30 border-cyan-600/50 text-cyan-300"
+              }`}
+              title="Cambia entre pedir aprobación HITL o ejecución autónoma"
+            >
+              <Shield className="w-3.5 h-3.5" />
+              {permissionMode === "ask" ? "HITL" : "Auto"}
+            </button>
+          </div>
+        </header>
+
+        {/* Messages Stream */}
+        <div className="flex-1 overflow-y-auto px-6 py-6 space-y-5">
+          {messages.length === 0 && !isStreaming && (
+            <div className="h-full flex flex-col items-center justify-center text-center max-w-lg mx-auto">
+              <div className="w-16 h-16 rounded-full bg-[#161b26] border-2 border-[#ff8c1a] flex items-center justify-center glados-eye-pulse mb-4">
+                <div className="w-6 h-6 rounded-full bg-[#ff8c1a]" />
+              </div>
+              <h2 className="text-lg font-semibold text-white">
+                "Oh. Eres tú. Qué sorpresa."
+              </h2>
+              <p className="text-sm text-slate-400 mt-2">
+                Soy <span className="text-[#ff8c1a] font-medium">GLaDOS</span>. Puedo trabajar en tu
+                workspace, recordar cosas en tu Vault Obsidian, lanzar subagentes en paralelo o
+                delegar en <code className="text-cyan-300">@coder</code> y{" "}
+                <code className="text-cyan-300">@researcher</code>.
+              </p>
+              <div className="grid grid-cols-2 gap-2 mt-5 w-full text-left">
+                {[
+                  "Inspecciona el workspace actual y dime qué proyecto hay aquí",
+                  "Recuerda en mi Vault que prefiero respuestas concisas en español",
+                  "Usa @researcher para resumir las notas que hay en el Vault",
+                  "Lanza un subagente para listar todos los archivos TypeScript",
+                ].map((prompt) => (
+                  <button
+                    key={prompt}
+                    type="button"
+                    onClick={() => setInput(prompt)}
+                    className="p-3 rounded-xl bg-[#11151e] border border-[#252e40] hover:border-[#ff8c1a]/60 text-xs text-slate-300 cursor-pointer transition"
+                  >
+                    {prompt}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {messages.map((msg) => (
+            <div
+              key={msg.id}
+              className={`flex ${msg.role === "user" ? "justify-end" : "justify-start"}`}
+            >
+              <div
+                className={`max-w-3xl rounded-2xl px-4 py-3 text-sm ${
+                  msg.role === "user"
+                    ? "bg-[#1c2436] border border-[#2e3b54] text-slate-100"
+                    : "bg-[#11151e] border border-[#252e40] text-slate-200 w-full"
+                }`}
+              >
+                {msg.role === "assistant" && (
+                  <div className="flex items-center justify-between text-[11px] text-slate-400 mb-2 pb-1.5 border-b border-[#1d2433]">
+                    <span className="font-semibold text-[#ff8c1a] uppercase tracking-wider">
+                      {msg.agentName ?? "GLaDOS"}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {msg.model && <span className="font-mono text-slate-500">{msg.model}</span>}
+                      {voice.ttsSupported && (
+                        <button
+                          type="button"
+                          onClick={() => voice.speak(msg.content, true)}
+                          className="text-slate-400 hover:text-[#00c8ff] cursor-pointer"
+                          title="Leer esta respuesta en voz alta"
+                        >
+                          <Volume2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {msg.subagents && msg.subagents.length > 0 && (
+                  <div className="space-y-1.5 mb-3">
+                    {msg.subagents.map((sub) => (
+                      <SubagentBadge key={sub.subagentId} sub={sub} />
+                    ))}
+                  </div>
+                )}
+
+                {msg.toolCalls && msg.toolCalls.length > 0 && (
+                  <div className="space-y-1.5 mb-3">
+                    {msg.toolCalls.map((tc) => (
+                      <ToolCallCard key={tc.toolCallId} item={tc} />
+                    ))}
+                  </div>
+                )}
+
+                <div className="glados-md">
+                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content}</ReactMarkdown>
+                </div>
+              </div>
+            </div>
+          ))}
+
+          {isStreaming && (
+            <div className="flex justify-start">
+              <div className="max-w-3xl w-full rounded-2xl px-4 py-3 text-sm bg-[#11151e] border border-[#ff8c1a]/60 text-slate-200">
+                <div className="flex items-center justify-between text-[11px] text-slate-400 mb-2 pb-1.5 border-b border-[#1d2433]">
+                  <span className="font-semibold text-[#ff8c1a] uppercase tracking-wider flex items-center gap-2">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    {streamAgent} — procesando…
+                  </span>
+                  <span className="font-mono text-slate-500">{streamModel}</span>
+                </div>
+
+                {liveSubagents.length > 0 && (
+                  <div className="space-y-1.5 mb-3">
+                    {liveSubagents.map((sub) => (
+                      <SubagentBadge key={sub.subagentId} sub={sub} />
+                    ))}
+                  </div>
+                )}
+
+                {liveTools.length > 0 && (
+                  <div className="space-y-1.5 mb-3">
+                    {liveTools.map((tc) => (
+                      <ToolCallCard key={tc.toolCallId} item={tc} />
+                    ))}
+                  </div>
+                )}
+
+                {streamText ? (
+                  <div className="glados-md">
+                    <ReactMarkdown remarkPlugins={[remarkGfm]}>{streamText}</ReactMarkdown>
+                  </div>
+                ) : (
+                  <div className="text-xs text-slate-400 italic">
+                    Evaluando herramientas y contexto…
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {streamError && (
+            <div className="max-w-3xl p-3.5 rounded-xl bg-red-950/50 border border-red-700/60 text-red-200 text-xs">
+              <strong>Error:</strong> {streamError}
+            </div>
+          )}
+
+          <div ref={bottomRef} />
+        </div>
+
+        {/* Input Composer */}
+        <div className="p-4 border-t border-[#252e40] bg-[#0e121a] space-y-2">
+          {(voice.listening || voice.transcribing || voice.voiceError || killNotice || desktopMode !== "off") && (
+            <div className="max-w-4xl mx-auto flex items-center justify-between text-[11px] px-1">
+              <div className="flex items-center gap-3">
+                {(voice.listening || voice.transcribing) && (
+                  <span className="text-[#ff8c1a] flex items-center gap-1.5 font-medium">
+                    <span className="w-2 h-2 rounded-full bg-[#ff8c1a] animate-ping" />
+                    {voice.transcribing
+                      ? voice.interimTranscript || "Transcribiendo con Whisper local…"
+                      : `Escuchando: ${voice.interimTranscript || "habla ahora…"}`}
+                  </span>
+                )}
+                {voice.voiceError && <span className="text-red-400">{voice.voiceError}</span>}
+                {killNotice && (
+                  <span className="text-red-300 font-semibold">
+                    KILL SWITCH ACTIVADO (Esc x2) — acciones detenidas
+                  </span>
+                )}
+              </div>
+              {desktopMode !== "off" && (
+                <span className="text-cyan-300/80">
+                  Escritorio activo ({desktopMode}) · Pulsa <kbd className="px-1 rounded bg-[#1a2232]">Esc</kbd> dos veces para parada de emergencia
+                </span>
+              )}
+            </div>
+          )}
+
+          <div className="max-w-4xl mx-auto flex items-end gap-2.5">
+            <button
+              type="button"
+              disabled={!voice.sttSupported || voice.transcribing || isStreaming || !wsConnected}
+              onClick={voice.toggleListening}
+              title={
+                voice.sttSupported
+                  ? voice.transcribing
+                    ? "Transcribiendo con Whisper local…"
+                    : voice.listening
+                      ? "Detener micrófono"
+                      : "Hablar con GLaDOS (Voz)"
+                  : "Tu navegador no soporta reconocimiento de voz"
+              }
+              className={`h-11 w-11 shrink-0 rounded-xl border flex items-center justify-center transition disabled:opacity-40 cursor-pointer ${
+                voice.transcribing
+                  ? "bg-amber-500/20 border-[#ff8c1a] text-[#ff8c1a]"
+                  : voice.listening
+                    ? "bg-[#ff8c1a] border-[#ff8c1a] text-[#0b0d11] glados-eye-pulse"
+                    : "bg-[#151a25] border-[#252e40] hover:border-[#00c8ff] text-slate-200"
+              }`}
+            >
+              {voice.transcribing ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : voice.listening ? (
+                <MicOff className="w-4 h-4" />
+              ) : (
+                <Mic className="w-4 h-4" />
+              )}
+            </button>
+
+            <textarea
+              rows={2}
+              value={voice.listening && voice.interimTranscript ? voice.interimTranscript : input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  handleSend();
+                }
+              }}
+              placeholder={
+                wsConnected
+                  ? "Escribe o pulsa el micrófono para hablar con GLaDOS (usa @coder o activa Escritorio arriba)…"
+                  : "Reconectando con el daemon GLaDOS…"
+              }
+              className="flex-1 resize-none rounded-xl bg-[#151a25] border border-[#252e40] focus:border-[#ff8c1a] px-4 py-3 text-sm text-white placeholder-slate-500 focus:outline-none"
+            />
+            {isStreaming ? (
+              <button
+                type="button"
+                onClick={handleAbort}
+                className="h-11 px-4 rounded-xl bg-red-600 hover:bg-red-500 text-white text-sm font-medium flex items-center gap-1.5 cursor-pointer"
+              >
+                <Square className="w-4 h-4" />
+                Detener
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={!input.trim() || !wsConnected}
+                onClick={handleSend}
+                className="h-11 px-4 rounded-xl bg-[#ff8c1a] hover:bg-[#ff9c38] text-[#0b0d11] text-sm font-semibold flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
+              >
+                <Send className="w-4 h-4" />
+                Enviar
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* HITL Approval Modal */}
+      {pendingHitl && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-lg rounded-2xl bg-[#11151e] border border-[#ff8c1a] shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 bg-[#1a1410] border-b border-[#ff8c1a]/40 flex items-center gap-3">
+              <ShieldAlert className="w-5 h-5 text-[#ff8c1a] shrink-0" />
+              <div>
+                <h3 className="text-sm font-semibold text-white">
+                  Aprobación requerida ({pendingHitl.toolName})
+                </h3>
+                <p className="text-xs text-amber-200/80">{pendingHitl.summary}</p>
+              </div>
+            </div>
+            <div className="p-5">
+              <pre className="p-3 rounded-lg bg-[#090b10] border border-[#252e40] text-xs text-slate-300 overflow-x-auto max-h-60 whitespace-pre-wrap break-all">
+                {JSON.stringify(pendingHitl.args, null, 2)}
+              </pre>
+            </div>
+            <div className="px-5 py-3.5 bg-[#0e121a] border-t border-[#252e40] flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => handleHitlDecision("deny")}
+                className="px-3.5 py-2 rounded-lg bg-[#1a202e] hover:bg-red-950/60 border border-[#2c3548] hover:border-red-500 text-xs font-medium text-slate-200 cursor-pointer"
+              >
+                Rechazar
+              </button>
+              <button
+                type="button"
+                onClick={() => handleHitlDecision("allow_session")}
+                className="px-3.5 py-2 rounded-lg bg-cyan-950/50 hover:bg-cyan-900/60 border border-cyan-600/60 text-xs font-medium text-cyan-200 cursor-pointer"
+              >
+                {pendingHitl.toolName.startsWith("desktop_")
+                  ? "Permitir escritorio esta sesión"
+                  : `Permitir ${pendingHitl.toolName} esta sesión`}
+              </button>
+              <button
+                type="button"
+                onClick={() => handleHitlDecision("allow")}
+                className="px-4 py-2 rounded-lg bg-[#ff8c1a] hover:bg-[#ff9c38] text-xs font-semibold text-[#0b0d11] cursor-pointer"
+              >
+                Permitir una vez
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
