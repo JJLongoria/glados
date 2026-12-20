@@ -33,6 +33,7 @@ import type { McpManager } from "../mcp/manager.js";
 import type { CronScheduler } from "../cron/scheduler.js";
 import type { ChannelManager } from "../channels/manager.js";
 import type { TeamsBotActivity } from "../channels/teams.js";
+import type { WindowsIntegrationService } from "../system/windows-integration.js";
 
 export interface AppDependencies {
   configStore: ConfigStore;
@@ -48,6 +49,7 @@ export interface AppDependencies {
   mcpConfigFile?: string;
   cronScheduler?: CronScheduler;
   channelManager?: ChannelManager;
+  windowsIntegration?: WindowsIntegrationService;
   toolCatalog: ToolCatalog;
   hitlGate: HitlGate;
   stt?: LocalWhisperStt;
@@ -192,6 +194,15 @@ const AttachmentUploadSchema = z.object({
   name: z.string().min(1).max(200),
   mimeType: z.string().default("application/octet-stream"),
   dataBase64: z.string().min(1),
+});
+
+const WindowsAutoStartSchema = z.object({
+  enabled: z.boolean(),
+});
+
+const WindowsShortcutSchema = z.object({
+  target: z.enum(["desktop", "start_menu"]),
+  enabled: z.boolean(),
 });
 
 export function createHonoApp(deps: AppDependencies): Hono {
@@ -886,6 +897,39 @@ export function createHonoApp(deps: AppDependencies): Hono {
     const body = ChannelTestSendSchema.parse(await c.req.json().catch(() => ({})));
     await deps.channelManager.sendTestMessage(id, body.targetId, body.text);
     return c.json({ ok: true });
+  });
+
+  // --------------------------------------------------------------------------
+  // Windows Desktop Integration (Zero-Terminal Launcher & Autostart)
+  // --------------------------------------------------------------------------
+
+  app.get("/api/system/windows", async (c) => {
+    if (!deps.windowsIntegration) {
+      return c.json({ error: "Windows integration service not initialized" }, 503);
+    }
+    const status = await deps.windowsIntegration.getStatus();
+    return c.json({ status });
+  });
+
+  app.post("/api/system/windows/autostart", async (c) => {
+    if (!deps.windowsIntegration) {
+      return c.json({ error: "Windows integration service not initialized" }, 503);
+    }
+    const body = WindowsAutoStartSchema.parse(await c.req.json());
+    const status = await deps.windowsIntegration.setAutoStart(body.enabled);
+    return c.json({ status });
+  });
+
+  app.post("/api/system/windows/shortcuts", async (c) => {
+    if (!deps.windowsIntegration) {
+      return c.json({ error: "Windows integration service not initialized" }, 503);
+    }
+    const body = WindowsShortcutSchema.parse(await c.req.json());
+    const status =
+      body.target === "desktop"
+        ? await deps.windowsIntegration.setDesktopShortcut(body.enabled)
+        : await deps.windowsIntegration.setStartMenuShortcut(body.enabled);
+    return c.json({ status });
   });
 
   // --------------------------------------------------------------------------

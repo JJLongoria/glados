@@ -38,6 +38,7 @@ export interface ChannelAdapter {
   start(): Promise<void>;
   stop(): Promise<void>;
   sendMessage(targetId: string, text: string): Promise<void>;
+  sendAudio?(targetId: string, mp3Buffer: Buffer): Promise<void>;
   resetAuth?(): Promise<void>;
 }
 

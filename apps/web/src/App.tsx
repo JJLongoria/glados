@@ -10,6 +10,7 @@ import {
   MessageSquare,
   Plug,
   Radio,
+  Settings,
   Sparkles,
   Volume2,
   Wifi,
@@ -34,9 +35,19 @@ import { McpView } from "./pages/McpView.js";
 import { CronView } from "./pages/CronView.js";
 import { ChannelsView } from "./pages/ChannelsView.js";
 import { ModelsView } from "./pages/ModelsView.js";
+import { SettingsView } from "./pages/SettingsView.js";
 import { OverlayView } from "./pages/OverlayView.js";
 
-type NavTab = "chat" | "vault" | "agents" | "skills" | "mcp" | "cron" | "channels" | "models";
+type NavTab =
+  | "chat"
+  | "vault"
+  | "agents"
+  | "skills"
+  | "mcp"
+  | "cron"
+  | "channels"
+  | "models"
+  | "settings";
 
 interface ProactiveToast {
   runId: string;
@@ -340,6 +351,20 @@ export function App() {
         </div>
 
         <div className="flex flex-col items-center gap-3">
+          <button
+            type="button"
+            onClick={() => setTab("settings")}
+            className={`w-12 h-12 rounded-xl flex flex-col items-center justify-center gap-1 transition cursor-pointer border ${
+              tab === "settings"
+                ? "bg-[#1a2232] text-[#ff8c1a] border-[#ff8c1a]/50"
+                : "text-slate-400 hover:text-slate-200 hover:bg-[#131823] border-transparent"
+            }`}
+            title="Ajustes del sistema"
+          >
+            <Settings className="w-4 h-4" />
+            <span className="text-[9px] font-medium">Ajustes</span>
+          </button>
+
           {overlayAvailable && (
             <button
               type="button"
@@ -417,6 +442,19 @@ export function App() {
           <ModelsView
             config={config}
             providers={providers}
+            onRefreshConfig={refreshConfig}
+          />
+        )}
+        {tab === "settings" && (
+          <SettingsView
+            config={config}
+            agentCount={agents.length}
+            toolCount={tools.length}
+            wsConnected={wsConnected}
+            overlayAvailable={overlayAvailable}
+            overlayRunning={overlayRunning}
+            overlayBusy={overlayBusy}
+            onToggleOverlay={toggleOverlay}
             onRefreshConfig={refreshConfig}
           />
         )}

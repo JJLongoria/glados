@@ -33,6 +33,8 @@ export const ALL_GLADOS_TOOLS = [
   "cron_create",
   "cron_toggle",
   "cron_delete",
+  "channel_list",
+  "channel_send",
   "desktop_list_windows",
   "desktop_ui_tree",
   "desktop_click_element",

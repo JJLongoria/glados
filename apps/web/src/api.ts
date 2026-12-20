@@ -28,6 +28,7 @@ import type {
   VaultNote,
   VaultNoteSummary,
   VaultSearchResult,
+  WindowsIntegrationStatus,
 } from "@glados/shared";
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -461,6 +462,21 @@ export const api = {
     requestJson<{ ok: boolean }>(`/api/channels/${encodeURIComponent(id)}/test`, {
       method: "POST",
       body: JSON.stringify({ targetId, text }),
+    }),
+
+  getWindowsIntegration: () =>
+    requestJson<{ status: WindowsIntegrationStatus }>("/api/system/windows"),
+
+  setWindowsAutoStart: (enabled: boolean) =>
+    requestJson<{ status: WindowsIntegrationStatus }>("/api/system/windows/autostart", {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    }),
+
+  setWindowsShortcut: (target: "desktop" | "start_menu", enabled: boolean) =>
+    requestJson<{ status: WindowsIntegrationStatus }>("/api/system/windows/shortcuts", {
+      method: "POST",
+      body: JSON.stringify({ target, enabled }),
     }),
 
   uploadChatAttachment: async (file: File): Promise<ChatAttachment> => {

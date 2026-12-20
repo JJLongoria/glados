@@ -40,7 +40,7 @@ export interface NeuralVoiceItem {
   gender: "female" | "male";
 }
 
-const DEFAULT_NEURAL_VOICES: NeuralVoiceItem[] = [
+export const DEFAULT_NEURAL_VOICES: NeuralVoiceItem[] = [
   { id: "es-ES-ElviraNeural", label: "Elvira Neural (España · GLaDOS)", lang: "es-ES", gender: "female" },
   { id: "es-ES-XimenaNeural", label: "Ximena Neural (España · Natural)", lang: "es-ES", gender: "female" },
   { id: "es-ES-IreneNeural", label: "Irene Neural (España · Clara)", lang: "es-ES", gender: "female" },
@@ -130,8 +130,9 @@ export interface UseVoiceOptions {
 }
 
 const VOICE_PREFS_STORAGE_KEY = "glados.voice.prefs.v1";
+const VOICE_PREFS_EVENT = "glados:voice-prefs-changed";
 
-interface VoicePrefs {
+export interface VoicePrefs {
   voiceOutputEnabled: boolean;
   handsFreeMode: boolean;
   ttsEngine: TtsEngine;
@@ -142,7 +143,7 @@ interface VoicePrefs {
   pitch: number;
 }
 
-function loadVoicePrefs(): VoicePrefs {
+export function loadVoicePrefs(): VoicePrefs {
   const defaults: VoicePrefs = {
     voiceOutputEnabled: false,
     handsFreeMode: false,
@@ -191,6 +192,19 @@ function loadVoicePrefs(): VoicePrefs {
   } catch {
     return defaults;
   }
+}
+
+export function saveVoicePrefs(patch: Partial<VoicePrefs>): VoicePrefs {
+  const next: VoicePrefs = { ...loadVoicePrefs(), ...patch };
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage.setItem(VOICE_PREFS_STORAGE_KEY, JSON.stringify(next));
+      window.dispatchEvent(new CustomEvent<VoicePrefs>(VOICE_PREFS_EVENT, { detail: next }));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+  return next;
 }
 
 // ============================================================================
@@ -526,6 +540,24 @@ export function useVoice(options: UseVoiceOptions) {
 
   const pitchRef = useRef(pitch);
   pitchRef.current = pitch;
+
+  // Sync when Settings view updates voice prefs externally
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onExternalChange = (evt: Event) => {
+      const next = (evt as CustomEvent<VoicePrefs>).detail ?? loadVoicePrefs();
+      setVoiceOutputEnabled(next.voiceOutputEnabled);
+      setHandsFreeMode(next.handsFreeMode);
+      setTtsEngine(next.ttsEngine);
+      setNeuralVoice(next.neuralVoice);
+      setGladosEffect(next.gladosEffect);
+      setSelectedVoiceUri(next.selectedVoiceUri);
+      setRate(next.rate);
+      setPitch(next.pitch);
+    };
+    window.addEventListener(VOICE_PREFS_EVENT, onExternalChange);
+    return () => window.removeEventListener(VOICE_PREFS_EVENT, onExternalChange);
+  }, []);
 
   // Fetch neural voices list from daemon
   useEffect(() => {

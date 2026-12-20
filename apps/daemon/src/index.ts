@@ -23,6 +23,7 @@ import { NeuralTtsService } from "./voice/tts.js";
 import { OverlayManager } from "./overlay/manager.js";
 import { CronScheduler } from "./cron/scheduler.js";
 import { ChannelManager } from "./channels/manager.js";
+import { WindowsIntegrationService } from "./system/windows-integration.js";
 import { createHonoApp } from "./server/app.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -108,7 +109,18 @@ export function startGladosDaemon(options?: {
     database,
     { reactEngine, stt, tts }
   );
+  toolCatalog.setChannelManager(channelManager);
   channelManager.startAllEnabledBackground();
+
+  const projectRootCandidates = [
+    path.resolve(__dirname, "../../.."),
+    path.resolve(__dirname, "../../../.."),
+    process.cwd(),
+  ];
+  const projectRoot =
+    projectRootCandidates.find((dir) => fs.existsSync(path.join(dir, "apps", "overlay"))) ??
+    path.resolve(__dirname, "../../..");
+  const windowsIntegration = new WindowsIntegrationService(paths.homeDir, projectRoot);
 
   const cronScheduler = new CronScheduler(database, vault, broadcast, {
     reactEngine,
@@ -132,6 +144,7 @@ export function startGladosDaemon(options?: {
     mcpConfigFile: paths.mcpConfigFile,
     cronScheduler,
     channelManager,
+    windowsIntegration,
     toolCatalog,
     hitlGate,
     stt,

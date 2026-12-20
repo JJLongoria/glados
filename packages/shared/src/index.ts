@@ -568,9 +568,38 @@ export type ServerWsMessage = z.infer<typeof ServerWsMessageSchema>;
 export const ToolDescriptorSchema = z.object({
   name: z.string(),
   description: z.string(),
-  category: z.enum(["filesystem", "shell", "web", "vault", "skills", "cron", "desktop", "orchestration"]),
+  category: z.enum([
+    "filesystem",
+    "shell",
+    "web",
+    "vault",
+    "skills",
+    "cron",
+    "channels",
+    "desktop",
+    "orchestration",
+  ]),
   readOnly: z.boolean(),
   requiresApproval: z.boolean(),
 });
 export type ToolDescriptor = z.infer<typeof ToolDescriptorSchema>;
+
+// ============================================================================
+// Windows Desktop Integration (Zero-Terminal Launcher & Autostart)
+// ============================================================================
+
+export const WindowsIntegrationStatusSchema = z.object({
+  supported: z.boolean(),
+  autoStartEnabled: z.boolean(),
+  desktopShortcutExists: z.boolean(),
+  startMenuShortcutExists: z.boolean(),
+  electronAvailable: z.boolean(),
+  daemonBuilt: z.boolean(),
+  webBuilt: z.boolean(),
+  iconPath: z.string(),
+  startupPath: z.string(),
+  desktopPath: z.string(),
+  startMenuPath: z.string(),
+});
+export type WindowsIntegrationStatus = z.infer<typeof WindowsIntegrationStatusSchema>;
 

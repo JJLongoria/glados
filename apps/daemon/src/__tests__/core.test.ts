@@ -36,6 +36,10 @@ import { CronScheduler, computeNextCronRun } from "../cron/scheduler.js";
 import { ChannelManager } from "../channels/manager.js";
 import { splitTextChunks } from "../channels/types.js";
 import { normalizeWhatsAppJid } from "../channels/whatsapp.js";
+import {
+  buildApertureIcoBuffer,
+  WindowsIntegrationService,
+} from "../system/windows-integration.js";
 import { AgentRegistry } from "../agents/loader.js";
 import { HitlGate } from "../engine/hitl.js";
 import { ToolCatalog, type ToolExecutionContext } from "../tools/catalog.js";
@@ -978,6 +982,148 @@ await server.connect(transport);
     const txtBody = (await txtRes.json()) as { attachment: { kind: string; textContent: string } };
     expect(txtBody.attachment.kind).toBe("text");
     expect(txtBody.attachment.textContent).toContain("Aperture");
+  });
+
+  it("exposes channel_list & HITL-protected channel_send tools and builds valid Windows .ico & status", async () => {
+    const paths = resolveGladosPaths(tmpDir);
+    const secrets = new SecretsStore(paths.secretsFile);
+    const oauthManager = new OAuthManager(secrets);
+    const configStore = new ConfigStore(paths, secrets, oauthManager);
+    db = new GladosDatabase(paths.dbFile);
+    vault = new VaultService(configStore.get().vaultPath, db);
+    const registry = new AgentRegistry(paths.agentsDir, vault, configStore);
+    const hitl = new HitlGate();
+    const catalog = new ToolCatalog(vault, registry, hitl);
+
+    const mockTts = {
+      listVoices: () => [],
+      synthesize: async () => Buffer.from("VOICE_CLIP"),
+    } as unknown as NeuralTtsService;
+
+    const channels = new ChannelManager(
+      paths.channelsConfigFile,
+      paths.channelsDir,
+      secrets,
+      db,
+      { tts: mockTts }
+    );
+    catalog.setChannelManager(channels);
+
+    const baseCtx: ToolExecutionContext = {
+      sessionId: "sess-ch-tools",
+      runId: "run-ch-tools",
+      workspaceRoot: tmpDir,
+      permissionMode: "deny",
+      desktopMode: "off",
+      readFiles: new Map(),
+      depth: 0,
+      emit: () => {},
+      runChildAgent: async () => "ok",
+    };
+
+    // 1. channel_list works read-only without approval even in deny mode
+    const listRes = await catalog.invokeWithGuards(catalog.get("channel_list")!, {}, baseCtx);
+    expect(listRes.isError).toBe(false);
+    expect(listRes.output).toContain('"telegram"');
+    expect(listRes.output).toContain('"whatsapp"');
+
+    // 2. channel_send MUST be blocked in 'deny' mode (e.g. safe cron/remote turns)
+    const sendTool = catalog.get("channel_send")!;
+    expect(sendTool.descriptor.requiresApproval).toBe(true);
+    expect(sendTool.risk).toBe("high");
+
+    const denyRes = await catalog.invokeWithGuards(
+      sendTool,
+      { channelId: "telegram", targetId: "12345", text: "Hola" },
+      { ...baseCtx, permissionMode: "deny" }
+    );
+    expect(denyRes.isError).toBe(true);
+    expect(denyRes.output).toContain("denied");
+
+    // 3. channel_send MUST emit hitl.request in 'ask' mode with clear summary
+    const hitlEvents: Array<{ type: string; requestId?: string; summary?: string }> = [];
+    const askPromise = catalog.invokeWithGuards(
+      sendTool,
+      { channelId: "telegram", targetId: "12345", text: "Aviso urgente", asVoice: true },
+      {
+        ...baseCtx,
+        permissionMode: "ask",
+        emit: (evt) => {
+          hitlEvents.push(evt as { type: string; requestId?: string; summary?: string });
+          if (evt.type === "hitl.request") {
+            hitl.respond(evt.requestId, "deny");
+          }
+        },
+      }
+    );
+    const askRes = await askPromise;
+    expect(askRes.isError).toBe(true);
+    expect(hitlEvents[0]?.type).toBe("hitl.request");
+    expect(hitlEvents[0]?.summary).toContain("telegram");
+    expect(hitlEvents[0]?.summary).toContain("12345");
+    expect(hitlEvents[0]?.summary).toContain("con audio");
+
+    // 4. When approved (or auto mode), disconnected channel fails gracefully
+    const disconnectedRes = await catalog.invokeWithGuards(
+      sendTool,
+      { channelId: "telegram", targetId: "12345", text: "Hola" },
+      { ...baseCtx, permissionMode: "auto" }
+    );
+    expect(disconnectedRes.isError).toBe(true);
+    expect(disconnectedRes.output).toContain("no está conectado");
+
+    // 5. Windows .ico generator produces a valid PNG-in-ICO header (00 00 01 00 01 00 + PNG sig at offset 22)
+    const ico = buildApertureIcoBuffer();
+    expect(ico.readUInt16LE(0)).toBe(0);
+    expect(ico.readUInt16LE(2)).toBe(1);
+    expect(ico.readUInt16LE(4)).toBe(1);
+    expect(ico[6]).toBe(32);
+    expect(ico[7]).toBe(32);
+    expect(ico.readUInt32LE(18)).toBe(22);
+    expect(ico.subarray(22, 26).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47]))).toBe(true);
+
+    // 6. WindowsIntegrationService inspects custom dirs cleanly without touching user's real Desktop/Startup
+    const fakeDesktop = path.join(tmpDir, "Desktop");
+    const fakeStartMenu = path.join(tmpDir, "Programs");
+    const fakeStartup = path.join(tmpDir, "Startup");
+    fs.mkdirSync(fakeDesktop, { recursive: true });
+    fs.mkdirSync(fakeStartMenu, { recursive: true });
+    fs.mkdirSync(fakeStartup, { recursive: true });
+
+    const winSvc = new WindowsIntegrationService(paths.homeDir, tmpDir, {
+      desktopDir: fakeDesktop,
+      startMenuProgramsDir: fakeStartMenu,
+      startupDir: fakeStartup,
+    });
+    const iconWritten = winSvc.ensureIconFile();
+    expect(fs.existsSync(iconWritten)).toBe(true);
+
+    const status = await winSvc.getStatus();
+    expect(status.autoStartEnabled).toBe(false);
+    expect(status.desktopShortcutExists).toBe(false);
+    expect(status.startMenuShortcutExists).toBe(false);
+    expect(status.iconPath).toBe(iconWritten);
+
+    // Verify REST endpoint GET /api/system/windows
+    const modelResolver = new ModelResolver(configStore, secrets, oauthManager);
+    const app = createHonoApp({
+      configStore,
+      secrets,
+      oauthManager,
+      database: db,
+      vault,
+      modelResolver,
+      agentRegistry: registry,
+      channelManager: channels,
+      windowsIntegration: winSvc,
+      toolCatalog: catalog,
+      hitlGate: hitl,
+    });
+    const winRes = await app.request("/api/system/windows");
+    expect(winRes.status).toBe(200);
+    const winJson = (await winRes.json()) as { status: { iconPath: string; autoStartEnabled: boolean } };
+    expect(winJson.status.iconPath).toBe(iconWritten);
+    expect(winJson.status.autoStartEnabled).toBe(false);
   });
 });
 

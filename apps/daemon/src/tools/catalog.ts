@@ -9,6 +9,7 @@ import type { HitlGate } from "../engine/hitl.js";
 import type { SkillsRegistry } from "../skills/loader.js";
 import type { McpManager } from "../mcp/manager.js";
 import type { CronScheduler } from "../cron/scheduler.js";
+import type { ChannelManager } from "../channels/manager.js";
 import { searchSkillsSh } from "../skills/skills-sh.js";
 import {
   clickAt,
@@ -219,6 +220,7 @@ function htmlToReadableText(html: string): string {
 export class ToolCatalog {
   private readonly tools = new Map<string, GladosToolDefinition<unknown>>();
   private cronScheduler?: CronScheduler;
+  private channelManager?: ChannelManager;
 
   constructor(
     private readonly vault: VaultService,
@@ -232,6 +234,10 @@ export class ToolCatalog {
 
   setCronScheduler(scheduler: CronScheduler): void {
     this.cronScheduler = scheduler;
+  }
+
+  setChannelManager(manager: ChannelManager): void {
+    this.channelManager = manager;
   }
 
   private register<T>(def: GladosToolDefinition<T>): void {
@@ -1617,6 +1623,80 @@ export class ToolCatalog {
         if (!job) throw new Error(`Scheduled task not found: "${args.idOrName}"`);
         this.cronScheduler.deleteJob(job.id);
         return `Deleted scheduled task "${job.name}" (${job.id}).`;
+      },
+    });
+
+    // ---- External Channels (Telegram, WhatsApp, Discord, Microsoft Teams) ----
+
+    this.register({
+      descriptor: {
+        name: "channel_list",
+        description:
+          "List all configured external messaging channels (telegram, whatsapp, discord, teams), their connection state, account label, defaultNotifyTarget, and allowlisted peers.",
+        category: "channels",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({}),
+      execute: async () => {
+        if (!this.channelManager) return "External channels manager is not configured.";
+        const statuses = this.channelManager.listStatuses().map((s) => ({
+          id: s.config.id,
+          enabled: s.config.enabled,
+          state: s.state,
+          accountLabel: s.accountLabel,
+          defaultNotifyTarget: s.config.defaultNotifyTarget || null,
+          allowedPeers: s.config.allowedPeers,
+          whatsappMode: s.config.id === "whatsapp" ? s.config.whatsappMode : undefined,
+          supportsVoice: s.config.id === "telegram" || s.config.id === "whatsapp",
+          error: s.error,
+        }));
+        return JSON.stringify({ channels: statuses }, null, 2);
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "channel_send",
+        description:
+          "Send a direct message (and optional Neural TTS voice note on Telegram/WhatsApp) through a connected external channel without needing UI automation. ALWAYS requires HITL user approval in 'ask' mode.",
+        category: "channels",
+        readOnly: false,
+        requiresApproval: true,
+      },
+      risk: "high",
+      parameters: z.object({
+        channelId: z
+          .enum(["telegram", "whatsapp", "discord", "teams"])
+          .describe("Connected channel to send through"),
+        text: z.string().min(1).describe("Message content to deliver"),
+        targetId: z
+          .string()
+          .optional()
+          .describe(
+            "Optional recipient ID (Telegram chat_id, WhatsApp phone/JID or 'self' for user's own chat, Discord channelId). Defaults to channel's defaultNotifyTarget or WhatsApp Self-Chat."
+          ),
+        asVoice: z
+          .boolean()
+          .optional()
+          .describe("Also send a Neural TTS voice note audio clip (supported on Telegram and WhatsApp)"),
+      }),
+      summarizeApproval: (args) => {
+        const dest = args.targetId?.trim() || "destino por defecto / Auto-chat";
+        const preview = args.text.trim().slice(0, 90);
+        const suffix = args.text.trim().length > 90 ? "…" : "";
+        return `Enviar por ${args.channelId} a ${dest}${args.asVoice ? " (con audio)" : ""}: "${preview}${suffix}"`;
+      },
+      execute: async (args) => {
+        if (!this.channelManager) throw new Error("External channels manager is not configured.");
+        const res = await this.channelManager.sendMessageFromTool({
+          channelId: args.channelId,
+          targetId: args.targetId,
+          text: args.text,
+          asVoice: args.asVoice,
+        });
+        return JSON.stringify(res, null, 2);
       },
     });
   }

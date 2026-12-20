@@ -23,6 +23,8 @@ const PORT = Number(process.env.GLADOS_PORT ?? 4242);
 const HOST = process.env.GLADOS_HOST ?? "127.0.0.1";
 const BASE_URL = process.env.GLADOS_OVERLAY_URL ?? `http://${HOST}:${PORT}`;
 const OVERLAY_URL = `${BASE_URL}/?mode=overlay`;
+const START_MINIMIZED =
+  process.argv.includes("--minimized") || process.env.GLADOS_START_MINIMIZED === "1";
 const HUD_WIDTH = 580;
 const HUD_INITIAL_HEIGHT = 138;
 const RING_SIZE = 240;
@@ -200,6 +202,7 @@ async function ensureDaemonRunning() {
     GLADOS_PORT: String(PORT),
     GLADOS_HOST: HOST,
   };
+  delete env.ELECTRON_RUN_AS_NODE;
 
   try {
     daemonProcess = spawn("node", [daemonEntry], {
@@ -253,6 +256,7 @@ function createHudWindow() {
     y: initialY,
     width: HUD_WIDTH,
     height: HUD_INITIAL_HEIGHT,
+    show: !START_MINIMIZED,
     transparent: true,
     backgroundColor: "#00000000",
     frame: false,

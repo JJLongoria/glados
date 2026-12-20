@@ -1,0 +1,913 @@
+import { useEffect, useState } from "react";
+import {
+  CheckCircle2,
+  Database,
+  FolderOpen,
+  Info,
+  Layers,
+  LayoutGrid,
+  Loader2,
+  Mic,
+  Monitor,
+  Power,
+  RefreshCw,
+  Save,
+  Settings,
+  ShieldCheck,
+  Sparkles,
+  Volume2,
+  XCircle,
+} from "lucide-react";
+import type {
+  GladosConfig,
+  PermissionMode,
+  WindowsIntegrationStatus,
+} from "@glados/shared";
+import { api } from "../api.js";
+import {
+  DEFAULT_NEURAL_VOICES,
+  loadVoicePrefs,
+  saveVoicePrefs,
+  speakTextWithSavedPrefs,
+  type NeuralVoiceItem,
+  type TtsEngine,
+  type VoicePrefs,
+} from "../hooks/useVoice.js";
+
+type SettingsSection = "general" | "windows" | "voice" | "system";
+
+interface SettingsViewProps {
+  config: GladosConfig;
+  agentCount: number;
+  toolCount: number;
+  wsConnected: boolean;
+  overlayAvailable: boolean;
+  overlayRunning: boolean;
+  overlayBusy: boolean;
+  onToggleOverlay: () => Promise<void>;
+  onRefreshConfig: () => Promise<void>;
+}
+
+export function SettingsView({
+  config,
+  agentCount,
+  toolCount,
+  wsConnected,
+  overlayAvailable,
+  overlayRunning,
+  overlayBusy,
+  onToggleOverlay,
+  onRefreshConfig,
+}: SettingsViewProps) {
+  const [section, setSection] = useState<SettingsSection>("general");
+
+  // General & Paths
+  const [vaultPath, setVaultPath] = useState(config.vaultPath);
+  const [workspacePath, setWorkspacePath] = useState(config.workspacePath);
+  const [permissionMode, setPermissionMode] = useState<PermissionMode>(config.permissionMode);
+  const [savingGeneral, setSavingGeneral] = useState(false);
+  const [generalMsg, setGeneralMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [reindexing, setReindexing] = useState(false);
+
+  // Windows Integration
+  const [winStatus, setWinStatus] = useState<WindowsIntegrationStatus | null>(null);
+  const [winBusy, setWinBusy] = useState<string | null>(null);
+  const [winMsg, setWinMsg] = useState<{ ok: boolean; text: string } | null>(null);
+
+  // Voice & Audio
+  const [voicePrefs, setVoicePrefs] = useState<VoicePrefs>(() => loadVoicePrefs());
+  const [neuralVoices, setNeuralVoices] = useState<NeuralVoiceItem[]>(DEFAULT_NEURAL_VOICES);
+  const [whisperStatus, setWhisperStatus] = useState<{
+    ready: boolean;
+    loading: boolean;
+    model: string;
+    cacheDir: string;
+    error: string | null;
+  } | null>(null);
+  const [warmingWhisper, setWarmingWhisper] = useState(false);
+
+  useEffect(() => {
+    setVaultPath(config.vaultPath);
+    setWorkspacePath(config.workspacePath);
+    setPermissionMode(config.permissionMode);
+  }, [config.vaultPath, config.workspacePath, config.permissionMode]);
+
+  useEffect(() => {
+    void api
+      .getWindowsIntegration()
+      .then((res) => setWinStatus(res.status))
+      .catch(() => {});
+    void api
+      .listNeuralVoices()
+      .then((res) => {
+        if (res.voices.length > 0) setNeuralVoices(res.voices);
+      })
+      .catch(() => {});
+    void api
+      .getVoiceStatus()
+      .then((res) => setWhisperStatus(res))
+      .catch(() => {});
+  }, []);
+
+  const updateVoice = (patch: Partial<VoicePrefs>) => {
+    const updated = saveVoicePrefs(patch);
+    setVoicePrefs(updated);
+  };
+
+  const handleSaveGeneral = async () => {
+    setSavingGeneral(true);
+    setGeneralMsg(null);
+    try {
+      await api.updateConfig({
+        vaultPath: vaultPath.trim(),
+        workspacePath: workspacePath.trim(),
+        permissionMode,
+      });
+      await onRefreshConfig();
+      setGeneralMsg({ ok: true, text: "Ajustes generales guardados correctamente." });
+      setTimeout(() => setGeneralMsg(null), 3000);
+    } catch (err) {
+      setGeneralMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setSavingGeneral(false);
+    }
+  };
+
+  const handleReindexVault = async () => {
+    setReindexing(true);
+    setGeneralMsg(null);
+    try {
+      const res = await api.reindexVault();
+      setGeneralMsg({
+        ok: true,
+        text: `Vault reindexado correctamente (${res.count} notas en FTS5).`,
+      });
+    } catch (err) {
+      setGeneralMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setReindexing(false);
+    }
+  };
+
+  const handleToggleAutoStart = async (enabled: boolean) => {
+    setWinBusy("autostart");
+    setWinMsg(null);
+    try {
+      const res = await api.setWindowsAutoStart(enabled);
+      setWinStatus(res.status);
+      setWinMsg({
+        ok: true,
+        text: enabled
+          ? "Inicio automático activado: GLaDOS arrancará silenciosamente en la bandeja del sistema con Windows."
+          : "Inicio automático con Windows desactivado.",
+      });
+    } catch (err) {
+      setWinMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setWinBusy(null);
+    }
+  };
+
+  const handleToggleShortcut = async (target: "desktop" | "start_menu", enabled: boolean) => {
+    setWinBusy(target);
+    setWinMsg(null);
+    try {
+      const res = await api.setWindowsShortcut(target, enabled);
+      setWinStatus(res.status);
+      const label = target === "desktop" ? "Escritorio" : "Menú Inicio";
+      setWinMsg({
+        ok: true,
+        text: enabled
+          ? `Acceso directo creado en el ${label} (lanzamiento directo sin terminal).`
+          : `Acceso directo eliminado del ${label}.`,
+      });
+    } catch (err) {
+      setWinMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setWinBusy(null);
+    }
+  };
+
+  const handleWarmupWhisper = async () => {
+    setWarmingWhisper(true);
+    try {
+      await api.warmupVoice();
+      const st = await api.getVoiceStatus();
+      setWhisperStatus(st);
+    } finally {
+      setWarmingWhisper(false);
+    }
+  };
+
+  const sections: Array<{
+    id: SettingsSection;
+    label: string;
+    desc: string;
+    icon: typeof Settings;
+  }> = [
+    {
+      id: "general",
+      label: "General y Seguridad",
+      desc: "Rutas del Vault, Workspace y permisos HITL",
+      icon: FolderOpen,
+    },
+    {
+      id: "windows",
+      label: "Windows y Overlay",
+      desc: "Inicio con Windows, accesos directos y HUD",
+      icon: Monitor,
+    },
+    {
+      id: "voice",
+      label: "Voz y Audio",
+      desc: "TTS neuronal, filtro Aperture y Whisper local",
+      icon: Volume2,
+    },
+    {
+      id: "system",
+      label: "Sistema",
+      desc: "Estado del daemon, red y diagnóstico",
+      icon: Info,
+    },
+  ];
+
+  return (
+    <div className="h-full flex overflow-hidden">
+      {/* Settings Sidebar */}
+      <aside className="w-64 shrink-0 border-r border-[#252e40] bg-[#0e121a] p-4 flex flex-col gap-4">
+        <div className="px-2">
+          <h1 className="text-base font-semibold text-white flex items-center gap-2">
+            <Settings className="w-4 h-4 text-[#ff8c1a]" />
+            Ajustes
+          </h1>
+          <p className="text-[11px] text-slate-400 mt-0.5">
+            Preferencias del sistema operativo agéntico GLaDOS
+          </p>
+        </div>
+
+        <div className="flex flex-col gap-1.5">
+          {sections.map((item) => {
+            const Icon = item.icon;
+            const active = section === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setSection(item.id)}
+                className={`w-full text-left px-3 py-2.5 rounded-xl border transition cursor-pointer flex items-start gap-2.5 ${
+                  active
+                    ? "bg-[#1a2232] border-[#ff8c1a]/50 text-white"
+                    : "bg-transparent border-transparent text-slate-400 hover:text-slate-200 hover:bg-[#131823]"
+                }`}
+              >
+                <Icon
+                  className={`w-4 h-4 mt-0.5 shrink-0 ${
+                    active ? "text-[#ff8c1a]" : "text-slate-500"
+                  }`}
+                />
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold truncate">{item.label}</div>
+                  <div className="text-[10px] text-slate-500 truncate">{item.desc}</div>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </aside>
+
+      {/* Settings Content */}
+      <div className="flex-1 overflow-y-auto p-6">
+        <div className="max-w-3xl mx-auto space-y-6">
+          {/* SECTION: GENERAL & SECURITY */}
+          {section === "general" && (
+            <>
+              <section className="p-5 rounded-2xl bg-[#11151e] border border-[#252e40] space-y-4">
+                <div>
+                  <h2 className="text-base font-semibold text-white flex items-center gap-2">
+                    <FolderOpen className="w-4 h-4 text-[#ff8c1a]" />
+                    Rutas de Memoria y Trabajo
+                  </h2>
+                  <p className="text-xs text-slate-400 mt-1">
+                    Define dónde guarda GLaDOS su cerebro Obsidian y cuál es la carpeta raíz sobre la que operan las herramientas de archivos y terminal.
+                  </p>
+                </div>
+
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1">
+                      Ruta del Vault Obsidian
+                    </label>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        value={vaultPath}
+                        onChange={(e) => setVaultPath(e.target.value)}
+                        className="flex-1 px-3 py-2 rounded-lg bg-[#151a25] border border-[#252e40] text-sm text-white font-mono focus:outline-none focus:border-[#00c8ff]"
+                      />
+                      <button
+                        type="button"
+                        disabled={reindexing}
+                        onClick={() => void handleReindexVault()}
+                        className="px-3 py-2 rounded-lg bg-[#171c28] hover:bg-[#1f2738] border border-[#252e40] text-xs text-slate-200 flex items-center gap-1.5 cursor-pointer shrink-0"
+                        title="Reindexar notas Markdown en SQLite FTS5"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${reindexing ? "animate-spin" : ""}`} />
+                        Reindexar
+                      </button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1">
+                      Workspace de trabajo por defecto
+                    </label>
+                    <input
+                      type="text"
+                      value={workspacePath}
+                      onChange={(e) => setWorkspacePath(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg bg-[#151a25] border border-[#252e40] text-sm text-white font-mono focus:outline-none focus:border-[#00c8ff]"
+                    />
+                  </div>
+                </div>
+              </section>
+
+              <section className="p-5 rounded-2xl bg-[#11151e] border border-[#252e40] space-y-4">
+                <div>
+                  <h2 className="text-base font-semibold text-white flex items-center gap-2">
+                    <ShieldCheck className="w-4 h-4 text-[#00c8ff]" />
+                    Política de Permisos (HITL)
+                  </h2>
+                  <p className="text-xs text-slate-400 mt-1">
+                    Controla si GLaDOS debe pedir tu aprobación explícita antes de ejecutar comandos de terminal, editar archivos o enviar mensajes por canales externos.
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setPermissionMode("ask")}
+                    className={`p-3.5 rounded-xl border text-left transition cursor-pointer ${
+                      permissionMode === "ask"
+                        ? "bg-[#1a2232] border-[#ff8c1a] text-white"
+                        : "bg-[#151a25] border-[#252e40] text-slate-300 hover:border-slate-500"
+                    }`}
+                  >
+                    <div className="text-xs font-semibold">Preguntar antes de actuar (Recomendado)</div>
+                    <p className="text-[11px] text-slate-400 mt-1">
+                      Las acciones de solo lectura se ejecutan al instante; ediciones, terminal y envíos a canales piden confirmación.
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setPermissionMode("auto")}
+                    className={`p-3.5 rounded-xl border text-left transition cursor-pointer ${
+                      permissionMode === "auto"
+                        ? "bg-[#1a2232] border-[#00c8ff] text-white"
+                        : "bg-[#151a25] border-[#252e40] text-slate-300 hover:border-slate-500"
+                    }`}
+                  >
+                    <div className="text-xs font-semibold">Autónomo</div>
+                    <p className="text-[11px] text-slate-400 mt-1">
+                      Ejecuta herramientas sin preguntar en la consola local. Las rutinas Cron siguen aisladas salvo que lo actives por rutina.
+                    </p>
+                  </button>
+                </div>
+
+                <div className="flex items-center justify-between pt-2">
+                  <div>
+                    {generalMsg && (
+                      <span
+                        className={`text-xs flex items-center gap-1.5 ${
+                          generalMsg.ok ? "text-emerald-400" : "text-red-400"
+                        }`}
+                      >
+                        {generalMsg.ok ? (
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                        ) : (
+                          <XCircle className="w-3.5 h-3.5" />
+                        )}
+                        {generalMsg.text}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={savingGeneral}
+                    onClick={() => void handleSaveGeneral()}
+                    className="px-4 py-2 rounded-lg bg-[#ff8c1a] hover:bg-[#ff9c38] text-[#0b0d11] text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    {savingGeneral ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Save className="w-3.5 h-3.5" />
+                    )}
+                    Guardar ajustes
+                  </button>
+                </div>
+              </section>
+            </>
+          )}
+
+          {/* SECTION: WINDOWS & OVERLAY */}
+          {section === "windows" && (
+            <>
+              <section className="p-5 rounded-2xl bg-[#11151e] border border-[#252e40] space-y-4">
+                <div className="flex items-start justify-between gap-4">
+                  <div>
+                    <h2 className="text-base font-semibold text-white flex items-center gap-2">
+                      <Monitor className="w-4 h-4 text-[#ff8c1a]" />
+                      Integración con Windows (Cero terminal)
+                    </h2>
+                    <p className="text-xs text-slate-400 mt-1">
+                      Ejecuta GLaDOS como aplicación nativa de Windows sin abrir ninguna ventana de PowerShell ni CMD. El daemon arranca en segundo plano y el Overlay queda listo en la bandeja del sistema.
+                    </p>
+                  </div>
+                  {winStatus && (
+                    <span
+                      className={`shrink-0 text-[11px] px-2.5 py-1 rounded-full border ${
+                        winStatus.daemonBuilt && winStatus.webBuilt && winStatus.electronAvailable
+                          ? "bg-emerald-950/50 text-emerald-300 border-emerald-700/50"
+                          : "bg-amber-950/50 text-amber-300 border-amber-700/50"
+                      }`}
+                    >
+                      {winStatus.daemonBuilt && winStatus.webBuilt && winStatus.electronAvailable
+                        ? "Listo para lanzar"
+                        : "Ejecuta npm run build"}
+                    </span>
+                  )}
+                </div>
+
+                {!winStatus?.supported ? (
+                  <div className="text-xs text-slate-400 bg-[#151a25] border border-[#252e40] rounded-xl p-4">
+                    La creación automática de accesos directos y arranque de sesión solo está disponible en Windows.
+                  </div>
+                ) : (
+                  <>
+                    {(!winStatus.daemonBuilt || !winStatus.webBuilt) && (
+                      <div className="text-xs text-amber-200 bg-amber-950/30 border border-amber-700/40 rounded-lg px-3 py-2">
+                        Para que el acceso directo arranque sin modo desarrollo, ejecuta una vez{" "}
+                        <code className="font-mono text-amber-100">npm run build</code> en la carpeta del proyecto.
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                      <div className="p-3.5 rounded-xl bg-[#151a25] border border-[#252e40] flex flex-col justify-between gap-3">
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-white flex items-center gap-1.5">
+                              <Power className="w-3.5 h-3.5 text-[#00c8ff]" />
+                              Arrancar con Windows
+                            </span>
+                            <span
+                              className={`text-[10px] px-2 py-0.5 rounded-full ${
+                                winStatus.autoStartEnabled
+                                  ? "bg-emerald-950/70 text-emerald-300"
+                                  : "bg-slate-800 text-slate-400"
+                              }`}
+                            >
+                              {winStatus.autoStartEnabled ? "Activo" : "Inactivo"}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-400">
+                            Inicia minimizado en la bandeja del sistema con rutinas Cron y canales móviles activos.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={winBusy !== null || !winStatus.electronAvailable}
+                          onClick={() => void handleToggleAutoStart(!winStatus.autoStartEnabled)}
+                          className={`w-full py-1.5 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 ${
+                            winStatus.autoStartEnabled
+                              ? "bg-[#1d2433] hover:bg-red-950/60 border border-[#2f3b52] hover:border-red-700/60 text-slate-200"
+                              : "bg-[#ff8c1a] hover:bg-[#ff9c38] text-[#0b0d11]"
+                          }`}
+                        >
+                          {winBusy === "autostart" && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                          {winStatus.autoStartEnabled
+                            ? "Desactivar inicio automático"
+                            : "Activar con Windows"}
+                        </button>
+                      </div>
+
+                      <div className="p-3.5 rounded-xl bg-[#151a25] border border-[#252e40] flex flex-col justify-between gap-3">
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-white flex items-center gap-1.5">
+                              <Monitor className="w-3.5 h-3.5 text-[#ff8c1a]" />
+                              Escritorio
+                            </span>
+                            <span
+                              className={`text-[10px] px-2 py-0.5 rounded-full ${
+                                winStatus.desktopShortcutExists
+                                  ? "bg-emerald-950/70 text-emerald-300"
+                                  : "bg-slate-800 text-slate-400"
+                              }`}
+                            >
+                              {winStatus.desktopShortcutExists ? "Creado" : "No creado"}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-400">
+                            Crea un icono <span className="font-mono text-slate-300">GLaDOS</span> con el ojo de Aperture en tu Escritorio.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={winBusy !== null || !winStatus.electronAvailable}
+                          onClick={() =>
+                            void handleToggleShortcut("desktop", !winStatus.desktopShortcutExists)
+                          }
+                          className={`w-full py-1.5 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 ${
+                            winStatus.desktopShortcutExists
+                              ? "bg-[#1d2433] hover:bg-red-950/60 border border-[#2f3b52] hover:border-red-700/60 text-slate-200"
+                              : "bg-[#171c28] hover:bg-[#1f2738] border border-[#00c8ff]/60 text-cyan-200"
+                          }`}
+                        >
+                          {winBusy === "desktop" && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                          {winStatus.desktopShortcutExists
+                            ? "Quitar del Escritorio"
+                            : "Crear en Escritorio"}
+                        </button>
+                      </div>
+
+                      <div className="p-3.5 rounded-xl bg-[#151a25] border border-[#252e40] flex flex-col justify-between gap-3">
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-white flex items-center gap-1.5">
+                              <LayoutGrid className="w-3.5 h-3.5 text-[#00c8ff]" />
+                              Menú Inicio
+                            </span>
+                            <span
+                              className={`text-[10px] px-2 py-0.5 rounded-full ${
+                                winStatus.startMenuShortcutExists
+                                  ? "bg-emerald-950/70 text-emerald-300"
+                                  : "bg-slate-800 text-slate-400"
+                              }`}
+                            >
+                              {winStatus.startMenuShortcutExists ? "Creado" : "No creado"}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-400">
+                            Permite pulsar la tecla Windows, escribir <span className="font-mono text-slate-300">GLaDOS</span> y abrirlo al instante.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={winBusy !== null || !winStatus.electronAvailable}
+                          onClick={() =>
+                            void handleToggleShortcut(
+                              "start_menu",
+                              !winStatus.startMenuShortcutExists
+                            )
+                          }
+                          className={`w-full py-1.5 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 ${
+                            winStatus.startMenuShortcutExists
+                              ? "bg-[#1d2433] hover:bg-red-950/60 border border-[#2f3b52] hover:border-red-700/60 text-slate-200"
+                              : "bg-[#171c28] hover:bg-[#1f2738] border border-[#00c8ff]/60 text-cyan-200"
+                          }`}
+                        >
+                          {winBusy === "start_menu" && (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          )}
+                          {winStatus.startMenuShortcutExists
+                            ? "Quitar del Menú Inicio"
+                            : "Añadir al Menú Inicio"}
+                        </button>
+                      </div>
+                    </div>
+
+                    {winMsg && (
+                      <div
+                        className={`text-xs flex items-center gap-2 ${
+                          winMsg.ok ? "text-emerald-400" : "text-red-400"
+                        }`}
+                      >
+                        {winMsg.ok ? (
+                          <CheckCircle2 className="w-4 h-4 shrink-0" />
+                        ) : (
+                          <XCircle className="w-4 h-4 shrink-0" />
+                        )}
+                        <span>{winMsg.text}</span>
+                      </div>
+                    )}
+                  </>
+                )}
+              </section>
+
+              {/* Overlay Companion Status & Hotkeys */}
+              <section className="p-5 rounded-2xl bg-[#11151e] border border-[#252e40] space-y-4">
+                <div className="flex items-center justify-between gap-4">
+                  <div>
+                    <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+                      <Layers className="w-4 h-4 text-[#00c8ff]" />
+                      Overlay HUD Flotante y Atajos Globales
+                    </h3>
+                    <p className="text-xs text-slate-400 mt-1">
+                      Invoca a GLaDOS desde cualquier aplicación o juego en Windows.
+                    </p>
+                  </div>
+                  {overlayAvailable && (
+                    <button
+                      type="button"
+                      disabled={overlayBusy}
+                      onClick={() => void onToggleOverlay()}
+                      className={`px-3.5 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer border disabled:opacity-50 ${
+                        overlayRunning
+                          ? "bg-emerald-950/50 border-emerald-600/60 text-emerald-200 hover:bg-red-950/50 hover:border-red-600/60 hover:text-red-200"
+                          : "bg-[#171c28] border-[#00c8ff]/60 text-cyan-200 hover:bg-[#1f2738]"
+                      }`}
+                    >
+                      {overlayBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      {overlayRunning ? "Cerrar Overlay HUD" : "Abrir Overlay HUD"}
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+                  <div className="p-3 rounded-xl bg-[#151a25] border border-[#252e40]">
+                    <div className="font-mono text-[#ff8c1a] font-semibold">Alt + Space</div>
+                    <div className="text-[11px] text-slate-400 mt-0.5">
+                      Mostrar / ocultar HUD flotante
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-[#151a25] border border-[#252e40]">
+                    <div className="font-mono text-[#00c8ff] font-semibold">Ctrl + Shift + G</div>
+                    <div className="text-[11px] text-slate-400 mt-0.5">
+                      Atajo alternativo universal
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-[#151a25] border border-[#252e40]">
+                    <div className="font-mono text-red-400 font-semibold">Ctrl + Shift + Esc</div>
+                    <div className="text-[11px] text-slate-400 mt-0.5">
+                      Kill Switch de emergencia
+                    </div>
+                  </div>
+                </div>
+              </section>
+            </>
+          )}
+
+          {/* SECTION: VOICE & AUDIO */}
+          {section === "voice" && (
+            <>
+              <section className="p-5 rounded-2xl bg-[#11151e] border border-[#252e40] space-y-4">
+                <div className="flex items-center justify-between gap-4">
+                  <div>
+                    <h2 className="text-base font-semibold text-white flex items-center gap-2">
+                      <Volume2 className="w-4 h-4 text-[#ff8c1a]" />
+                      Síntesis de Voz (TTS)
+                    </h2>
+                    <p className="text-xs text-slate-400 mt-1">
+                      Se sincroniza en tiempo real con la Consola, el Overlay HUD y los recordatorios hablados.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      speakTextWithSavedPrefs(
+                        "Sistemas vocales de Aperture Science calibrados y operativos."
+                      )
+                    }
+                    className="px-3.5 py-2 rounded-lg bg-[#171c28] hover:bg-[#1f2738] border border-[#00c8ff]/60 text-xs font-semibold text-cyan-200 flex items-center gap-1.5 cursor-pointer shrink-0"
+                  >
+                    <Volume2 className="w-3.5 h-3.5" />
+                    Probar voz
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <label className="p-3 rounded-xl bg-[#151a25] border border-[#252e40] flex items-center justify-between gap-3 cursor-pointer">
+                    <div>
+                      <div className="text-xs font-semibold text-white">Respuesta por voz activa</div>
+                      <div className="text-[11px] text-slate-400">
+                        Leer automáticamente las respuestas en la consola
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={voicePrefs.voiceOutputEnabled}
+                      onChange={(e) => updateVoice({ voiceOutputEnabled: e.target.checked })}
+                      className="accent-[#ff8c1a] w-4 h-4"
+                    />
+                  </label>
+
+                  <label className="p-3 rounded-xl bg-[#151a25] border border-[#252e40] flex items-center justify-between gap-3 cursor-pointer">
+                    <div>
+                      <div className="text-xs font-semibold text-white">Modo manos libres</div>
+                      <div className="text-[11px] text-slate-400">
+                        Reactiva el micrófono al terminar de hablar GLaDOS
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={voicePrefs.handsFreeMode}
+                      onChange={(e) => updateVoice({ handsFreeMode: e.target.checked })}
+                      className="accent-[#00c8ff] w-4 h-4"
+                    />
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1">
+                      Motor de voz
+                    </label>
+                    <select
+                      value={voicePrefs.ttsEngine}
+                      onChange={(e) => updateVoice({ ttsEngine: e.target.value as TtsEngine })}
+                      className="w-full px-3 py-2 rounded-lg bg-[#151a25] border border-[#252e40] text-xs text-white"
+                    >
+                      <option value="edge-neural">Neuronal (Edge Neural · Recomendado)</option>
+                      <option value="browser">Sistema / Navegador (100% offline)</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1">
+                      Voz neuronal
+                    </label>
+                    <select
+                      value={voicePrefs.neuralVoice}
+                      onChange={(e) => updateVoice({ neuralVoice: e.target.value })}
+                      disabled={voicePrefs.ttsEngine !== "edge-neural"}
+                      className="w-full px-3 py-2 rounded-lg bg-[#151a25] border border-[#252e40] text-xs text-white disabled:opacity-50"
+                    >
+                      {neuralVoices.map((v) => (
+                        <option key={v.id} value={v.id}>
+                          {v.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <label className="p-3 rounded-xl bg-[#151a25] border border-[#252e40] flex items-center justify-between gap-3 cursor-pointer">
+                  <div className="flex items-center gap-2.5">
+                    <Sparkles className="w-4 h-4 text-[#ff8c1a] shrink-0" />
+                    <div>
+                      <div className="text-xs font-semibold text-white">
+                        Filtro vocal Aperture / GLaDOS
+                      </div>
+                      <div className="text-[11px] text-slate-400">
+                        Aplica resonancia metálica y ecualización de megafonía en tiempo real vía Web Audio
+                      </div>
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={voicePrefs.gladosEffect}
+                    onChange={(e) => updateVoice({ gladosEffect: e.target.checked })}
+                    className="accent-[#ff8c1a] w-4 h-4"
+                  />
+                </label>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
+                  <div>
+                    <div className="flex justify-between text-xs text-slate-300 mb-1">
+                      <span>Velocidad</span>
+                      <span className="font-mono text-slate-400">{voicePrefs.rate.toFixed(2)}x</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.65}
+                      max={1.5}
+                      step={0.05}
+                      value={voicePrefs.rate}
+                      onChange={(e) => updateVoice({ rate: Number(e.target.value) })}
+                      className="w-full accent-[#ff8c1a]"
+                    />
+                  </div>
+                  <div>
+                    <div className="flex justify-between text-xs text-slate-300 mb-1">
+                      <span>Tono (Pitch)</span>
+                      <span className="font-mono text-slate-400">{voicePrefs.pitch.toFixed(2)}</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.6}
+                      max={1.4}
+                      step={0.02}
+                      value={voicePrefs.pitch}
+                      onChange={(e) => updateVoice({ pitch: Number(e.target.value) })}
+                      className="w-full accent-[#00c8ff]"
+                    />
+                  </div>
+                </div>
+              </section>
+
+              <section className="p-5 rounded-2xl bg-[#11151e] border border-[#252e40] space-y-3">
+                <div className="flex items-center justify-between gap-4">
+                  <div>
+                    <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+                      <Mic className="w-4 h-4 text-[#00c8ff]" />
+                      Reconocimiento de Voz Local (Whisper ONNX)
+                    </h3>
+                    <p className="text-xs text-slate-400 mt-1">
+                      Usado por el Overlay HUD y por las notas de voz de Telegram y WhatsApp 100% en local.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={warmingWhisper || whisperStatus?.ready}
+                    onClick={() => void handleWarmupWhisper()}
+                    className="px-3 py-1.5 rounded-lg bg-[#171c28] hover:bg-[#1f2738] border border-[#252e40] text-xs text-slate-200 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    {warmingWhisper && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    {whisperStatus?.ready ? "Modelo listo" : "Precargar modelo"}
+                  </button>
+                </div>
+
+                {whisperStatus && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                    <div className="p-3 rounded-xl bg-[#151a25] border border-[#252e40]">
+                      <div className="text-[11px] text-slate-500">Modelo</div>
+                      <div className="font-mono text-slate-200 mt-0.5 truncate">
+                        {whisperStatus.model}
+                      </div>
+                    </div>
+                    <div className="p-3 rounded-xl bg-[#151a25] border border-[#252e40]">
+                      <div className="text-[11px] text-slate-500">Estado</div>
+                      <div
+                        className={`font-semibold mt-0.5 ${
+                          whisperStatus.ready ? "text-emerald-400" : "text-amber-300"
+                        }`}
+                      >
+                        {whisperStatus.ready
+                          ? "Cargado en memoria"
+                          : whisperStatus.loading
+                            ? "Cargando…"
+                            : "Bajo demanda (se carga al primer audio)"}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </section>
+            </>
+          )}
+
+          {/* SECTION: SYSTEM */}
+          {section === "system" && (
+            <section className="p-5 rounded-2xl bg-[#11151e] border border-[#252e40] space-y-4">
+              <div>
+                <h2 className="text-base font-semibold text-white flex items-center gap-2">
+                  <Database className="w-4 h-4 text-[#00c8ff]" />
+                  Estado del Núcleo GLaDOS
+                </h2>
+                <p className="text-xs text-slate-400 mt-1">
+                  Información técnica del daemon local y recursos activos.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <div className="p-3.5 rounded-xl bg-[#151a25] border border-[#252e40]">
+                  <div className="text-[11px] text-slate-500">Daemon</div>
+                  <div
+                    className={`text-sm font-semibold mt-0.5 ${
+                      wsConnected ? "text-emerald-400" : "text-red-400"
+                    }`}
+                  >
+                    {wsConnected ? "Online" : "Desconectado"}
+                  </div>
+                </div>
+                <div className="p-3.5 rounded-xl bg-[#151a25] border border-[#252e40]">
+                  <div className="text-[11px] text-slate-500">Puerto local</div>
+                  <div className="text-sm font-mono text-white mt-0.5">:{config.port}</div>
+                </div>
+                <div className="p-3.5 rounded-xl bg-[#151a25] border border-[#252e40]">
+                  <div className="text-[11px] text-slate-500">Agentes</div>
+                  <div className="text-sm font-semibold text-white mt-0.5">{agentCount}</div>
+                </div>
+                <div className="p-3.5 rounded-xl bg-[#151a25] border border-[#252e40]">
+                  <div className="text-[11px] text-slate-500">Herramientas</div>
+                  <div className="text-sm font-semibold text-white mt-0.5">{toolCount}</div>
+                </div>
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-[#151a25] border border-[#252e40] space-y-1.5 text-xs">
+                <div className="flex justify-between gap-4">
+                  <span className="text-slate-400">Modelo por defecto</span>
+                  <span className="font-mono text-slate-200">{config.defaultModel}</span>
+                </div>
+                <div className="flex justify-between gap-4">
+                  <span className="text-slate-400">Vault activo</span>
+                  <span className="font-mono text-slate-200 truncate">{config.vaultPath}</span>
+                </div>
+                <div className="flex justify-between gap-4">
+                  <span className="text-slate-400">Workspace activo</span>
+                  <span className="font-mono text-slate-200 truncate">{config.workspacePath}</span>
+                </div>
+                {winStatus?.iconPath && (
+                  <div className="flex justify-between gap-4">
+                    <span className="text-slate-400">Icono Windows</span>
+                    <span className="font-mono text-slate-200 truncate">{winStatus.iconPath}</span>
+                  </div>
+                )}
+              </div>
+            </section>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+

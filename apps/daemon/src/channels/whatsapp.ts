@@ -513,7 +513,12 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
 
   async sendAudio(targetId: string, mp3Buffer: Buffer): Promise<void> {
     if (!this.sock || this.state.state !== "connected") return;
-    const jid = normalizeWhatsAppJid(targetId || sockUserJid(this.sock.user?.id));
+    const trimmed = targetId.trim();
+    const rawTarget =
+      !trimmed || trimmed.toLowerCase() === "self"
+        ? sockUserJid(this.sock.user?.id)
+        : trimmed;
+    const jid = normalizeWhatsAppJid(rawTarget);
     if (!jid) return;
     const sent = await this.sock.sendMessage(jid, {
       audio: mp3Buffer,

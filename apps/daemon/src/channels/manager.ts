@@ -350,6 +350,89 @@ export class ChannelManager {
   }
 
   /**
+   * Sends a message (and optional Neural TTS audio clip) on behalf of the `channel_send` tool.
+   * Requires the target channel adapter to be connected.
+   */
+  async sendMessageFromTool(params: {
+    channelId: ChannelId;
+    targetId?: string;
+    text: string;
+    asVoice?: boolean;
+  }): Promise<{
+    sent: boolean;
+    channelId: ChannelId;
+    target: string;
+    voiceSent: boolean;
+    preview: string;
+  }> {
+    const { channelId, text, asVoice } = params;
+    const cleanText = text.trim();
+    if (!cleanText) {
+      throw new Error("El texto del mensaje no puede estar vacío.");
+    }
+
+    const cfg = this.getConfig(channelId);
+    const adapter = this.adapters.get(channelId);
+    if (!adapter) {
+      throw new Error(`Canal desconocido: ${channelId}`);
+    }
+
+    const snap = adapter.getSnapshot();
+    if (snap.state !== "connected") {
+      throw new Error(
+        `El canal ${CHANNEL_LABELS[channelId]} no está conectado (estado actual: ${snap.state}). Pide al usuario que lo conecte en Canales.`
+      );
+    }
+
+    const explicit = params.targetId?.trim() ?? "";
+    const resolvedTarget =
+      channelId === "whatsapp" && cfg.whatsappMode === "baileys" && (!explicit || explicit === "self")
+        ? "self"
+        : (explicit || cfg.defaultNotifyTarget.trim() || cfg.allowedPeers[0] || "").trim();
+
+    if (
+      !resolvedTarget &&
+      channelId !== "teams" &&
+      !(channelId === "whatsapp" && cfg.whatsappMode === "baileys")
+    ) {
+      throw new Error(
+        `Falta el destinatario (targetId) para ${CHANNEL_LABELS[channelId]} y no hay un destino por defecto configurado.`
+      );
+    }
+
+    await adapter.sendMessage(resolvedTarget, cleanText);
+
+    let voiceSent = false;
+    if (asVoice && adapter.sendAudio && this.tts) {
+      try {
+        const mp3 = await this.tts.synthesize({ text: cleanText });
+        await adapter.sendAudio(resolvedTarget, mp3);
+        voiceSent = true;
+      } catch {
+        // Text message was already delivered; keep voiceSent=false
+      }
+    }
+
+    const preview = `${voiceSent ? "🔊 " : ""}${cleanText}`.slice(0, 140);
+    this.pushActivity({
+      channelId,
+      peerId: resolvedTarget || channelId,
+      peerName:
+        resolvedTarget === "self" ? "Yo (Auto-chat)" : resolvedTarget || CHANNEL_LABELS[channelId],
+      direction: "out",
+      preview,
+    });
+
+    return {
+      sent: true,
+      channelId,
+      target: resolvedTarget || channelId,
+      voiceSent,
+      preview,
+    };
+  }
+
+  /**
    * Forwards proactive Cron / routine notifications to all connected channels with `forwardCron: true`.
    */
   async broadcastProactive(jobName: string, summary: string): Promise<void> {
