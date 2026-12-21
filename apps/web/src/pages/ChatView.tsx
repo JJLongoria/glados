@@ -88,8 +88,11 @@ interface ChatViewProps {
   wsConnected: boolean;
   externalSelectSession?: { id: string; nonce: number } | null;
   externalNewSessionNonce?: number;
+  externalRefreshSessionsNonce?: number;
   externalNewProjectChat?: { project: ProjectDefinition; nonce: number } | null;
   externalInjectText?: { text: string; nonce: number } | null;
+  hideSessionsSidebar?: boolean;
+  onSessionsSync?: (sessions: ChatSession[], activeSessionId: string | null) => void;
   onCanvasOpenChange?: (open: boolean) => void;
 }
 
@@ -251,8 +254,11 @@ export function ChatView({
   wsConnected,
   externalSelectSession,
   externalNewSessionNonce,
+  externalRefreshSessionsNonce,
   externalNewProjectChat,
   externalInjectText,
+  hideSessionsSidebar = false,
+  onSessionsSync,
   onCanvasOpenChange,
 }: ChatViewProps) {
   const [sessions, setSessions] = useState<ChatSession[]>([]);
@@ -425,6 +431,13 @@ export function ChatView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [externalSelectSession]);
 
+  useEffect(() => {
+    if (externalRefreshSessionsNonce && externalRefreshSessionsNonce > 0) {
+      void loadSessions();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [externalRefreshSessionsNonce]);
+
   const activeProject = useMemo(
     () => projectScope ?? projects.find((p) => p.id === selectedProjectId) ?? null,
     [projectScope, projects, selectedProjectId]
@@ -491,16 +504,26 @@ export function ChatView({
   }, [projects]);
 
   useEffect(() => {
+    onSessionsSync?.(sessions, activeSessionId);
+  }, [sessions, activeSessionId, onSessionsSync]);
+
+  useEffect(() => {
     if (externalNewSessionNonce && externalNewSessionNonce > 0) {
       void api
         .createSession({
-          title: "Nueva prueba",
-          projectId: selectedProjectId || null,
+          title: projectScope
+            ? `${projectScope.name} · Hilo ${sessions.length + 1}`
+            : "Nueva prueba",
+          agentName: projectScope?.defaultAgent || selectedAgent,
+          modelOverride: (projectScope?.defaultModel || modelOverride) || undefined,
+          projectId: projectScope ? projectScope.id : selectedProjectId || null,
         })
         .then((created) => {
           setSessions((prev) => [created.session, ...prev]);
           setActiveSessionId(created.session.id);
           setMessages([]);
+          setCompactions([]);
+          setStreamError(null);
         });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1183,7 +1206,8 @@ export function ChatView({
 
   return (
     <div ref={chatRootRef} className="flex h-full min-h-0">
-      {/* Sessions Sidebar */}
+      {/* Sessions Sidebar (hidden when hosted inside VSCode-style Project Workspace Activity Bar) */}
+      {!hideSessionsSidebar && (
       <aside className={`${projectScope ? "w-52" : "w-60"} shrink-0 border-r border-[#252e40] bg-[#0e121a] flex flex-col`}>
         <div className="p-3 border-b border-[#252e40] space-y-2">
           <button
@@ -1312,6 +1336,7 @@ export function ChatView({
           })}
         </div>
       </aside>
+      )}
 
       {/* Main Chat Pane */}
       <div className="flex-1 flex flex-col min-w-0">

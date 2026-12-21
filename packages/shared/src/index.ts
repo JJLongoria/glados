@@ -825,18 +825,28 @@ export const ProjectFilePreviewSchema = z.object({
   truncated: z.boolean(),
   isBinary: z.boolean(),
   content: z.string(),
+  mtimeMs: z.number().optional(),
 });
 export type ProjectFilePreview = z.infer<typeof ProjectFilePreviewSchema>;
+
+export const ProjectGitChangeSchema = z.object({
+  status: z.string(),
+  path: z.string(),
+});
+export type ProjectGitChange = z.infer<typeof ProjectGitChangeSchema>;
 
 export const ProjectGitSummarySchema = z.object({
   isGitRepo: z.boolean(),
   branch: z.string().nullable(),
-  changes: z.array(
-    z.object({
-      status: z.string(),
-      path: z.string(),
-    })
-  ),
+  branches: z.array(z.string()).default([]),
+  remoteName: z.string().nullable().default(null),
+  remoteUrl: z.string().nullable().default(null),
+  upstream: z.string().nullable().default(null),
+  ahead: z.number().int().nonnegative().default(0),
+  behind: z.number().int().nonnegative().default(0),
+  changes: z.array(ProjectGitChangeSchema),
+  staged: z.array(ProjectGitChangeSchema).default([]),
+  unstaged: z.array(ProjectGitChangeSchema).default([]),
   commits: z.array(
     z.object({
       hash: z.string(),
@@ -847,6 +857,17 @@ export const ProjectGitSummarySchema = z.object({
   ),
 });
 export type ProjectGitSummary = z.infer<typeof ProjectGitSummarySchema>;
+
+export const ProjectGitDiffSchema = z.object({
+  path: z.string(),
+  staged: z.boolean(),
+  isUntracked: z.boolean(),
+  isBinary: z.boolean(),
+  diff: z.string(),
+  additions: z.number().int().nonnegative(),
+  deletions: z.number().int().nonnegative(),
+});
+export type ProjectGitDiff = z.infer<typeof ProjectGitDiffSchema>;
 
 export const FileCheckpointSchema = z.object({
   id: z.string(),

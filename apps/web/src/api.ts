@@ -36,6 +36,7 @@ import type {
   PrivacyTestResult,
   ProjectDefinition,
   ProjectFilePreview,
+  ProjectGitDiff,
   ProjectGitSummary,
   ProjectStandardsSnapshot,
   ProjectTreeEntry,
@@ -464,6 +465,43 @@ export const api = {
       `/api/projects/${encodeURIComponent(id)}/file?path=${encodeURIComponent(relPath)}`
     ),
 
+  writeProjectFile: (
+    id: string,
+    payload: { path: string; content: string; expectedMtimeMs?: number }
+  ) =>
+    requestJson<{ file: ProjectFilePreview }>(
+      `/api/projects/${encodeURIComponent(id)}/file`,
+      {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  createProjectEntry: (
+    id: string,
+    payload: { path: string; kind: "file" | "dir"; content?: string }
+  ) =>
+    requestJson<{
+      entry: { path: string; name: string; kind: "file" | "dir"; parentPath: string };
+    }>(`/api/projects/${encodeURIComponent(id)}/entry`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  renameProjectEntry: (id: string, payload: { fromPath: string; toPath: string }) =>
+    requestJson<{
+      entry: { fromPath: string; toPath: string; name: string; kind: "file" | "dir" };
+    }>(`/api/projects/${encodeURIComponent(id)}/entry`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+
+  deleteProjectEntry: (id: string, relPath: string) =>
+    requestJson<{ ok: boolean; deletedPath: string; kind: "file" | "dir" }>(
+      `/api/projects/${encodeURIComponent(id)}/entry?path=${encodeURIComponent(relPath)}`,
+      { method: "DELETE" }
+    ),
+
   getProjectInstructions: (id: string) =>
     requestJson<{ fileName: string; exists: boolean; content: string }>(
       `/api/projects/${encodeURIComponent(id)}/instructions`
@@ -481,6 +519,68 @@ export const api = {
   getProjectGit: (id: string) =>
     requestJson<{ git: ProjectGitSummary }>(
       `/api/projects/${encodeURIComponent(id)}/git`
+    ),
+
+  getProjectGitDiff: (id: string, relPath: string, staged = false) =>
+    requestJson<{ diff: ProjectGitDiff }>(
+      `/api/projects/${encodeURIComponent(id)}/git/diff?path=${encodeURIComponent(relPath)}&staged=${staged ? "1" : "0"}`
+    ),
+
+  stageProjectGitFile: (id: string, relPath: string, action: "stage" | "unstage") =>
+    requestJson<{ git: ProjectGitSummary }>(
+      `/api/projects/${encodeURIComponent(id)}/git/stage`,
+      {
+        method: "POST",
+        body: JSON.stringify({ path: relPath, action }),
+      }
+    ),
+
+  initProjectGit: (id: string, payload?: { defaultBranch?: string; remoteUrl?: string }) =>
+    requestJson<{ git: ProjectGitSummary; message: string }>(
+      `/api/projects/${encodeURIComponent(id)}/git/init`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload ?? {}),
+      }
+    ),
+
+  setProjectGitRemote: (id: string, payload: { url: string; name?: string }) =>
+    requestJson<{ git: ProjectGitSummary; remoteUrl: string }>(
+      `/api/projects/${encodeURIComponent(id)}/git/remote`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  commitProjectGit: (id: string, payload: { message: string; stageAll?: boolean }) =>
+    requestJson<{ git: ProjectGitSummary; output: string }>(
+      `/api/projects/${encodeURIComponent(id)}/git/commit`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  pushProjectGit: (id: string) =>
+    requestJson<{ git: ProjectGitSummary; output: string }>(
+      `/api/projects/${encodeURIComponent(id)}/git/push`,
+      { method: "POST" }
+    ),
+
+  pullProjectGit: (id: string) =>
+    requestJson<{ git: ProjectGitSummary; output: string }>(
+      `/api/projects/${encodeURIComponent(id)}/git/pull`,
+      { method: "POST" }
+    ),
+
+  checkoutProjectGitBranch: (id: string, payload: { name: string; create?: boolean }) =>
+    requestJson<{ git: ProjectGitSummary; branch: string }>(
+      `/api/projects/${encodeURIComponent(id)}/git/branch`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
     ),
 
   getWorkspaceStandards: (projectId?: string) =>

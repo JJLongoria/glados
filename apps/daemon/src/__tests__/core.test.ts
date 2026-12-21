@@ -2777,5 +2777,284 @@ process.stdin.on("end", () => {
     expect(permSave.status).toBe(200);
     expect(fs.existsSync(path.join(repoDir, ".glados", "settings.local.json"))).toBe(true);
   });
+
+  it("supports Phase 17 project file editing (with mtime conflict guard), Git Staged/Changes split, stage/unstage, and file diff", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const paths = resolveGladosPaths(tmpDir);
+    const secrets = new SecretsStore(paths.secretsFile);
+    const oauthManager = new OAuthManager(secrets);
+    const configStore = new ConfigStore(paths, secrets, oauthManager);
+    db = new GladosDatabase(paths.dbFile);
+    vault = new VaultService(configStore.get().vaultPath, db);
+    const registry = new AgentRegistry(paths.agentsDir, vault, configStore);
+    const hitl = new HitlGate();
+    const projectManager = new ProjectManager(paths.projectsFile, configStore);
+    const toolCatalog = new ToolCatalog(vault, registry, hitl);
+    const modelResolver = new ModelResolver(configStore, secrets, oauthManager);
+
+    const gitDir = path.join(tmpDir, "phase17-repo");
+    fs.mkdirSync(gitDir, { recursive: true });
+    execFileSync("git", ["init"], { cwd: gitDir, windowsHide: true });
+    execFileSync("git", ["config", "user.email", "glados@aperture.test"], { cwd: gitDir, windowsHide: true });
+    execFileSync("git", ["config", "user.name", "GLaDOS"], { cwd: gitDir, windowsHide: true });
+    fs.writeFileSync(path.join(gitDir, "index.ts"), "export const a = 1;\n", "utf8");
+    execFileSync("git", ["add", "index.ts"], { cwd: gitDir, windowsHide: true });
+    execFileSync("git", ["commit", "-m", "initial"], { cwd: gitDir, windowsHide: true });
+
+    const project = projectManager.create({ name: "Phase17Repo", rootPath: gitDir });
+    const app = createHonoApp({
+      configStore,
+      secrets,
+      oauthManager,
+      database: db,
+      vault,
+      modelResolver,
+      agentRegistry: registry,
+      projectManager,
+      toolCatalog,
+      hitlGate: hitl,
+    });
+
+    // 1. Read file with mtimeMs & save via PUT /api/projects/:id/file
+    const readRes = await app.request(`/api/projects/${project.id}/file?path=index.ts`);
+    expect(readRes.status).toBe(200);
+    const readJson = (await readRes.json()) as { file: { content: string; mtimeMs?: number } };
+    expect(readJson.file.mtimeMs).toBeTypeOf("number");
+
+    const saveRes = await app.request(`/api/projects/${project.id}/file`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        path: "index.ts",
+        content: "export const a = 2;\nexport const b = 3;\n",
+        expectedMtimeMs: readJson.file.mtimeMs,
+      }),
+    });
+    expect(saveRes.status).toBe(200);
+
+    // Stale expectedMtimeMs triggers 409 Conflict guard
+    const conflictRes = await app.request(`/api/projects/${project.id}/file`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        path: "index.ts",
+        content: "export const a = 999;\n",
+        expectedMtimeMs: (readJson.file.mtimeMs ?? 0) - 5000,
+      }),
+    });
+    expect(conflictRes.status).toBe(409);
+
+    // Create an untracked file as well
+    fs.writeFileSync(path.join(gitDir, "notes.md"), "# Notas\nHola\n", "utf8");
+
+    // 2. Git summary separates staged vs unstaged, and unstaged diff works for tracked & untracked
+    const git1 = (await (await app.request(`/api/projects/${project.id}/git`)).json()) as {
+      git: { staged: Array<{ path: string }>; unstaged: Array<{ path: string; status: string }> };
+    };
+    expect(git1.git.staged).toHaveLength(0);
+    expect(git1.git.unstaged.map((u) => u.path)).toContain("index.ts");
+    expect(git1.git.unstaged.map((u) => u.path)).toContain("notes.md");
+
+    const diffUnstaged = (await (
+      await app.request(`/api/projects/${project.id}/git/diff?path=index.ts&staged=0`)
+    ).json()) as { diff: { additions: number; deletions: number; diff: string } };
+    expect(diffUnstaged.diff.additions).toBe(2);
+    expect(diffUnstaged.diff.deletions).toBe(1);
+    expect(diffUnstaged.diff.diff).toContain("+export const a = 2;");
+
+    const diffUntracked = (await (
+      await app.request(`/api/projects/${project.id}/git/diff?path=notes.md&staged=0`)
+    ).json()) as { diff: { isUntracked: boolean; additions: number; diff: string } };
+    expect(diffUntracked.diff.isUntracked).toBe(true);
+    expect(diffUntracked.diff.additions).toBeGreaterThanOrEqual(2);
+
+    // 3. Stage index.ts -> moves to staged, diff staged=1 returns the patch; then unstage -> back to unstaged
+    const stageRes = await app.request(`/api/projects/${project.id}/git/stage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: "index.ts", action: "stage" }),
+    });
+    expect(stageRes.status).toBe(200);
+    const stageJson = (await stageRes.json()) as {
+      git: { staged: Array<{ path: string }>; unstaged: Array<{ path: string }> };
+    };
+    expect(stageJson.git.staged.map((s) => s.path)).toContain("index.ts");
+    expect(stageJson.git.unstaged.map((u) => u.path)).not.toContain("index.ts");
+
+    const diffStaged = (await (
+      await app.request(`/api/projects/${project.id}/git/diff?path=index.ts&staged=1`)
+    ).json()) as { diff: { staged: boolean; additions: number } };
+    expect(diffStaged.diff.staged).toBe(true);
+    expect(diffStaged.diff.additions).toBe(2);
+
+    const unstageRes = await app.request(`/api/projects/${project.id}/git/stage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: "index.ts", action: "unstage" }),
+    });
+    expect(unstageRes.status).toBe(200);
+    const unstageJson = (await unstageRes.json()) as {
+      git: { staged: Array<{ path: string }>; unstaged: Array<{ path: string }> };
+    };
+    expect(unstageJson.git.staged).toHaveLength(0);
+    expect(unstageJson.git.unstaged.map((u) => u.path)).toContain("index.ts");
+
+    // 4. Explorer CRUD: create dir & file, duplicate guard, rename, delete & .git safety
+    const createDirRes = await app.request(`/api/projects/${project.id}/entry`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: "src/utils", kind: "dir" }),
+    });
+    expect(createDirRes.status).toBe(201);
+    expect(fs.statSync(path.join(gitDir, "src", "utils")).isDirectory()).toBe(true);
+
+    const createFileRes = await app.request(`/api/projects/${project.id}/entry`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: "src/utils/math.ts", kind: "file", content: "export const n = 42;\n" }),
+    });
+    expect(createFileRes.status).toBe(201);
+    expect(fs.readFileSync(path.join(gitDir, "src", "utils", "math.ts"), "utf8")).toContain("42");
+
+    const dupFileRes = await app.request(`/api/projects/${project.id}/entry`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: "src/utils/math.ts", kind: "file" }),
+    });
+    expect(dupFileRes.status).toBe(409);
+
+    const renameRes = await app.request(`/api/projects/${project.id}/entry`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fromPath: "src/utils/math.ts", toPath: "src/utils/calc.ts" }),
+    });
+    expect(renameRes.status).toBe(200);
+    expect(fs.existsSync(path.join(gitDir, "src", "utils", "math.ts"))).toBe(false);
+    expect(fs.existsSync(path.join(gitDir, "src", "utils", "calc.ts"))).toBe(true);
+
+    const delFileRes = await app.request(
+      `/api/projects/${project.id}/entry?path=${encodeURIComponent("src/utils/calc.ts")}`,
+      { method: "DELETE" }
+    );
+    expect(delFileRes.status).toBe(200);
+    expect(fs.existsSync(path.join(gitDir, "src", "utils", "calc.ts"))).toBe(false);
+
+    const delDirRes = await app.request(
+      `/api/projects/${project.id}/entry?path=${encodeURIComponent("src")}`,
+      { method: "DELETE" }
+    );
+    expect(delDirRes.status).toBe(200);
+    expect(fs.existsSync(path.join(gitDir, "src"))).toBe(false);
+
+    // Must block deleting internal .git folder
+    const delGitRes = await app.request(`/api/projects/${project.id}/entry?path=.git`, {
+      method: "DELETE",
+    });
+    expect(delGitRes.status).toBe(400);
+    expect(fs.existsSync(path.join(gitDir, ".git"))).toBe(true);
+
+    // 5. Git Init, Remote Link (add + update), Commit & Push/Pull guards
+    const freshDir = path.join(tmpDir, "fresh-no-git");
+    fs.mkdirSync(freshDir, { recursive: true });
+    fs.writeFileSync(path.join(freshDir, "README.md"), "# Fresh Project\n", "utf8");
+
+    const freshProject = projectManager.create({ name: "FreshNoGit", rootPath: freshDir });
+    const gitBeforeInit = (await (await app.request(`/api/projects/${freshProject.id}/git`)).json()) as {
+      git: { isGitRepo: boolean };
+    };
+    expect(gitBeforeInit.git.isGitRepo).toBe(false);
+
+    // Init repo without remote first
+    const initRes = await app.request(`/api/projects/${freshProject.id}/git/init`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ defaultBranch: "main" }),
+    });
+    expect(initRes.status).toBe(201);
+    const initJson = (await initRes.json()) as {
+      git: { isGitRepo: boolean; remoteUrl: string | null; unstaged: Array<{ path: string }> };
+    };
+    expect(initJson.git.isGitRepo).toBe(true);
+    expect(initJson.git.remoteUrl).toBeNull();
+    expect(initJson.git.unstaged.map((u) => u.path)).toContain("README.md");
+
+    // Push & Pull without a remote return clear 400 guidance
+    const pushNoRemote = await app.request(`/api/projects/${freshProject.id}/git/push`, {
+      method: "POST",
+    });
+    expect(pushNoRemote.status).toBe(400);
+    const pullNoRemote = await app.request(`/api/projects/${freshProject.id}/git/pull`, {
+      method: "POST",
+    });
+    expect(pullNoRemote.status).toBe(400);
+
+    // Link remote via GitHub shorthand & then update it via set-url
+    const remoteAddRes = await app.request(`/api/projects/${freshProject.id}/git/remote`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: "aperture/glados-demo" }),
+    });
+    expect(remoteAddRes.status).toBe(200);
+    const remoteAddJson = (await remoteAddRes.json()) as {
+      remoteUrl: string;
+      git: { remoteName: string | null; remoteUrl: string | null };
+    };
+    expect(remoteAddJson.remoteUrl).toBe("https://github.com/aperture/glados-demo.git");
+    expect(remoteAddJson.git.remoteName).toBe("origin");
+    expect(remoteAddJson.git.remoteUrl).toBe("https://github.com/aperture/glados-demo.git");
+
+    const remoteUpdateRes = await app.request(`/api/projects/${freshProject.id}/git/remote`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: "https://gitlab.com/aperture/glados-demo.git" }),
+    });
+    expect(remoteUpdateRes.status).toBe(200);
+    const remoteUpdateJson = (await remoteUpdateRes.json()) as {
+      git: { remoteUrl: string | null };
+    };
+    expect(remoteUpdateJson.git.remoteUrl).toBe("https://gitlab.com/aperture/glados-demo.git");
+
+    // Configure local git identity for offline commit
+    execFileSync("git", ["config", "user.email", "test@aperture.local"], { cwd: freshDir, windowsHide: true });
+    execFileSync("git", ["config", "user.name", "GLaDOS Test"], { cwd: freshDir, windowsHide: true });
+
+    // Commit with stageAll=true
+    const commitRes = await app.request(`/api/projects/${freshProject.id}/git/commit`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: "feat: initial commit", stageAll: true }),
+    });
+    expect(commitRes.status).toBe(200);
+    const commitJson = (await commitRes.json()) as {
+      git: { changes: unknown[]; commits: Array<{ subject: string }> };
+    };
+    expect(commitJson.git.changes).toHaveLength(0);
+    expect(commitJson.git.commits[0]?.subject).toBe("feat: initial commit");
+
+    // Create a new branch and switch back to main
+    const createBranchRes = await app.request(`/api/projects/${freshProject.id}/git/branch`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "feature/ui", create: true }),
+    });
+    expect(createBranchRes.status).toBe(200);
+    const createBranchJson = (await createBranchRes.json()) as {
+      branch: string;
+      git: { branch: string | null; branches: string[] };
+    };
+    expect(createBranchJson.branch).toBe("feature/ui");
+    expect(createBranchJson.git.branch).toBe("feature/ui");
+    expect(createBranchJson.git.branches).toContain("feature/ui");
+    expect(createBranchJson.git.branches).toContain("main");
+
+    const switchMainRes = await app.request(`/api/projects/${freshProject.id}/git/branch`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "main", create: false }),
+    });
+    expect(switchMainRes.status).toBe(200);
+    const switchMainJson = (await switchMainRes.json()) as { git: { branch: string | null } };
+    expect(switchMainJson.git.branch).toBe("main");
+  });
 });
 

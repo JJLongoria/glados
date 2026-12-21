@@ -990,6 +990,96 @@ export function createHonoApp(deps: AppDependencies): Hono {
     return c.json({ file });
   });
 
+  app.put("/api/projects/:id/file", async (c) => {
+    if (!deps.projectManager) {
+      return c.json({ error: "Project manager not initialized" }, 503);
+    }
+    const id = c.req.param("id");
+    const body = z
+      .object({
+        path: z.string().min(1),
+        content: z.string(),
+        expectedMtimeMs: z.number().optional(),
+      })
+      .parse(await c.req.json());
+    try {
+      const file = deps.projectManager.writeProjectFile(
+        id,
+        body.path,
+        body.content,
+        body.expectedMtimeMs
+      );
+      return c.json({ file });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const status = msg.includes("cambió en disco") ? 409 : 400;
+      return c.json({ error: msg }, status);
+    }
+  });
+
+  app.post("/api/projects/:id/entry", async (c) => {
+    if (!deps.projectManager) {
+      return c.json({ error: "Project manager not initialized" }, 503);
+    }
+    const id = c.req.param("id");
+    const body = z
+      .object({
+        path: z.string().min(1),
+        kind: z.enum(["file", "dir"]),
+        content: z.string().optional(),
+      })
+      .parse(await c.req.json());
+    try {
+      const entry = deps.projectManager.createProjectEntry(
+        id,
+        body.path,
+        body.kind,
+        body.content
+      );
+      return c.json({ entry }, 201);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const status = msg.includes("Ya existe") ? 409 : 400;
+      return c.json({ error: msg }, status);
+    }
+  });
+
+  app.patch("/api/projects/:id/entry", async (c) => {
+    if (!deps.projectManager) {
+      return c.json({ error: "Project manager not initialized" }, 503);
+    }
+    const id = c.req.param("id");
+    const body = z
+      .object({
+        fromPath: z.string().min(1),
+        toPath: z.string().min(1),
+      })
+      .parse(await c.req.json());
+    try {
+      const entry = deps.projectManager.renameProjectEntry(id, body.fromPath, body.toPath);
+      return c.json({ entry });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const status = msg.includes("Ya existe") ? 409 : 400;
+      return c.json({ error: msg }, status);
+    }
+  });
+
+  app.delete("/api/projects/:id/entry", (c) => {
+    if (!deps.projectManager) {
+      return c.json({ error: "Project manager not initialized" }, 503);
+    }
+    const id = c.req.param("id");
+    const relPath = c.req.query("path");
+    if (!relPath) return c.json({ error: "Missing ?path= query param" }, 400);
+    try {
+      const result = deps.projectManager.deleteProjectEntry(id, relPath);
+      return c.json({ ok: true, ...result });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+
   app.get("/api/projects/:id/instructions", (c) => {
     if (!deps.projectManager) {
       return c.json({ error: "Project manager not initialized" }, 503);
@@ -1020,6 +1110,139 @@ export function createHonoApp(deps: AppDependencies): Hono {
     const id = c.req.param("id");
     const git = await deps.projectManager.getGitSummary(id);
     return c.json({ git });
+  });
+
+  app.get("/api/projects/:id/git/diff", async (c) => {
+    if (!deps.projectManager) {
+      return c.json({ error: "Project manager not initialized" }, 503);
+    }
+    const id = c.req.param("id");
+    const relPath = c.req.query("path");
+    if (!relPath) return c.json({ error: "Missing ?path= query param" }, 400);
+    const staged = c.req.query("staged") === "1" || c.req.query("staged") === "true";
+    const diff = await deps.projectManager.getFileGitDiff(id, relPath, staged);
+    return c.json({ diff });
+  });
+
+  app.post("/api/projects/:id/git/stage", async (c) => {
+    if (!deps.projectManager) {
+      return c.json({ error: "Project manager not initialized" }, 503);
+    }
+    const id = c.req.param("id");
+    const body = z
+      .object({
+        path: z.string().min(1),
+        action: z.enum(["stage", "unstage"]),
+      })
+      .parse(await c.req.json());
+    const git = await deps.projectManager.stageGitFile(id, body.path, body.action);
+    return c.json({ git });
+  });
+
+  app.post("/api/projects/:id/git/init", async (c) => {
+    if (!deps.projectManager) {
+      return c.json({ error: "Project manager not initialized" }, 503);
+    }
+    const id = c.req.param("id");
+    const body = z
+      .object({
+        defaultBranch: z.string().optional(),
+        remoteUrl: z.string().optional(),
+      })
+      .parse(await c.req.json().catch(() => ({})));
+    try {
+      const result = await deps.projectManager.initGitRepo(id, body);
+      return c.json(result, 201);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+
+  app.post("/api/projects/:id/git/remote", async (c) => {
+    if (!deps.projectManager) {
+      return c.json({ error: "Project manager not initialized" }, 503);
+    }
+    const id = c.req.param("id");
+    const body = z
+      .object({
+        url: z.string().min(1),
+        name: z.string().optional(),
+      })
+      .parse(await c.req.json());
+    try {
+      const result = await deps.projectManager.setGitRemote(id, body.url, body.name);
+      return c.json(result);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+
+  app.post("/api/projects/:id/git/commit", async (c) => {
+    if (!deps.projectManager) {
+      return c.json({ error: "Project manager not initialized" }, 503);
+    }
+    const id = c.req.param("id");
+    const body = z
+      .object({
+        message: z.string().min(1),
+        stageAll: z.boolean().optional(),
+      })
+      .parse(await c.req.json());
+    try {
+      const result = await deps.projectManager.commitGit(id, body.message, Boolean(body.stageAll));
+      return c.json(result);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+
+  app.post("/api/projects/:id/git/push", async (c) => {
+    if (!deps.projectManager) {
+      return c.json({ error: "Project manager not initialized" }, 503);
+    }
+    const id = c.req.param("id");
+    try {
+      const result = await deps.projectManager.pushGit(id);
+      return c.json(result);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+
+  app.post("/api/projects/:id/git/pull", async (c) => {
+    if (!deps.projectManager) {
+      return c.json({ error: "Project manager not initialized" }, 503);
+    }
+    const id = c.req.param("id");
+    try {
+      const result = await deps.projectManager.pullGit(id);
+      return c.json(result);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+
+  app.post("/api/projects/:id/git/branch", async (c) => {
+    if (!deps.projectManager) {
+      return c.json({ error: "Project manager not initialized" }, 503);
+    }
+    const id = c.req.param("id");
+    const body = z
+      .object({
+        name: z.string().min(1),
+        create: z.boolean().optional(),
+      })
+      .parse(await c.req.json());
+    try {
+      const result = await deps.projectManager.checkoutGitBranch(
+        id,
+        body.name,
+        Boolean(body.create)
+      );
+      return c.json(result);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
   });
 
   // --------------------------------------------------------------------------

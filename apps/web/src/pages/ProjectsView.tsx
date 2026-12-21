@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowDownToLine,
   ArrowLeft,
   ArrowRight,
+  ArrowUpFromLine,
   AtSign,
   Bot,
   Check,
@@ -13,13 +15,18 @@ import {
   Eye,
   File,
   FileCode2,
+  FilePlus,
   Folder,
   FolderKanban,
   FolderOpen,
+  FolderPlus,
   GitBranch,
   GitCommitHorizontal,
+  GitCompareArrows,
+  Link2,
   Loader2,
   MessageSquare,
+  Minus,
   PanelLeftClose,
   PanelLeftOpen,
   Pencil,
@@ -29,6 +36,7 @@ import {
   Search,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Terminal,
   Trash2,
   Webhook,
@@ -40,6 +48,7 @@ import type {
   GladosConfig,
   ProjectDefinition,
   ProjectFilePreview,
+  ProjectGitDiff,
   ProjectGitSummary,
   ProjectStandardsSnapshot,
   ProjectTreeEntry,
@@ -50,6 +59,8 @@ import type {
 import { api } from "../api.js";
 import { ChatView } from "./ChatView.js";
 import { RichMarkdown } from "../components/RichMarkdown.js";
+import { CodeFileEditor } from "../components/CodeFileEditor.js";
+import { GitDiffViewer } from "../components/GitDiffViewer.js";
 
 interface ProjectsViewProps {
   config: GladosConfig;
@@ -144,17 +155,58 @@ export function ProjectsView({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  // Active Project Workspace Explorer state
+  // Active Project Workspace Explorer state (VSCode-style Activity Bar + single drawer)
   const [explorerOpen, setExplorerOpen] = useState(true);
-  const [explorerTab, setExplorerTab] = useState<"files" | "instructions" | "git" | "standards">("files");
+  const [explorerTab, setExplorerTab] = useState<
+    "threads" | "files" | "instructions" | "git" | "standards"
+  >("files");
+  const [projectSessions, setProjectSessions] = useState<ChatSession[]>([]);
+  const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
+  const [selectThreadReq, setSelectThreadReq] = useState<{ id: string; nonce: number } | null>(null);
+  const [newThreadNonce, setNewThreadNonce] = useState(0);
+  const [refreshThreadsNonce, setRefreshThreadsNonce] = useState(0);
+  const [renamingThreadId, setRenamingThreadId] = useState<string | null>(null);
+  const [renameThreadDraft, setRenameThreadDraft] = useState("");
+
   const [treeCache, setTreeCache] = useState<Record<string, ProjectTreeEntry[]>>({});
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
   const [loadingDirs, setLoadingDirs] = useState<Record<string, boolean>>({});
   const [fileFilter, setFileFilter] = useState("");
   const [previewFile, setPreviewFile] = useState<ProjectFilePreview | null>(null);
-  const [previewAsMarkdown, setPreviewAsMarkdown] = useState(true);
+  const [fileDraft, setFileDraft] = useState("");
+  const [savingFile, setSavingFile] = useState(false);
+  const [fileSaveMsg, setFileSaveMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [previewAsMarkdown, setPreviewAsMarkdown] = useState(false);
   const [loadingFile, setLoadingFile] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
+
+  // Explorer file/folder CRUD state (create, rename, delete)
+  const [creatingEntry, setCreatingEntry] = useState<{
+    parentPath: string;
+    kind: "file" | "dir";
+  } | null>(null);
+  const [createEntryName, setCreateEntryName] = useState("");
+  const [renamingEntryPath, setRenamingEntryPath] = useState<string | null>(null);
+  const [renameEntryDraft, setRenameEntryDraft] = useState("");
+  const [confirmDeletePath, setConfirmDeletePath] = useState<string | null>(null);
+  const [fsBusy, setFsBusy] = useState(false);
+  const [fsError, setFsError] = useState<string | null>(null);
+
+  // Right-hand Git Diff & Resizable Drawer state
+  const [activeDiff, setActiveDiff] = useState<ProjectGitDiff | null>(null);
+  const [loadingDiff, setLoadingDiff] = useState(false);
+  const [stagingBusy, setStagingBusy] = useState(false);
+  const [drawerWidthPx, setDrawerWidthPx] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem("glados.projectDrawerWidthPx"));
+      if (Number.isFinite(saved) && saved >= 360 && saved <= 1200) return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return 540;
+  });
+  const [isResizingDrawer, setIsResizingDrawer] = useState(false);
+  const workspaceBodyRef = useRef<HTMLDivElement>(null);
 
   // Instructions (GLADOS.md / CLAUDE.md) editor state
   const [instrFileName, setInstrFileName] = useState("GLADOS.md");
@@ -167,6 +219,16 @@ export function ProjectsView({
   // Git panel state
   const [gitSummary, setGitSummary] = useState<ProjectGitSummary | null>(null);
   const [gitLoading, setGitLoading] = useState(false);
+  const [commitMsg, setCommitMsg] = useState("");
+  const [gitBusy, setGitBusy] = useState<
+    "init" | "remote" | "commit" | "push" | "pull" | "branch" | null
+  >(null);
+  const [gitActionMsg, setGitActionMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [initRemoteUrl, setInitRemoteUrl] = useState("");
+  const [editingRemote, setEditingRemote] = useState(false);
+  const [remoteUrlDraft, setRemoteUrlDraft] = useState("");
+  const [creatingBranch, setCreatingBranch] = useState(false);
+  const [newBranchDraft, setNewBranchDraft] = useState("");
 
   // Phase 16: Open Agentic Standards panel state
   const [standards, setStandards] = useState<ProjectStandardsSnapshot | null>(null);
@@ -350,14 +412,83 @@ export function ProjectsView({
     setTreeCache({});
     setExpandedDirs({});
     setPreviewFile(null);
+    setFileDraft("");
+    setFileSaveMsg(null);
+    setActiveDiff(null);
     setFileFilter("");
     setInstrSavedMsg(null);
     setStandardsMsg(null);
+    setRenamingThreadId(null);
+    setCreatingEntry(null);
+    setCreateEntryName("");
+    setRenamingEntryPath(null);
+    setConfirmDeletePath(null);
+    setFsError(null);
+    setCommitMsg("");
+    setGitActionMsg(null);
+    setInitRemoteUrl("");
+    setEditingRemote(false);
+    setRemoteUrlDraft("");
+    setCreatingBranch(false);
+    setNewBranchDraft("");
     void loadDir(activeProject.id, "");
     void loadInstructions(activeProject.id);
     void loadGit(activeProject.id);
     void loadStandards(activeProject.id);
   }, [activeProject?.id, loadDir, loadInstructions, loadGit, loadStandards]);
+
+  // Interactive drag-resize handler for the right-hand File Editor / Git Diff drawer
+  useEffect(() => {
+    if (!isResizingDrawer) return;
+    const onMove = (e: MouseEvent) => {
+      const root = workspaceBodyRef.current;
+      if (!root) return;
+      const rect = root.getBoundingClientRect();
+      const maxWidth = Math.max(420, Math.floor(rect.width * 0.72));
+      const next = Math.max(360, Math.min(maxWidth, Math.round(rect.right - e.clientX)));
+      setDrawerWidthPx(next);
+    };
+    const onUp = () => {
+      setIsResizingDrawer(false);
+      try {
+        localStorage.setItem("glados.projectDrawerWidthPx", String(drawerWidthPx));
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, [isResizingDrawer, drawerWidthPx]);
+
+  const handleSessionsSync = useCallback((list: ChatSession[], activeId: string | null) => {
+    setProjectSessions(list);
+    setActiveThreadId(activeId);
+  }, []);
+
+  const handleCommitRenameThread = async (sessionId: string) => {
+    const trimmed = renameThreadDraft.trim();
+    setRenamingThreadId(null);
+    if (!trimmed) return;
+    try {
+      await api.updateSession(sessionId, { title: trimmed });
+      setRefreshThreadsNonce((n) => n + 1);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleDeleteThread = async (sessionId: string) => {
+    try {
+      await api.deleteSession(sessionId);
+      setRefreshThreadsNonce((n) => n + 1);
+    } catch {
+      // ignore
+    }
+  };
 
   const toggleDir = async (dirPath: string) => {
     if (!activeProject) return;
@@ -368,17 +499,404 @@ export function ProjectsView({
     }
   };
 
+  const getParentDir = (relPath: string): string => {
+    const clean = relPath.replace(/\\/g, "/").replace(/\/+$/, "");
+    const idx = clean.lastIndexOf("/");
+    return idx === -1 ? "" : clean.slice(0, idx);
+  };
+
+  const startCreateEntry = async (parentPath: string, kind: "file" | "dir") => {
+    if (!activeProject) return;
+    setFsError(null);
+    setRenamingEntryPath(null);
+    setConfirmDeletePath(null);
+    if (parentPath) {
+      setExpandedDirs((prev) => ({ ...prev, [parentPath]: true }));
+      if (!treeCache[parentPath]) {
+        await loadDir(activeProject.id, parentPath);
+      }
+    }
+    setCreatingEntry({ parentPath, kind });
+    setCreateEntryName("");
+  };
+
+  const handleCommitCreateEntry = async () => {
+    if (!activeProject || !creatingEntry || fsBusy) return;
+    const rawName = createEntryName.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    if (!rawName) {
+      setCreatingEntry(null);
+      return;
+    }
+    const targetPath = creatingEntry.parentPath
+      ? `${creatingEntry.parentPath}/${rawName}`
+      : rawName;
+    const kind = creatingEntry.kind;
+    const parentPath = creatingEntry.parentPath;
+
+    setFsBusy(true);
+    setFsError(null);
+    try {
+      const res = await api.createProjectEntry(activeProject.id, {
+        path: targetPath,
+        kind,
+      });
+      setCreatingEntry(null);
+      setCreateEntryName("");
+
+      // Refresh parent directory and any nested parent directories created along the way
+      const dirsToRefresh = new Set<string>([parentPath, res.entry.parentPath]);
+      for (const d of dirsToRefresh) {
+        await loadDir(activeProject.id, d);
+        if (d) {
+          setExpandedDirs((prev) => ({ ...prev, [d]: true }));
+        }
+      }
+      if (kind === "dir") {
+        setExpandedDirs((prev) => ({ ...prev, [res.entry.path]: true }));
+        await loadDir(activeProject.id, res.entry.path);
+      } else {
+        await handleOpenFile(res.entry.path);
+      }
+      void loadGit(activeProject.id);
+    } catch (err) {
+      setFsError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setFsBusy(false);
+    }
+  };
+
+  const handleCommitRenameEntry = async (entry: ProjectTreeEntry) => {
+    if (!activeProject || fsBusy) return;
+    const nextName = renameEntryDraft.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    setRenamingEntryPath(null);
+    if (!nextName || nextName === entry.name) return;
+
+    const parent = getParentDir(entry.path);
+    const toPath = parent ? `${parent}/${nextName}` : nextName;
+
+    setFsBusy(true);
+    setFsError(null);
+    try {
+      const res = await api.renameProjectEntry(activeProject.id, {
+        fromPath: entry.path,
+        toPath,
+      });
+      await loadDir(activeProject.id, parent);
+      if (entry.kind === "dir") {
+        // Clear stale cached entries under the renamed directory
+        setTreeCache((prev) => {
+          const next: Record<string, ProjectTreeEntry[]> = {};
+          for (const [k, v] of Object.entries(prev)) {
+            if (k !== entry.path && !k.startsWith(`${entry.path}/`)) {
+              next[k] = v;
+            }
+          }
+          return next;
+        });
+        if (previewFile && previewFile.path.startsWith(`${entry.path}/`)) {
+          const updatedOpenPath = `${res.entry.toPath}${previewFile.path.slice(entry.path.length)}`;
+          await handleOpenFile(updatedOpenPath);
+        }
+      } else if (previewFile?.path === entry.path) {
+        await handleOpenFile(res.entry.toPath);
+      }
+      void loadGit(activeProject.id);
+    } catch (err) {
+      setFsError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setFsBusy(false);
+    }
+  };
+
+  const handleConfirmDeleteEntry = async (entry: ProjectTreeEntry) => {
+    if (!activeProject || fsBusy) return;
+    setFsBusy(true);
+    setFsError(null);
+    try {
+      await api.deleteProjectEntry(activeProject.id, entry.path);
+      setConfirmDeletePath(null);
+      const parent = getParentDir(entry.path);
+      await loadDir(activeProject.id, parent);
+
+      if (entry.kind === "dir") {
+        setTreeCache((prev) => {
+          const next: Record<string, ProjectTreeEntry[]> = {};
+          for (const [k, v] of Object.entries(prev)) {
+            if (k !== entry.path && !k.startsWith(`${entry.path}/`)) {
+              next[k] = v;
+            }
+          }
+          return next;
+        });
+        if (previewFile && (previewFile.path === entry.path || previewFile.path.startsWith(`${entry.path}/`))) {
+          setPreviewFile(null);
+          setFileDraft("");
+        }
+        if (activeDiff && (activeDiff.path === entry.path || activeDiff.path.startsWith(`${entry.path}/`))) {
+          setActiveDiff(null);
+        }
+      } else {
+        if (previewFile?.path === entry.path) {
+          setPreviewFile(null);
+          setFileDraft("");
+        }
+        if (activeDiff?.path === entry.path) {
+          setActiveDiff(null);
+        }
+      }
+      void loadGit(activeProject.id);
+    } catch (err) {
+      setFsError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setFsBusy(false);
+    }
+  };
+
   const handleOpenFile = async (relPath: string) => {
     if (!activeProject) return;
     setLoadingFile(true);
+    setActiveDiff(null);
+    setFileSaveMsg(null);
     try {
       const res = await api.readProjectFile(activeProject.id, relPath);
       setPreviewFile(res.file);
-      setPreviewAsMarkdown(/\.(md|mdx|markdown)$/i.test(res.file.name));
+      setFileDraft(res.file.content);
+      setPreviewAsMarkdown(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setLoadingFile(false);
+    }
+  };
+
+  const handleSaveOpenFile = async () => {
+    if (!activeProject || !previewFile || previewFile.isBinary || previewFile.truncated || savingFile) {
+      return;
+    }
+    setSavingFile(true);
+    setFileSaveMsg(null);
+    try {
+      const res = await api.writeProjectFile(activeProject.id, {
+        path: previewFile.path,
+        content: fileDraft,
+        expectedMtimeMs: previewFile.mtimeMs,
+      });
+      setPreviewFile(res.file);
+      setFileDraft(res.file.content);
+      setFileSaveMsg({ ok: true, text: "Guardado" });
+      setTimeout(() => setFileSaveMsg(null), 2200);
+      void loadGit(activeProject.id);
+    } catch (err) {
+      setFileSaveMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setSavingFile(false);
+    }
+  };
+
+  const handleOpenGitDiff = async (relPath: string, staged: boolean) => {
+    if (!activeProject) return;
+    setLoadingDiff(true);
+    setPreviewFile(null);
+    setFileSaveMsg(null);
+    try {
+      const res = await api.getProjectGitDiff(activeProject.id, relPath, staged);
+      setActiveDiff(res.diff);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingDiff(false);
+    }
+  };
+
+  const handleStageGitFile = async (relPath: string, action: "stage" | "unstage") => {
+    if (!activeProject || stagingBusy) return;
+    setStagingBusy(true);
+    try {
+      const res = await api.stageProjectGitFile(activeProject.id, relPath, action);
+      setGitSummary(res.git);
+      if (activeDiff && (relPath === "*" || activeDiff.path === relPath)) {
+        const nextStaged = action === "stage";
+        const diffRes = await api.getProjectGitDiff(activeProject.id, activeDiff.path, nextStaged);
+        setActiveDiff(diffRes.diff);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setStagingBusy(false);
+    }
+  };
+
+  const handleInitGit = async () => {
+    if (!activeProject || gitBusy) return;
+    setGitBusy("init");
+    setGitActionMsg(null);
+    try {
+      const res = await api.initProjectGit(activeProject.id, {
+        defaultBranch: "main",
+        remoteUrl: initRemoteUrl.trim() || undefined,
+      });
+      setGitSummary(res.git);
+      setInitRemoteUrl("");
+      setGitActionMsg({ ok: true, text: res.message });
+      await onRefreshProjects();
+    } catch (err) {
+      setGitActionMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setGitBusy(null);
+    }
+  };
+
+  const handleSaveGitRemote = async () => {
+    if (!activeProject || gitBusy || !remoteUrlDraft.trim()) return;
+    setGitBusy("remote");
+    setGitActionMsg(null);
+    try {
+      const res = await api.setProjectGitRemote(activeProject.id, {
+        url: remoteUrlDraft.trim(),
+      });
+      setGitSummary(res.git);
+      setEditingRemote(false);
+      setRemoteUrlDraft("");
+      setGitActionMsg({ ok: true, text: `Remoto vinculado: ${res.remoteUrl}` });
+    } catch (err) {
+      setGitActionMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setGitBusy(null);
+    }
+  };
+
+  const handleCommitGit = async (stageAll: boolean) => {
+    if (!activeProject || gitBusy || !commitMsg.trim()) return;
+    setGitBusy("commit");
+    setGitActionMsg(null);
+    try {
+      const res = await api.commitProjectGit(activeProject.id, {
+        message: commitMsg.trim(),
+        stageAll,
+      });
+      setGitSummary(res.git);
+      setCommitMsg("");
+      if (activeDiff && !res.git.changes.some((c) => c.path === activeDiff.path)) {
+        setActiveDiff(null);
+      }
+      setGitActionMsg({ ok: true, text: "Commit creado correctamente." });
+      await onRefreshProjects();
+    } catch (err) {
+      setGitActionMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setGitBusy(null);
+    }
+  };
+
+  const handlePushGit = async () => {
+    if (!activeProject || gitBusy) return;
+    setGitBusy("push");
+    setGitActionMsg(null);
+    try {
+      const res = await api.pushProjectGit(activeProject.id);
+      setGitSummary(res.git);
+      setGitActionMsg({
+        ok: true,
+        text: res.git.upstream ? `Cambios subidos a ${res.git.upstream}.` : "Push completado.",
+      });
+    } catch (err) {
+      setGitActionMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setGitBusy(null);
+    }
+  };
+
+  const handlePullGit = async () => {
+    if (!activeProject || gitBusy) return;
+    if (!gitSummary?.remoteUrl) {
+      setRemoteUrlDraft("");
+      setEditingRemote(true);
+      setGitActionMsg({
+        ok: false,
+        text: "Vincula primero la URL del repositorio remoto (ej. GitHub) para poder hacer pull.",
+      });
+      return;
+    }
+    setGitBusy("pull");
+    setGitActionMsg(null);
+    try {
+      const res = await api.pullProjectGit(activeProject.id);
+      setGitSummary(res.git);
+      setGitActionMsg({ ok: true, text: "Cambios descargados del remoto." });
+      void loadDir(activeProject.id, "");
+      if (previewFile) {
+        void handleOpenFile(previewFile.path);
+      }
+    } catch (err) {
+      setGitActionMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setGitBusy(null);
+    }
+  };
+
+  const handlePushGitOrPromptRemote = async () => {
+    if (!activeProject || gitBusy) return;
+    if (!gitSummary?.remoteUrl) {
+      setRemoteUrlDraft("");
+      setEditingRemote(true);
+      setGitActionMsg({
+        ok: false,
+        text: "Vincula primero la URL del repositorio remoto (ej. GitHub) para subir o publicar esta rama.",
+      });
+      return;
+    }
+    await handlePushGit();
+  };
+
+  const handleCheckoutBranch = async (branchName: string, create = false) => {
+    if (!activeProject || gitBusy || !branchName.trim()) return;
+    setGitBusy("branch");
+    setGitActionMsg(null);
+    try {
+      const res = await api.checkoutProjectGitBranch(activeProject.id, {
+        name: branchName.trim(),
+        create,
+      });
+      setGitSummary(res.git);
+      setCreatingBranch(false);
+      setNewBranchDraft("");
+      setActiveDiff(null);
+      setGitActionMsg({
+        ok: true,
+        text: create
+          ? `Rama "${res.branch}" creada y activada.`
+          : `Cambiado a la rama "${res.branch}".`,
+      });
+      await onRefreshProjects();
+      void loadDir(activeProject.id, "");
+      if (previewFile) {
+        void handleOpenFile(previewFile.path);
+      }
+    } catch (err) {
+      setGitActionMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setGitBusy(null);
     }
   };
 
@@ -632,7 +1150,63 @@ export function ProjectsView({
         )
       : entries;
 
-    if (filtered.length === 0 && depth === 0) {
+    const showInlineCreate = creatingEntry !== null && creatingEntry.parentPath === dirPath;
+
+    const inlineCreateRow = showInlineCreate ? (
+      <div
+        key={`__create__${dirPath}`}
+        style={{ paddingLeft: `${8 + depth * 14}px` }}
+        className="flex items-center gap-1 pr-1.5 py-1 rounded-md bg-[#121a29] border border-[#00c8ff]/60"
+      >
+        {creatingEntry.kind === "dir" ? (
+          <FolderPlus className="w-3.5 h-3.5 text-[#ff8c1a] shrink-0" />
+        ) : (
+          <FilePlus className="w-3.5 h-3.5 text-[#00c8ff] shrink-0" />
+        )}
+        <input
+          type="text"
+          autoFocus
+          disabled={fsBusy}
+          value={createEntryName}
+          onChange={(e) => setCreateEntryName(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              void handleCommitCreateEntry();
+            } else if (e.key === "Escape") {
+              e.preventDefault();
+              setCreatingEntry(null);
+              setCreateEntryName("");
+            }
+          }}
+          placeholder={creatingEntry.kind === "dir" ? "nueva-carpeta" : "archivo.ts"}
+          className="flex-1 min-w-0 px-1 py-0.5 rounded bg-[#090b10] text-[11px] font-mono text-white placeholder-slate-500 focus:outline-none"
+        />
+        <button
+          type="button"
+          disabled={fsBusy}
+          onClick={() => void handleCommitCreateEntry()}
+          title="Crear (Enter)"
+          className="p-0.5 rounded text-emerald-300 hover:bg-emerald-950/60 cursor-pointer shrink-0"
+        >
+          <Check className="w-3 h-3" />
+        </button>
+        <button
+          type="button"
+          disabled={fsBusy}
+          onClick={() => {
+            setCreatingEntry(null);
+            setCreateEntryName("");
+          }}
+          title="Cancelar (Esc)"
+          className="p-0.5 rounded text-slate-400 hover:text-white cursor-pointer shrink-0"
+        >
+          <X className="w-3 h-3" />
+        </button>
+      </div>
+    ) : null;
+
+    if (filtered.length === 0 && depth === 0 && !showInlineCreate) {
       return (
         <div className="px-3 py-4 text-[11px] text-slate-500 text-center">
           {loadingDirs[""] ? "Leyendo estructura…" : "Carpeta vacía"}
@@ -640,72 +1214,171 @@ export function ProjectsView({
       );
     }
 
-    return filtered.map((entry) => {
-      const isDir = entry.kind === "dir";
-      const isOpen = Boolean(expandedDirs[entry.path]);
-      const isSelected = previewFile?.path === entry.path;
+    return (
+      <>
+        {inlineCreateRow}
+        {filtered.map((entry) => {
+          const isDir = entry.kind === "dir";
+          const isOpen = Boolean(expandedDirs[entry.path]);
+          const isSelected = previewFile?.path === entry.path;
+          const isRenaming = renamingEntryPath === entry.path;
+          const isConfirmingDelete = confirmDeletePath === entry.path;
 
-      return (
-        <div key={entry.path}>
-          <div
-            onClick={() => {
-              if (isDir) {
-                void toggleDir(entry.path);
-              } else {
-                void handleOpenFile(entry.path);
-              }
-            }}
-            style={{ paddingLeft: `${8 + depth * 14}px` }}
-            className={`group flex items-center justify-between gap-1.5 pr-2 py-1 rounded-md text-xs cursor-pointer transition ${
-              isSelected
-                ? "bg-[#1b2436] text-cyan-200 border border-cyan-700/50"
-                : "text-slate-300 hover:bg-[#151c29] border border-transparent"
-            }`}
-          >
-            <div className="flex items-center gap-1.5 min-w-0">
-              {isDir ? (
-                <>
-                  {loadingDirs[entry.path] ? (
-                    <Loader2 className="w-3 h-3 animate-spin text-slate-400 shrink-0" />
-                  ) : isOpen ? (
-                    <ChevronDown className="w-3 h-3 text-slate-400 shrink-0" />
-                  ) : (
-                    <ChevronRight className="w-3 h-3 text-slate-400 shrink-0" />
-                  )}
-                  {isOpen ? (
-                    <FolderOpen className="w-3.5 h-3.5 text-[#ff8c1a] shrink-0" />
-                  ) : (
-                    <Folder className="w-3.5 h-3.5 text-amber-400/80 shrink-0" />
-                  )}
-                </>
-              ) : (
-                <>
-                  <span className="w-3 shrink-0" />
-                  <File className="w-3.5 h-3.5 text-cyan-400/80 shrink-0" />
-                </>
-              )}
-              <span className="truncate font-mono text-[11px]">{entry.name}</span>
-            </div>
-
-            {!isDir && (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  injectIntoChat(`@${entry.path}`);
+          return (
+            <div key={entry.path}>
+              <div
+                onClick={() => {
+                  if (isRenaming || isConfirmingDelete) return;
+                  if (isDir) {
+                    void toggleDir(entry.path);
+                  } else {
+                    void handleOpenFile(entry.path);
+                  }
                 }}
-                title={`Citar @${entry.path} en el chat`}
-                className="opacity-0 group-hover:opacity-100 px-1 py-0.5 rounded bg-[#0c1018] hover:bg-[#ff8c1a] text-slate-400 hover:text-[#0b0d11] transition cursor-pointer shrink-0"
+                style={{ paddingLeft: `${8 + depth * 14}px` }}
+                className={`group flex items-center justify-between gap-1 pr-1.5 py-1 rounded-md text-xs cursor-pointer transition ${
+                  isSelected
+                    ? "bg-[#1b2436] text-cyan-200 border border-cyan-700/50"
+                    : "text-slate-300 hover:bg-[#151c29] border border-transparent"
+                }`}
               >
-                <AtSign className="w-3 h-3" />
-              </button>
-            )}
-          </div>
+                <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                  {isDir ? (
+                    <>
+                      {loadingDirs[entry.path] ? (
+                        <Loader2 className="w-3 h-3 animate-spin text-slate-400 shrink-0" />
+                      ) : isOpen ? (
+                        <ChevronDown className="w-3 h-3 text-slate-400 shrink-0" />
+                      ) : (
+                        <ChevronRight className="w-3 h-3 text-slate-400 shrink-0" />
+                      )}
+                      {isOpen ? (
+                        <FolderOpen className="w-3.5 h-3.5 text-[#ff8c1a] shrink-0" />
+                      ) : (
+                        <Folder className="w-3.5 h-3.5 text-amber-400/80 shrink-0" />
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <span className="w-3 shrink-0" />
+                      <File className="w-3.5 h-3.5 text-cyan-400/80 shrink-0" />
+                    </>
+                  )}
+                  {isRenaming ? (
+                    <input
+                      type="text"
+                      autoFocus
+                      value={renameEntryDraft}
+                      onClick={(e) => e.stopPropagation()}
+                      onChange={(e) => setRenameEntryDraft(e.target.value)}
+                      onBlur={() => void handleCommitRenameEntry(entry)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void handleCommitRenameEntry(entry);
+                        } else if (e.key === "Escape") {
+                          e.preventDefault();
+                          setRenamingEntryPath(null);
+                        }
+                      }}
+                      className="flex-1 min-w-0 px-1 py-0.5 rounded bg-[#090b10] border border-[#00c8ff] font-mono text-[11px] text-white focus:outline-none"
+                    />
+                  ) : (
+                    <span className="truncate font-mono text-[11px]">{entry.name}</span>
+                  )}
+                </div>
 
-          {isDir && isOpen && renderTreeEntries(entry.path, depth + 1)}
-        </div>
-      );
-    });
+                {!isRenaming && isConfirmingDelete ? (
+                  <div
+                    className="flex items-center gap-1 shrink-0"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <button
+                      type="button"
+                      disabled={fsBusy}
+                      onClick={() => void handleConfirmDeleteEntry(entry)}
+                      className="px-1.5 py-0.5 rounded bg-red-600/85 hover:bg-red-500 text-white text-[10px] font-medium cursor-pointer"
+                    >
+                      Eliminar
+                    </button>
+                    <button
+                      type="button"
+                      disabled={fsBusy}
+                      onClick={() => setConfirmDeletePath(null)}
+                      className="px-1 py-0.5 rounded bg-[#182030] hover:bg-[#222d42] text-slate-300 text-[10px] cursor-pointer"
+                    >
+                      No
+                    </button>
+                  </div>
+                ) : !isRenaming ? (
+                  <div
+                    className="opacity-0 group-hover:opacity-100 flex items-center gap-0.5 shrink-0 transition"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    {isDir ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => void startCreateEntry(entry.path, "file")}
+                          title={`Nuevo archivo en ${entry.path}`}
+                          className="p-0.5 rounded bg-[#0c1018] hover:bg-[#1e2c42] text-slate-400 hover:text-[#00c8ff] cursor-pointer"
+                        >
+                          <FilePlus className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void startCreateEntry(entry.path, "dir")}
+                          title={`Nueva carpeta en ${entry.path}`}
+                          className="p-0.5 rounded bg-[#0c1018] hover:bg-[#1e2c42] text-slate-400 hover:text-[#ff8c1a] cursor-pointer"
+                        >
+                          <FolderPlus className="w-3 h-3" />
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => injectIntoChat(`@${entry.path}`)}
+                        title={`Citar @${entry.path} en el chat`}
+                        className="p-0.5 rounded bg-[#0c1018] hover:bg-[#ff8c1a] text-slate-400 hover:text-[#0b0d11] cursor-pointer"
+                      >
+                        <AtSign className="w-3 h-3" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmDeletePath(null);
+                        setCreatingEntry(null);
+                        setRenamingEntryPath(entry.path);
+                        setRenameEntryDraft(entry.name);
+                      }}
+                      title={`Renombrar ${entry.name}`}
+                      className="p-0.5 rounded bg-[#0c1018] hover:bg-[#1e2c42] text-slate-400 hover:text-cyan-200 cursor-pointer"
+                    >
+                      <Pencil className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRenamingEntryPath(null);
+                        setCreatingEntry(null);
+                        setConfirmDeletePath(entry.path);
+                      }}
+                      title={`Eliminar ${entry.name}`}
+                      className="p-0.5 rounded bg-[#0c1018] hover:bg-red-950/80 text-slate-400 hover:text-red-300 cursor-pointer"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+
+              {isDir && isOpen && renderTreeEntries(entry.path, depth + 1)}
+            </div>
+          );
+        })}
+      </>
+    );
   };
 
   // ============================================================================
@@ -1097,50 +1770,255 @@ export function ProjectsView({
           </div>
         </div>
 
-        {/* Workspace Split Body: Project Explorer | Scoped Chat (with Threads) | Optional File Viewer */}
-        <div className="flex-1 flex min-h-0 overflow-hidden">
-          {/* Left Project Explorer Rail */}
-          {explorerOpen && (
-            <aside className="w-72 shrink-0 border-r border-[#252e40] bg-[#0c1017] flex flex-col min-h-0">
-              {/* Explorer Mode Tabs */}
-              <div className="p-2 border-b border-[#252e40] grid grid-cols-4 gap-1 bg-[#0a0d14]">
-                {(
-                  [
-                    { id: "files", label: "Archivos", icon: Folder },
-                    { id: "instructions", label: "Contexto", icon: FileCode2 },
-                    { id: "git", label: "Git", icon: GitBranch },
-                    { id: "standards", label: "Estándar", icon: ShieldCheck },
-                  ] as const
-                ).map((t) => {
-                  const Icon = t.icon;
-                  const active = explorerTab === t.id;
-                  return (
-                    <button
-                      key={t.id}
-                      type="button"
-                      onClick={() => {
-                        setExplorerTab(t.id);
-                        if (t.id === "standards" && activeProject) {
-                          void loadStandards(activeProject.id);
-                        }
-                      }}
-                      className={`py-1.5 px-1.5 rounded-lg text-[10px] font-medium flex items-center justify-center gap-1 transition cursor-pointer ${
-                        active
-                          ? "bg-[#1a2232] text-[#ff8c1a] border border-[#ff8c1a]/40"
-                          : "text-slate-400 hover:text-slate-200 hover:bg-[#131823] border border-transparent"
+        {/* Workspace Split Body: VSCode Activity Bar + Single Sidebar | Scoped Chat | Resizable File Editor / Git Diff */}
+        <div ref={workspaceBodyRef} className="flex-1 flex min-h-0 overflow-hidden">
+          {/* VSCode-style Vertical Activity Bar */}
+          <nav
+            aria-label="Barra lateral del proyecto"
+            className="w-11 shrink-0 border-r border-[#1f2738] bg-[#090c12] flex flex-col items-center py-2 gap-1.5"
+          >
+            {(
+              [
+                {
+                  id: "threads",
+                  label: `Hilos de ${activeProject.name}`,
+                  icon: MessageSquare,
+                  badgeCount: projectSessions.length,
+                },
+                {
+                  id: "files",
+                  label: "Explorador de archivos",
+                  icon: Folder,
+                  badgeCount: 0,
+                },
+                {
+                  id: "instructions",
+                  label: `Contexto (${instrFileName})`,
+                  icon: FileCode2,
+                  badgeCount: 0,
+                },
+                {
+                  id: "git",
+                  label: "Control de código fuente (Git)",
+                  icon: GitBranch,
+                  badgeCount: changesCount,
+                },
+                {
+                  id: "standards",
+                  label: "Estándares agénticos, Permisos y Hooks",
+                  icon: ShieldCheck,
+                  badgeCount: standards?.hooks.length ?? 0,
+                },
+              ] as const
+            ).map((item) => {
+              const Icon = item.icon;
+              const isActive = explorerOpen && explorerTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  title={item.label}
+                  onClick={() => {
+                    if (explorerOpen && explorerTab === item.id) {
+                      setExplorerOpen(false);
+                    } else {
+                      setExplorerTab(item.id);
+                      setExplorerOpen(true);
+                      if (item.id === "standards") {
+                        void loadStandards(activeProject.id);
+                      } else if (item.id === "git") {
+                        void loadGit(activeProject.id);
+                      }
+                    }
+                  }}
+                  className={`relative w-9 h-9 rounded-lg flex items-center justify-center transition cursor-pointer ${
+                    isActive
+                      ? "bg-[#1a2232] text-[#ff8c1a] shadow-inner before:content-[''] before:absolute before:-left-1 before:top-1.5 before:bottom-1.5 before:w-0.5 before:rounded-full before:bg-[#ff8c1a]"
+                      : "text-slate-400 hover:text-slate-100 hover:bg-[#131926]"
+                  }`}
+                >
+                  <Icon className="w-4 h-4" />
+                  {item.badgeCount > 0 && (
+                    <span
+                      className={`absolute -top-0.5 -right-0.5 min-w-4 h-4 px-1 rounded-full text-[9px] font-mono font-bold flex items-center justify-center ${
+                        item.id === "git"
+                          ? "bg-[#ff8c1a] text-[#0b0d11]"
+                          : "bg-[#1e293d] text-cyan-200 border border-cyan-700/50"
                       }`}
                     >
-                      <Icon className="w-3 h-3 shrink-0" />
-                      <span className="truncate">{t.label}</span>
+                      {item.badgeCount > 99 ? "99+" : item.badgeCount}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Single Unified Collapsible Sidebar Drawer */}
+          {explorerOpen && (
+            <aside className="w-68 shrink-0 border-r border-[#252e40] bg-[#0c1017] flex flex-col min-h-0">
+              {/* Drawer Section Header */}
+              <div className="px-3 py-2 border-b border-[#252e40] bg-[#0a0d14] flex items-center justify-between gap-2 shrink-0">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-300 truncate">
+                  {explorerTab === "threads"
+                    ? "Hilos del proyecto"
+                    : explorerTab === "files"
+                      ? "Explorador"
+                      : explorerTab === "instructions"
+                        ? "Contexto"
+                        : explorerTab === "git"
+                          ? "Control de código (Git)"
+                          : "Estándares agénticos"}
+                </span>
+                <div className="flex items-center gap-0.5 shrink-0">
+                  {explorerTab === "files" && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => void startCreateEntry("", "file")}
+                        title="Nuevo archivo en la raíz"
+                        className="p-1 rounded text-slate-400 hover:text-[#00c8ff] hover:bg-[#171e2d] cursor-pointer"
+                      >
+                        <FilePlus className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void startCreateEntry("", "dir")}
+                        title="Nueva carpeta en la raíz"
+                        className="p-1 rounded text-slate-400 hover:text-[#ff8c1a] hover:bg-[#171e2d] cursor-pointer"
+                      >
+                        <FolderPlus className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => activeProject && void loadDir(activeProject.id, "")}
+                        title="Refrescar árbol de archivos"
+                        className="p-1 rounded text-slate-400 hover:text-slate-200 hover:bg-[#171e2d] cursor-pointer"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                      </button>
+                    </>
+                  )}
+                  {explorerTab === "git" && (
+                    <button
+                      type="button"
+                      onClick={() => activeProject && void loadGit(activeProject.id)}
+                      title="Refrescar estado de Git"
+                      className="p-1 rounded text-slate-400 hover:text-slate-200 hover:bg-[#171e2d] cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${gitLoading ? "animate-spin" : ""}`} />
                     </button>
-                  );
-                })}
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setExplorerOpen(false)}
+                    title="Plegar panel lateral"
+                    className="p-1 rounded text-slate-500 hover:text-slate-200 hover:bg-[#171e2d] cursor-pointer"
+                  >
+                    <PanelLeftClose className="w-3.5 h-3.5" />
+                  </button>
+                </div>
               </div>
+
+              {/* Tab 0: Unified Project Threads */}
+              {explorerTab === "threads" && (
+                <div className="flex-1 flex flex-col min-h-0">
+                  <div className="p-2.5 border-b border-[#1c2333]">
+                    <button
+                      type="button"
+                      onClick={() => setNewThreadNonce((n) => n + 1)}
+                      className="w-full py-2 px-3 rounded-lg bg-[#171c28] hover:bg-[#1e2636] border border-[#252e40] hover:border-[#ff8c1a]/70 text-xs font-medium text-slate-200 flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5 text-[#ff8c1a]" />
+                      Nuevo hilo
+                    </button>
+                  </div>
+                  <div className="flex-1 overflow-y-auto p-2 space-y-1">
+                    {projectSessions.map((session) => {
+                      const active = session.id === activeThreadId;
+                      return (
+                        <div
+                          key={session.id}
+                          onClick={() =>
+                            setSelectThreadReq({ id: session.id, nonce: Date.now() })
+                          }
+                          className={`group flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs cursor-pointer transition ${
+                            active
+                              ? "bg-[#1a2232] border border-[#ff8c1a]/60 text-white"
+                              : "text-slate-400 hover:text-slate-200 hover:bg-[#151a25] border border-transparent"
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1">
+                            {renamingThreadId === session.id ? (
+                              <input
+                                type="text"
+                                autoFocus
+                                value={renameThreadDraft}
+                                onClick={(e) => e.stopPropagation()}
+                                onChange={(e) => setRenameThreadDraft(e.target.value)}
+                                onBlur={() => void handleCommitRenameThread(session.id)}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter") {
+                                    e.preventDefault();
+                                    void handleCommitRenameThread(session.id);
+                                  } else if (e.key === "Escape") {
+                                    setRenamingThreadId(null);
+                                  }
+                                }}
+                                className="w-full px-1.5 py-0.5 rounded bg-[#090b10] border border-[#00c8ff] text-xs text-white focus:outline-none"
+                              />
+                            ) : (
+                              <div
+                                onDoubleClick={(e) => {
+                                  e.stopPropagation();
+                                  setRenamingThreadId(session.id);
+                                  setRenameThreadDraft(session.title);
+                                }}
+                                title="Doble clic para renombrar"
+                                className="truncate"
+                              >
+                                {session.title}
+                              </div>
+                            )}
+                          </div>
+                          {renamingThreadId !== session.id && (
+                            <div className="flex items-center gap-0.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setRenamingThreadId(session.id);
+                                  setRenameThreadDraft(session.title);
+                                }}
+                                className="opacity-0 group-hover:opacity-100 text-slate-500 hover:text-[#00c8ff] p-0.5 cursor-pointer"
+                                title="Renombrar hilo"
+                              >
+                                <Pencil className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleDeleteThread(session.id);
+                                }}
+                                className="opacity-0 group-hover:opacity-100 text-slate-500 hover:text-red-400 p-0.5 cursor-pointer"
+                                title="Eliminar hilo"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               {/* Tab 1: Interactive Folder & File Tree */}
               {explorerTab === "files" && (
                 <div className="flex-1 flex flex-col min-h-0">
-                  <div className="p-2 border-b border-[#1c2333]">
+                  <div className="p-2 border-b border-[#1c2333] space-y-1.5">
                     <div className="relative">
                       <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-2" />
                       <input
@@ -1151,12 +2029,24 @@ export function ProjectsView({
                         className="w-full pl-8 pr-2.5 py-1.5 rounded-lg bg-[#090b10] border border-[#252e40] text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-[#00c8ff]"
                       />
                     </div>
+                    {fsError && (
+                      <div className="flex items-start justify-between gap-1.5 px-2 py-1.5 rounded-lg bg-red-950/60 border border-red-700/60 text-[10px] text-red-200">
+                        <span className="leading-snug">{fsError}</span>
+                        <button
+                          type="button"
+                          onClick={() => setFsError(null)}
+                          className="text-red-300 hover:text-white shrink-0 cursor-pointer"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
+                    )}
                   </div>
                   <div className="flex-1 overflow-y-auto p-1.5 space-y-0.5">
                     {renderTreeEntries("", 0)}
                   </div>
                   <div className="px-3 py-2 border-t border-[#1c2333] text-[10px] text-slate-500">
-                    Clic en archivo para previsualizar · <code className="text-slate-300">@</code> para citarlo en el chat
+                    Clic para abrir · Hover para crear, renombrar, eliminar o <code className="text-slate-300">@</code> citar
                   </div>
                 </div>
               )}
@@ -1214,69 +2104,482 @@ export function ProjectsView({
                 </div>
               )}
 
-              {/* Tab 3: Live Git Status & Recent Commits */}
+              {/* Tab 3: Live Git Status, Commit, Push/Pull, Remote & Recent Commits */}
               {explorerTab === "git" && (
-                <div className="flex-1 overflow-y-auto p-3 space-y-4 text-xs">
-                  {gitLoading ? (
+                <div className="flex-1 overflow-y-auto p-3 space-y-3.5 text-xs">
+                  {gitActionMsg && (
+                    <div
+                      className={`flex items-start justify-between gap-2 px-2.5 py-2 rounded-lg border text-[11px] leading-snug ${
+                        gitActionMsg.ok
+                          ? "bg-emerald-950/45 border-emerald-700/60 text-emerald-200"
+                          : "bg-red-950/55 border-red-700/60 text-red-200"
+                      }`}
+                    >
+                      <span className="break-words min-w-0">{gitActionMsg.text}</span>
+                      <button
+                        type="button"
+                        onClick={() => setGitActionMsg(null)}
+                        className="opacity-70 hover:opacity-100 shrink-0 cursor-pointer"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
+                  )}
+
+                  {gitLoading && !gitSummary ? (
                     <div className="py-8 flex items-center justify-center text-slate-400">
                       <Loader2 className="w-4 h-4 animate-spin mr-2" /> Inspeccionando Git…
                     </div>
                   ) : !gitSummary?.isGitRepo ? (
-                    <div className="p-4 rounded-xl bg-[#11151e] border border-[#252e40] text-slate-400 text-center space-y-1">
-                      <GitBranch className="w-5 h-5 mx-auto text-slate-500" />
-                      <p>Esta carpeta no es un repositorio Git.</p>
+                    <div className="p-3.5 rounded-xl bg-[#11151e] border border-[#252e40] space-y-3">
+                      <div className="text-center space-y-1">
+                        <GitBranch className="w-5 h-5 mx-auto text-[#ff8c1a]" />
+                        <p className="text-xs font-medium text-white">
+                          Esta carpeta aún no tiene repositorio Git
+                        </p>
+                        <p className="text-[11px] text-slate-400">
+                          Inicialízalo en un clic para controlar versiones y opcionalmente vincúlalo a GitHub, GitLab o Bitbucket.
+                        </p>
+                      </div>
+
+                      <div className="space-y-1">
+                        <label className="block text-[10px] text-slate-400">
+                          URL remota (opcional)
+                        </label>
+                        <input
+                          type="text"
+                          value={initRemoteUrl}
+                          onChange={(e) => setInitRemoteUrl(e.target.value)}
+                          placeholder="usuario/repo o https://github.com/..."
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-[#090b10] border border-[#252e40] focus:border-[#00c8ff] text-[11px] font-mono text-white placeholder-slate-500 focus:outline-none"
+                        />
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={gitBusy !== null}
+                        onClick={() => void handleInitGit()}
+                        className="w-full py-2 px-3 rounded-lg bg-[#ff8c1a] hover:bg-[#ff9c38] text-[#0b0d11] text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        {gitBusy === "init" ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <GitBranch className="w-3.5 h-3.5" />
+                        )}
+                        Inicializar repositorio Git
+                      </button>
                     </div>
                   ) : (
                     <>
-                      <div className="flex items-center justify-between">
-                        <span className="font-mono text-emerald-300 flex items-center gap-1.5">
-                          <GitBranch className="w-3.5 h-3.5" />
-                          {gitSummary.branch ?? "HEAD"}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            injectIntoChat(
-                              "Revisa git_status y git_diff de este proyecto y hazme un resumen de los cambios pendientes."
-                            )
-                          }
-                          className="text-[10px] px-2 py-1 rounded-md bg-[#162030] hover:bg-[#1d2c42] border border-cyan-700/50 text-cyan-200 cursor-pointer"
-                        >
-                          Revisar diff con GLaDOS
-                        </button>
+                      {/* Branch Switcher, Create Branch & Push/Pull Sync Bar */}
+                      <div className="p-2.5 rounded-xl bg-[#11151e] border border-[#222c40] space-y-2">
+                        <div className="flex items-center gap-1.5">
+                          <GitBranch className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                          <select
+                            value={gitSummary.branch ?? ""}
+                            disabled={gitBusy !== null || (gitSummary.branches?.length ?? 0) === 0}
+                            onChange={(e) => {
+                              const next = e.target.value;
+                              if (next && next !== gitSummary.branch) {
+                                void handleCheckoutBranch(next, false);
+                              }
+                            }}
+                            title="Cambiar de rama local"
+                            className="flex-1 min-w-0 px-1.5 py-1 rounded-md bg-[#090b10] border border-[#252e40] focus:border-[#00c8ff] font-mono text-[11px] text-emerald-300 focus:outline-none cursor-pointer disabled:opacity-60"
+                          >
+                            {(gitSummary.branches?.length
+                              ? gitSummary.branches
+                              : gitSummary.branch
+                                ? [gitSummary.branch]
+                                : ["main"]
+                            ).map((br) => (
+                              <option key={br} value={br}>
+                                {br}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            disabled={gitBusy !== null}
+                            onClick={() => {
+                              setCreatingBranch((v) => !v);
+                              setNewBranchDraft("");
+                            }}
+                            title="Crear nueva rama desde la rama actual"
+                            className="px-1.5 py-1 rounded-md bg-[#161e2e] hover:bg-[#1e2a40] border border-[#2a3650] text-[10px] text-slate-200 flex items-center gap-0.5 cursor-pointer shrink-0 disabled:opacity-40"
+                          >
+                            <Plus className="w-3 h-3 text-[#ff8c1a]" />
+                            Rama
+                          </button>
+                        </div>
+
+                        {creatingBranch && (
+                          <div className="flex items-center gap-1 pt-1 border-t border-[#1e2738]">
+                            <input
+                              type="text"
+                              autoFocus
+                              value={newBranchDraft}
+                              onChange={(e) => setNewBranchDraft(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" && newBranchDraft.trim()) {
+                                  e.preventDefault();
+                                  void handleCheckoutBranch(newBranchDraft, true);
+                                } else if (e.key === "Escape") {
+                                  setCreatingBranch(false);
+                                }
+                              }}
+                              placeholder="feature/mi-rama"
+                              className="flex-1 min-w-0 px-2 py-1 rounded-md bg-[#090b10] border border-[#00c8ff] text-[11px] font-mono text-white placeholder-slate-500 focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              disabled={gitBusy !== null || !newBranchDraft.trim()}
+                              onClick={() => void handleCheckoutBranch(newBranchDraft, true)}
+                              title="Crear y cambiar a la nueva rama"
+                              className="px-2 py-1 rounded-md bg-[#ff8c1a] hover:bg-[#ff9c38] text-[#0b0d11] text-[10px] font-semibold cursor-pointer disabled:opacity-40 shrink-0"
+                            >
+                              {gitBusy === "branch" ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                "Crear"
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setCreatingBranch(false)}
+                              className="p-1 rounded text-slate-400 hover:text-white cursor-pointer shrink-0"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </div>
+                        )}
+
+                        {((gitSummary.ahead ?? 0) > 0 || (gitSummary.behind ?? 0) > 0) && (
+                          <div className="flex items-center gap-1.5 text-[10px] font-mono">
+                            {(gitSummary.behind ?? 0) > 0 && (
+                              <span
+                                title={`${gitSummary.behind} commit(s) por bajar`}
+                                className="px-1.5 py-0.5 rounded bg-cyan-950/60 border border-cyan-700/50 text-cyan-200"
+                              >
+                                ↓ {gitSummary.behind} por bajar
+                              </span>
+                            )}
+                            {(gitSummary.ahead ?? 0) > 0 && (
+                              <span
+                                title={`${gitSummary.ahead} commit(s) pendientes de subir`}
+                                className="px-1.5 py-0.5 rounded bg-amber-950/60 border border-amber-700/50 text-amber-200"
+                              >
+                                ↑ {gitSummary.ahead} por subir
+                              </span>
+                            )}
+                          </div>
+                        )}
+
+                        {/* Remote Link Display / Editor */}
+                        {editingRemote ? (
+                          <div className="space-y-1.5 pt-1 border-t border-[#1e2738]">
+                            <input
+                              type="text"
+                              autoFocus
+                              value={remoteUrlDraft}
+                              onChange={(e) => setRemoteUrlDraft(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  void handleSaveGitRemote();
+                                } else if (e.key === "Escape") {
+                                  setEditingRemote(false);
+                                }
+                              }}
+                              placeholder="usuario/repo o https://github.com/..."
+                              className="w-full px-2 py-1 rounded-md bg-[#090b10] border border-[#00c8ff] text-[11px] font-mono text-white placeholder-slate-500 focus:outline-none"
+                            />
+                            <div className="flex items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setEditingRemote(false)}
+                                className="px-2 py-1 rounded bg-[#171d2a] text-[10px] text-slate-300 hover:text-white cursor-pointer"
+                              >
+                                Cancelar
+                              </button>
+                              <button
+                                type="button"
+                                disabled={gitBusy !== null || !remoteUrlDraft.trim()}
+                                onClick={() => void handleSaveGitRemote()}
+                                className="px-2.5 py-1 rounded bg-[#00c8ff] hover:bg-[#33d4ff] text-[#090c12] text-[10px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                              >
+                                {gitBusy === "remote" && (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                )}
+                                Guardar remoto
+                              </button>
+                            </div>
+                          </div>
+                        ) : gitSummary.remoteUrl ? (
+                          <div className="flex items-center justify-between gap-1.5 pt-1 border-t border-[#1e2738]">
+                            <span
+                              title={gitSummary.remoteUrl}
+                              className="text-[10px] font-mono text-slate-400 truncate flex items-center gap-1 min-w-0"
+                            >
+                              <Link2 className="w-3 h-3 text-cyan-400 shrink-0" />
+                              <span className="truncate">{gitSummary.remoteUrl}</span>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRemoteUrlDraft(gitSummary.remoteUrl ?? "");
+                                setEditingRemote(true);
+                              }}
+                              title="Cambiar URL del remoto"
+                              className="text-[10px] text-slate-400 hover:text-cyan-200 shrink-0 cursor-pointer"
+                            >
+                              Cambiar
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRemoteUrlDraft("");
+                              setEditingRemote(true);
+                            }}
+                            className="w-full py-1.5 px-2 rounded-lg bg-[#151c29] hover:bg-[#1c2638] border border-dashed border-[#2f3d57] hover:border-[#00c8ff]/70 text-[11px] text-cyan-200 flex items-center justify-center gap-1.5 cursor-pointer"
+                          >
+                            <Link2 className="w-3.5 h-3.5" />
+                            Vincular remoto (GitHub / GitLab…)
+                          </button>
+                        )}
+
+                        {/* Pull & Push Actions — ALWAYS visible */}
+                        <div className="grid grid-cols-2 gap-1.5 pt-1">
+                          <button
+                            type="button"
+                            disabled={gitBusy !== null}
+                            onClick={() => void handlePullGit()}
+                            className="py-1.5 px-2 rounded-lg bg-[#161e2e] hover:bg-[#1e2a40] border border-[#2a3650] text-[11px] text-slate-200 flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40"
+                            title={
+                              gitSummary.remoteUrl
+                                ? "Descargar cambios del remoto (git pull)"
+                                : "Vincula un remoto para hacer pull"
+                            }
+                          >
+                            {gitBusy === "pull" ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <ArrowDownToLine className="w-3.5 h-3.5 text-cyan-300" />
+                            )}
+                            Pull
+                          </button>
+                          <button
+                            type="button"
+                            disabled={gitBusy !== null}
+                            onClick={() => void handlePushGitOrPromptRemote()}
+                            className="py-1.5 px-2 rounded-lg bg-[#162334] hover:bg-[#1d3048] border border-cyan-700/50 text-[11px] text-cyan-100 font-medium flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40"
+                            title={
+                              !gitSummary.remoteUrl
+                                ? "Vincula un remoto para publicar o hacer push"
+                                : gitSummary.upstream
+                                  ? `Subir commits a ${gitSummary.upstream}`
+                                  : `Publicar rama ${gitSummary.branch ?? ""} en ${gitSummary.remoteName ?? "origin"}`
+                            }
+                          >
+                            {gitBusy === "push" ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <ArrowUpFromLine className="w-3.5 h-3.5 text-[#ff8c1a]" />
+                            )}
+                            {gitSummary.upstream ? "Push" : "Publicar"}
+                          </button>
+                        </div>
                       </div>
 
+                      {/* Commit Box (VSCode-style) */}
+                      {(() => {
+                        const stagedCount = gitSummary.staged?.length ?? 0;
+                        const unstagedCount = gitSummary.unstaged?.length ?? gitSummary.changes.length;
+                        const hasAnyChanges = stagedCount > 0 || unstagedCount > 0;
+                        const willAutoStageAll = stagedCount === 0 && unstagedCount > 0;
+
+                        return (
+                          <div className="space-y-1.5">
+                            <textarea
+                              rows={2}
+                              value={commitMsg}
+                              onChange={(e) => setCommitMsg(e.target.value)}
+                              onKeyDown={(e) => {
+                                if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && hasAnyChanges && commitMsg.trim()) {
+                                  e.preventDefault();
+                                  void handleCommitGit(willAutoStageAll);
+                                }
+                              }}
+                              placeholder="Mensaje de commit… (Ctrl+Enter)"
+                              className="w-full px-2.5 py-2 rounded-lg bg-[#090b10] border border-[#252e40] focus:border-[#ff8c1a] text-[11px] text-white placeholder-slate-500 resize-none focus:outline-none"
+                            />
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={gitBusy !== null || !hasAnyChanges || !commitMsg.trim()}
+                                onClick={() => void handleCommitGit(willAutoStageAll)}
+                                className="flex-1 py-1.5 px-2.5 rounded-lg bg-[#ff8c1a] hover:bg-[#ff9c38] text-[#0b0d11] text-[11px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40"
+                              >
+                                {gitBusy === "commit" ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <Check className="w-3.5 h-3.5" />
+                                )}
+                                {!hasAnyChanges
+                                  ? "Sin cambios"
+                                  : willAutoStageAll
+                                    ? `Stage todo y Commit (${unstagedCount})`
+                                    : `Commit (${stagedCount})`}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  injectIntoChat(
+                                    "Revisa git_status y git_diff de este proyecto, resúmeme los cambios pendientes y sugiéreme un buen mensaje de commit."
+                                  )
+                                }
+                                title="Pedir a GLaDOS que revise el diff y sugiera el mensaje de commit"
+                                className="p-1.5 rounded-lg bg-[#162030] hover:bg-[#1d2c42] border border-cyan-700/50 text-cyan-200 cursor-pointer shrink-0"
+                              >
+                                <Sparkles className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })()}
+
+                      {/* Staged Changes (VSCode-style) */}
                       <div className="space-y-1.5">
-                        <div className="text-[10px] uppercase tracking-wider text-slate-500">
-                          Cambios locales ({gitSummary.changes.length})
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] uppercase tracking-wider text-emerald-400/90">
+                            Staged Changes ({gitSummary.staged?.length ?? 0})
+                          </span>
+                          {(gitSummary.staged?.length ?? 0) > 0 && (
+                            <button
+                              type="button"
+                              disabled={stagingBusy}
+                              onClick={() => void handleStageGitFile("*", "unstage")}
+                              className="text-[10px] text-slate-400 hover:text-amber-300 cursor-pointer disabled:opacity-40"
+                              title="Quitar todos de stage"
+                            >
+                              Unstage todo
+                            </button>
+                          )}
                         </div>
-                        {gitSummary.changes.length === 0 ? (
+                        {(gitSummary.staged?.length ?? 0) === 0 ? (
+                          <div className="text-[11px] text-slate-500 italic">
+                            Ningún archivo en stage.
+                          </div>
+                        ) : (
+                          <div className="space-y-1">
+                            {(gitSummary.staged ?? []).map((ch) => {
+                              const isSelected =
+                                activeDiff?.path === ch.path && activeDiff.staged;
+                              return (
+                                <div
+                                  key={`staged:${ch.status}:${ch.path}`}
+                                  className={`group px-2 py-1 rounded-md border flex items-center gap-1.5 font-mono text-[11px] ${
+                                    isSelected
+                                      ? "bg-[#182538] border-[#00c8ff]/60"
+                                      : "bg-[#11151e] hover:bg-[#182030] border-[#1f283a]"
+                                  }`}
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleOpenGitDiff(ch.path, true)}
+                                    className="flex-1 min-w-0 flex items-center gap-2 text-left cursor-pointer"
+                                    title="Ver Git Diff (Staged)"
+                                  >
+                                    <span className="px-1 rounded text-[10px] font-bold shrink-0 text-emerald-300 bg-emerald-950/60">
+                                      {ch.status}
+                                    </span>
+                                    <span className="truncate text-slate-200">{ch.path}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={stagingBusy}
+                                    onClick={() => void handleStageGitFile(ch.path, "unstage")}
+                                    className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-[#253047] text-amber-300 cursor-pointer shrink-0"
+                                    title="Quitar de stage (unstage)"
+                                  >
+                                    <Minus className="w-3 h-3" />
+                                  </button>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Unstaged / Working Tree Changes (VSCode-style) */}
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] uppercase tracking-wider text-amber-300/90">
+                            Changes ({gitSummary.unstaged?.length ?? gitSummary.changes.length})
+                          </span>
+                          {(gitSummary.unstaged?.length ?? 0) > 0 && (
+                            <button
+                              type="button"
+                              disabled={stagingBusy}
+                              onClick={() => void handleStageGitFile("*", "stage")}
+                              className="text-[10px] text-slate-400 hover:text-emerald-300 cursor-pointer disabled:opacity-40"
+                              title="Añadir todos los cambios a stage"
+                            >
+                              Stage todo
+                            </button>
+                          )}
+                        </div>
+                        {(gitSummary.unstaged ?? gitSummary.changes).length === 0 ? (
                           <div className="text-[11px] text-slate-500 italic">
                             Árbol de trabajo limpio.
                           </div>
                         ) : (
                           <div className="space-y-1">
-                            {gitSummary.changes.map((ch) => (
-                              <button
-                                key={`${ch.status}:${ch.path}`}
-                                type="button"
-                                onClick={() => void handleOpenFile(ch.path)}
-                                className="w-full px-2 py-1 rounded-md bg-[#11151e] hover:bg-[#182030] border border-[#1f283a] flex items-center gap-2 text-left font-mono text-[11px] cursor-pointer"
-                              >
-                                <span
-                                  className={`px-1 rounded text-[10px] font-bold shrink-0 ${
-                                    ch.status.includes("?")
-                                      ? "text-emerald-300 bg-emerald-950/60"
-                                      : ch.status.includes("D")
-                                        ? "text-red-300 bg-red-950/60"
-                                        : "text-amber-300 bg-amber-950/60"
+                            {(gitSummary.unstaged ?? gitSummary.changes).map((ch) => {
+                              const isSelected =
+                                activeDiff?.path === ch.path && !activeDiff.staged;
+                              return (
+                                <div
+                                  key={`unstaged:${ch.status}:${ch.path}`}
+                                  className={`group px-2 py-1 rounded-md border flex items-center gap-1.5 font-mono text-[11px] ${
+                                    isSelected
+                                      ? "bg-[#182538] border-[#00c8ff]/60"
+                                      : "bg-[#11151e] hover:bg-[#182030] border-[#1f283a]"
                                   }`}
                                 >
-                                  {ch.status}
-                                </span>
-                                <span className="truncate text-slate-200">{ch.path}</span>
-                              </button>
-                            ))}
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleOpenGitDiff(ch.path, false)}
+                                    className="flex-1 min-w-0 flex items-center gap-2 text-left cursor-pointer"
+                                    title="Ver Git Diff"
+                                  >
+                                    <span
+                                      className={`px-1 rounded text-[10px] font-bold shrink-0 ${
+                                        ch.status.includes("?")
+                                          ? "text-emerald-300 bg-emerald-950/60"
+                                          : ch.status.includes("D")
+                                            ? "text-red-300 bg-red-950/60"
+                                            : "text-amber-300 bg-amber-950/60"
+                                      }`}
+                                    >
+                                      {ch.status}
+                                    </span>
+                                    <span className="truncate text-slate-200">{ch.path}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={stagingBusy}
+                                    onClick={() => void handleStageGitFile(ch.path, "stage")}
+                                    className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-[#253047] text-emerald-400 cursor-pointer shrink-0"
+                                    title="Añadir a stage"
+                                  >
+                                    <Plus className="w-3 h-3" />
+                                  </button>
+                                </div>
+                              );
+                            })}
                           </div>
                         )}
                       </div>
@@ -1732,7 +3035,7 @@ export function ProjectsView({
             </aside>
           )}
 
-          {/* Center: Project-Scoped Chat (with its own Threads sidebar) */}
+          {/* Center: Project-Scoped Chat (threads hosted cleanly in the single VSCode sidebar!) */}
           <div className="flex-1 min-w-0 h-full overflow-hidden">
             <ChatView
               key={activeProject.id}
@@ -1741,114 +3044,229 @@ export function ProjectsView({
               agents={agents}
               projects={projects}
               projectScope={activeProject}
+              hideSessionsSidebar={true}
+              externalSelectSession={selectThreadReq}
+              externalNewSessionNonce={newThreadNonce}
+              externalRefreshSessionsNonce={refreshThreadsNonce}
+              onSessionsSync={handleSessionsSync}
               onRefreshConfig={onRefreshConfig}
               sendWs={sendWs}
               subscribeWs={subscribeWs}
               wsConnected={wsConnected}
               externalInjectText={injectTextReq}
               onCanvasOpenChange={(open) => {
-                if (open) setPreviewFile(null);
+                if (open) {
+                  setPreviewFile(null);
+                  setActiveDiff(null);
+                }
               }}
             />
           </div>
 
-          {/* Right Split Drawer: File Preview */}
-          {(previewFile || loadingFile) && (
-            <aside className="w-[420px] xl:w-[500px] shrink-0 border-l border-[#252e40] bg-[#0b0e15] flex flex-col min-h-0">
-              {loadingFile ? (
-                <div className="flex-1 flex items-center justify-center text-xs text-slate-400">
-                  <Loader2 className="w-4 h-4 animate-spin mr-2 text-[#00c8ff]" />
-                  Abriendo archivo…
-                </div>
-              ) : (
-                previewFile && (
+          {/* Right Resizable Inspector Drawer: CodeMirror 6 File Editor OR Git Diff Viewer */}
+          {(previewFile || loadingFile || activeDiff || loadingDiff) && (
+            <>
+              <div
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  setIsResizingDrawer(true);
+                }}
+                title="Arrastra para redimensionar el panel de archivo / diff"
+                className={`w-1.5 shrink-0 cursor-col-resize relative group transition-colors ${
+                  isResizingDrawer
+                    ? "bg-[#ff8c1a]"
+                    : "bg-[#252e40] hover:bg-[#00c8ff]"
+                }`}
+              >
+                <div className="absolute inset-y-0 -left-1 -right-1" />
+                <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-1 h-10 rounded-full bg-slate-400/50 group-hover:bg-white transition-colors" />
+              </div>
+
+              <aside
+                style={{ width: `${drawerWidthPx}px` }}
+                className="shrink-0 bg-[#0a0d13] flex flex-col min-h-0"
+              >
+                {loadingFile || loadingDiff ? (
+                  <div className="flex-1 flex items-center justify-center text-xs text-slate-400">
+                    <Loader2 className="w-4 h-4 animate-spin mr-2 text-[#00c8ff]" />
+                    {loadingDiff ? "Calculando Git Diff…" : "Abriendo archivo…"}
+                  </div>
+                ) : activeDiff ? (
                   <>
-                    <div className="px-3.5 py-2.5 border-b border-[#252e40] bg-[#101520] flex items-center justify-between gap-2">
+                    <div className="px-3.5 py-2.5 border-b border-[#252e40] bg-[#101520] flex items-center justify-between gap-2 shrink-0">
                       <div className="min-w-0">
-                        <div className="text-xs font-mono font-semibold text-cyan-200 truncate">
-                          {previewFile.name}
+                        <div className="text-xs font-mono font-semibold text-cyan-200 truncate flex items-center gap-1.5">
+                          <GitCompareArrows className="w-3.5 h-3.5 text-[#ff8c1a] shrink-0" />
+                          {activeDiff.path.split("/").pop()}
                         </div>
                         <div className="text-[10px] font-mono text-slate-500 truncate">
-                          {previewFile.path} · {formatFileSize(previewFile.size)}
-                          {previewFile.truncated ? " (truncado a 200 KB)" : ""}
+                          {activeDiff.path}
                         </div>
                       </div>
-                      <div className="flex items-center gap-1 shrink-0">
-                        {/\.(md|mdx|markdown)$/i.test(previewFile.name) && (
-                          <button
-                            type="button"
-                            onClick={() => setPreviewAsMarkdown((v) => !v)}
-                            className="px-2 py-1 rounded-md bg-[#171c28] hover:bg-[#222b3e] border border-[#252e40] text-[10px] text-slate-200 flex items-center gap-1 cursor-pointer"
-                            title="Alternar entre Markdown renderizado y código fuente"
-                          >
-                            {previewAsMarkdown ? (
-                              <>
-                                <Code2 className="w-3 h-3 text-[#ff8c1a]" />
-                                Código
-                              </>
-                            ) : (
-                              <>
-                                <Eye className="w-3 h-3 text-[#00c8ff]" />
-                                Vista
-                              </>
-                            )}
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => injectIntoChat(`@${previewFile.path}`)}
-                          className="px-2 py-1 rounded-md bg-[#172133] hover:bg-[#ff8c1a] border border-cyan-700/50 hover:border-[#ff8c1a] text-[10px] font-medium text-cyan-200 hover:text-[#0b0d11] flex items-center gap-1 cursor-pointer"
-                          title="Citar este archivo en el chat"
-                        >
-                          <AtSign className="w-3 h-3" />
-                          Citar
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            void navigator.clipboard?.writeText(previewFile.path);
-                            setCopiedPath(true);
-                            setTimeout(() => setCopiedPath(false), 1500);
-                          }}
-                          className="p-1.5 rounded-md bg-[#171c28] text-slate-400 hover:text-white cursor-pointer"
-                          title="Copiar ruta relativa"
-                        >
-                          {copiedPath ? (
-                            <Check className="w-3.5 h-3.5 text-emerald-400" />
-                          ) : (
-                            <Copy className="w-3.5 h-3.5" />
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setPreviewFile(null)}
-                          className="p-1.5 rounded-md bg-[#171c28] text-slate-400 hover:text-white cursor-pointer"
-                          title="Cerrar visor"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setActiveDiff(null)}
+                        className="p-1.5 rounded-md bg-[#171c28] text-slate-400 hover:text-white cursor-pointer"
+                        title="Cerrar diff"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
                     </div>
-
-                    <div className="flex-1 overflow-auto p-3">
-                      {previewFile.isBinary ? (
-                        <div className="h-full flex items-center justify-center text-xs text-slate-500">
-                          Archivo binario ({formatFileSize(previewFile.size)}) — sin vista previa de texto.
-                        </div>
-                      ) : previewAsMarkdown && /\.(md|mdx|markdown)$/i.test(previewFile.name) ? (
-                        <div className="p-2 text-sm text-slate-200">
-                          <RichMarkdown>{previewFile.content}</RichMarkdown>
-                        </div>
-                      ) : (
-                        <pre className="text-[11px] font-mono text-slate-300 whitespace-pre leading-relaxed">
-                          {previewFile.content}
-                        </pre>
-                      )}
+                    <div className="flex-1 min-h-0">
+                      <GitDiffViewer
+                        diff={activeDiff}
+                        stagingBusy={stagingBusy}
+                        onToggleStage={() =>
+                          void handleStageGitFile(
+                            activeDiff.path,
+                            activeDiff.staged ? "unstage" : "stage"
+                          )
+                        }
+                        onOpenFile={() => void handleOpenFile(activeDiff.path)}
+                      />
                     </div>
                   </>
-                )
-              )}
-            </aside>
+                ) : (
+                  previewFile && (
+                    <>
+                      <div className="px-3.5 py-2.5 border-b border-[#252e40] bg-[#101520] flex items-center justify-between gap-2 shrink-0">
+                        <div className="min-w-0">
+                          <div className="text-xs font-mono font-semibold text-cyan-200 truncate flex items-center gap-1.5">
+                            <span>{previewFile.name}</span>
+                            {fileDraft !== previewFile.content && (
+                              <span
+                                className="w-2 h-2 rounded-full bg-[#ff8c1a] shrink-0"
+                                title="Cambios sin guardar (Ctrl+S)"
+                              />
+                            )}
+                          </div>
+                          <div className="text-[10px] font-mono text-slate-500 truncate">
+                            {previewFile.path} · {formatFileSize(previewFile.size)}
+                            {previewFile.truncated ? " (solo lectura: >512 KB)" : ""}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {!previewFile.isBinary &&
+                            !previewFile.truncated &&
+                            fileDraft !== previewFile.content && (
+                              <button
+                                type="button"
+                                disabled={savingFile}
+                                onClick={() => void handleSaveOpenFile()}
+                                className="px-2 py-1 rounded-md bg-[#ff8c1a] hover:bg-[#ff9c38] text-[#0b0d11] text-[10px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                title="Guardar cambios (Ctrl+S)"
+                              >
+                                {savingFile ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <Save className="w-3 h-3" />
+                                )}
+                                Guardar
+                              </button>
+                            )}
+                          {/\.(md|mdx|markdown)$/i.test(previewFile.name) && (
+                            <button
+                              type="button"
+                              onClick={() => setPreviewAsMarkdown((v) => !v)}
+                              className="px-2 py-1 rounded-md bg-[#171c28] hover:bg-[#222b3e] border border-[#252e40] text-[10px] text-slate-200 flex items-center gap-1 cursor-pointer"
+                              title="Alternar entre Editor de código y Vista previa Markdown"
+                            >
+                              {previewAsMarkdown ? (
+                                <>
+                                  <Code2 className="w-3 h-3 text-[#ff8c1a]" />
+                                  Editor
+                                </>
+                              ) : (
+                                <>
+                                  <Eye className="w-3 h-3 text-[#00c8ff]" />
+                                  Vista
+                                </>
+                              )}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void handleOpenFile(previewFile.path)}
+                            className="p-1.5 rounded-md bg-[#171c28] text-slate-400 hover:text-white cursor-pointer"
+                            title="Recargar archivo desde disco"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => injectIntoChat(`@${previewFile.path}`)}
+                            className="px-2 py-1 rounded-md bg-[#172133] hover:bg-[#ff8c1a] border border-cyan-700/50 hover:border-[#ff8c1a] text-[10px] font-medium text-cyan-200 hover:text-[#0b0d11] flex items-center gap-1 cursor-pointer"
+                            title="Citar este archivo en el chat"
+                          >
+                            <AtSign className="w-3 h-3" />
+                            Citar
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void navigator.clipboard?.writeText(previewFile.path);
+                              setCopiedPath(true);
+                              setTimeout(() => setCopiedPath(false), 1500);
+                            }}
+                            className="p-1.5 rounded-md bg-[#171c28] text-slate-400 hover:text-white cursor-pointer"
+                            title="Copiar ruta relativa"
+                          >
+                            {copiedPath ? (
+                              <Check className="w-3.5 h-3.5 text-emerald-400" />
+                            ) : (
+                              <Copy className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPreviewFile(null);
+                              setFileSaveMsg(null);
+                            }}
+                            className="p-1.5 rounded-md bg-[#171c28] text-slate-400 hover:text-white cursor-pointer"
+                            title="Cerrar editor"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      {fileSaveMsg && (
+                        <div
+                          className={`px-3.5 py-1.5 text-[11px] border-b shrink-0 ${
+                            fileSaveMsg.ok
+                              ? "bg-emerald-950/40 border-emerald-800/50 text-emerald-300"
+                              : "bg-red-950/50 border-red-800/60 text-red-200"
+                          }`}
+                        >
+                          {fileSaveMsg.text}
+                        </div>
+                      )}
+
+                      <div className="flex-1 min-h-0 overflow-hidden">
+                        {previewFile.isBinary ? (
+                          <div className="h-full flex items-center justify-center text-xs text-slate-500">
+                            Archivo binario ({formatFileSize(previewFile.size)}) — sin vista previa de texto.
+                          </div>
+                        ) : previewAsMarkdown && /\.(md|mdx|markdown)$/i.test(previewFile.name) ? (
+                          <div className="h-full overflow-auto p-4 text-sm text-slate-200">
+                            <RichMarkdown>{fileDraft}</RichMarkdown>
+                          </div>
+                        ) : (
+                          <CodeFileEditor
+                            filePath={previewFile.path}
+                            value={fileDraft}
+                            readOnly={previewFile.truncated}
+                            onChange={setFileDraft}
+                            onSave={() => void handleSaveOpenFile()}
+                          />
+                        )}
+                      </div>
+                    </>
+                  )
+                )}
+              </aside>
+            </>
           )}
         </div>
 

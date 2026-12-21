@@ -8,6 +8,8 @@ import {
   ProjectDefinitionSchema,
   type ProjectDefinition,
   type ProjectFilePreview,
+  type ProjectGitChange,
+  type ProjectGitDiff,
   type ProjectGitSummary,
   type ProjectStackInfo,
   type ProjectTreeEntry,
@@ -45,7 +47,7 @@ const IGNORED_TREE_DIRS = new Set([
   ".cache",
   "coverage",
 ]);
-const MAX_PREVIEW_BYTES = 200 * 1024;
+const MAX_PREVIEW_BYTES = 512 * 1024;
 
 export interface ParsedGitRepoUrl {
   normalizedUrl: string;
@@ -605,7 +607,139 @@ export class ProjectManager {
       truncated: stat.size > MAX_PREVIEW_BYTES,
       isBinary,
       content: isBinary ? "" : buf.toString("utf8"),
+      mtimeMs: stat.mtimeMs,
     };
+  }
+
+  writeProjectFile(
+    id: string,
+    relPath: string,
+    content: string,
+    expectedMtimeMs?: number
+  ): ProjectFilePreview {
+    const project = this.get(id);
+    if (!project) throw new Error(`Proyecto no encontrado: ${id}`);
+    const fullPath = this.resolveSafeProjectPath(project, relPath);
+
+    if (fs.existsSync(fullPath)) {
+      const stat = fs.statSync(fullPath);
+      if (!stat.isFile()) {
+        throw new Error(`La ruta no es un archivo editable: ${relPath}`);
+      }
+      if (
+        expectedMtimeMs !== undefined &&
+        Math.abs(stat.mtimeMs - expectedMtimeMs) > 50
+      ) {
+        throw new Error(
+          `El archivo "${relPath}" cambió en disco desde que lo abriste. Recárgalo antes de guardar para no pisar cambios externos.`
+        );
+      }
+    }
+
+    fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+    fs.writeFileSync(fullPath, content, "utf8");
+    return this.readFilePreview(id, relPath);
+  }
+
+  private assertSafeMutationPath(project: ProjectDefinition, relPath: string): { fullPath: string; cleanRel: string } {
+    const trimmed = relPath.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    if (!trimmed) {
+      throw new Error("Debes indicar una ruta válida dentro del proyecto.");
+    }
+    const segments = trimmed.split("/");
+    for (const seg of segments) {
+      if (!seg || seg === "." || seg === ".." || /[<>:"|?*\x00-\x1f]/.test(seg)) {
+        throw new Error(`Nombre de ruta no válido: "${seg}"`);
+      }
+    }
+    if (segments[0]?.toLowerCase() === ".git") {
+      throw new Error("No se permite modificar ni eliminar la carpeta interna .git.");
+    }
+    const fullPath = this.resolveSafeProjectPath(project, trimmed);
+    const resolvedRoot = path.resolve(project.rootPath);
+    if (fullPath === resolvedRoot) {
+      throw new Error("No se puede ejecutar esta acción sobre la carpeta raíz del proyecto.");
+    }
+    const cleanRel = path.relative(resolvedRoot, fullPath).replace(/\\/g, "/");
+    return { fullPath, cleanRel };
+  }
+
+  createProjectEntry(
+    id: string,
+    relPath: string,
+    kind: "file" | "dir",
+    content = ""
+  ): { path: string; name: string; kind: "file" | "dir"; parentPath: string } {
+    const project = this.get(id);
+    if (!project) throw new Error(`Proyecto no encontrado: ${id}`);
+    const { fullPath, cleanRel } = this.assertSafeMutationPath(project, relPath);
+
+    if (fs.existsSync(fullPath)) {
+      throw new Error(`Ya existe un archivo o carpeta en "${cleanRel}".`);
+    }
+
+    if (kind === "dir") {
+      fs.mkdirSync(fullPath, { recursive: true });
+    } else {
+      fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+      fs.writeFileSync(fullPath, content, "utf8");
+    }
+
+    const parent = path.posix.dirname(cleanRel);
+    return {
+      path: cleanRel,
+      name: path.basename(fullPath),
+      kind,
+      parentPath: parent === "." ? "" : parent,
+    };
+  }
+
+  renameProjectEntry(
+    id: string,
+    fromPath: string,
+    toPath: string
+  ): { fromPath: string; toPath: string; name: string; kind: "file" | "dir" } {
+    const project = this.get(id);
+    if (!project) throw new Error(`Proyecto no encontrado: ${id}`);
+    const src = this.assertSafeMutationPath(project, fromPath);
+    const dst = this.assertSafeMutationPath(project, toPath);
+
+    if (!fs.existsSync(src.fullPath)) {
+      throw new Error(`No existe "${src.cleanRel}".`);
+    }
+    const stat = fs.statSync(src.fullPath);
+    const kind: "file" | "dir" = stat.isDirectory() ? "dir" : "file";
+
+    const sameCaseInsensitive = src.fullPath.toLowerCase() === dst.fullPath.toLowerCase();
+    if (!sameCaseInsensitive && fs.existsSync(dst.fullPath)) {
+      throw new Error(`Ya existe un elemento en "${dst.cleanRel}".`);
+    }
+
+    fs.mkdirSync(path.dirname(dst.fullPath), { recursive: true });
+    fs.renameSync(src.fullPath, dst.fullPath);
+    return {
+      fromPath: src.cleanRel,
+      toPath: dst.cleanRel,
+      name: path.basename(dst.fullPath),
+      kind,
+    };
+  }
+
+  deleteProjectEntry(
+    id: string,
+    relPath: string
+  ): { deletedPath: string; kind: "file" | "dir" } {
+    const project = this.get(id);
+    if (!project) throw new Error(`Proyecto no encontrado: ${id}`);
+    const { fullPath, cleanRel } = this.assertSafeMutationPath(project, relPath);
+
+    if (!fs.existsSync(fullPath)) {
+      throw new Error(`No existe "${cleanRel}".`);
+    }
+    const stat = fs.statSync(fullPath);
+    const kind: "file" | "dir" = stat.isDirectory() ? "dir" : "file";
+    fs.rmSync(fullPath, { recursive: true, force: false });
+    return { deletedPath: cleanRel, kind };
   }
 
   getInstructionsFile(id: string): { fileName: string; exists: boolean; content: string } {
@@ -652,7 +786,20 @@ export class ProjectManager {
     if (!project) throw new Error(`Proyecto no encontrado: ${id}`);
     const stack = detectProjectStack(project.rootPath);
     if (!stack.isGitRepo) {
-      return { isGitRepo: false, branch: null, changes: [], commits: [] };
+      return {
+        isGitRepo: false,
+        branch: null,
+        branches: [],
+        remoteName: null,
+        remoteUrl: null,
+        upstream: null,
+        ahead: 0,
+        behind: 0,
+        changes: [],
+        staged: [],
+        unstaged: [],
+        commits: [],
+      };
     }
 
     const runGit = async (args: string[]): Promise<string> => {
@@ -669,19 +816,72 @@ export class ProjectManager {
       }
     };
 
-    const [statusOut, logOut] = await Promise.all([
+    const [statusOut, logOut, remotesOut, upstreamOut, branchesOut] = await Promise.all([
       runGit(["status", "--porcelain=v1", "-uall"]),
       runGit(["log", "-n", "12", "--pretty=format:%h%x1f%s%x1f%cr%x1f%an"]),
+      runGit(["remote"]),
+      runGit(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]),
+      runGit(["branch", "--format=%(refname:short)"]),
     ]);
 
-    const changes = statusOut
+    const branches = branchesOut
       .split(/\r?\n/)
-      .filter((l) => l.length >= 4)
-      .slice(0, 150)
-      .map((line) => ({
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (stack.gitBranch && !branches.includes(stack.gitBranch)) {
+      branches.unshift(stack.gitBranch);
+    }
+
+    const remoteNames = remotesOut
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const remoteName = remoteNames.includes("origin")
+      ? "origin"
+      : (remoteNames[0] ?? null);
+    const remoteUrl = remoteName
+      ? (await runGit(["remote", "get-url", remoteName])).trim() || null
+      : null;
+
+    const upstream = upstreamOut.trim() || null;
+    let ahead = 0;
+    let behind = 0;
+    if (upstream) {
+      const counts = (await runGit(["rev-list", "--left-right", "--count", `HEAD...${upstream}`])).trim();
+      const parts = counts.split(/\s+/);
+      ahead = Number.parseInt(parts[0] ?? "0", 10) || 0;
+      behind = Number.parseInt(parts[1] ?? "0", 10) || 0;
+    }
+
+    const changes: ProjectGitChange[] = [];
+    const staged: ProjectGitChange[] = [];
+    const unstaged: ProjectGitChange[] = [];
+
+    for (const line of statusOut.split(/\r?\n/).filter((l) => l.length >= 4).slice(0, 150)) {
+      const x = line[0] ?? " ";
+      const y = line[1] ?? " ";
+      const rawFilePath = line.slice(3).trim();
+      // Handle rename lines `old -> new`
+      const cleanPath = rawFilePath.includes(" -> ")
+        ? rawFilePath.split(" -> ").pop()!.trim()
+        : rawFilePath.replace(/^"|"$/g, "");
+
+      changes.push({
         status: line.slice(0, 2).trim() || "M",
-        path: line.slice(3).trim(),
-      }));
+        path: cleanPath,
+      });
+
+      if (x === "?" && y === "?") {
+        unstaged.push({ status: "??", path: cleanPath });
+      } else {
+        if (x !== " " && x !== "?") {
+          staged.push({ status: x, path: cleanPath });
+        }
+        if (y !== " " && y !== "?") {
+          unstaged.push({ status: y, path: cleanPath });
+        }
+      }
+    }
 
     const commits = logOut
       .split(/\r?\n/)
@@ -694,9 +894,386 @@ export class ProjectManager {
     return {
       isGitRepo: true,
       branch: stack.gitBranch,
+      branches,
+      remoteName,
+      remoteUrl,
+      upstream,
+      ahead,
+      behind,
       changes,
+      staged,
+      unstaged,
       commits,
     };
+  }
+
+  async getFileGitDiff(id: string, relPath: string, staged = false): Promise<ProjectGitDiff> {
+    const project = this.get(id);
+    if (!project) throw new Error(`Proyecto no encontrado: ${id}`);
+    const fullPath = this.resolveSafeProjectPath(project, relPath);
+    const cleanRel = path.relative(project.rootPath, fullPath).replace(/\\/g, "/");
+
+    const args = staged
+      ? ["diff", "--cached", "--unified=3", "--no-color", "--", cleanRel]
+      : ["diff", "--unified=3", "--no-color", "--", cleanRel];
+
+    let diffOut = "";
+    try {
+      const { stdout } = await execFileAsync("git", args, {
+        cwd: project.rootPath,
+        windowsHide: true,
+        timeout: 10_000,
+        maxBuffer: 4 * 1024 * 1024,
+      });
+      diffOut = stdout;
+    } catch {
+      diffOut = "";
+    }
+
+    let isUntracked = false;
+    let isBinary = /^Binary files .+ differ$/m.test(diffOut);
+
+    // If unstaged diff is empty, check if file is untracked and synthesize a unified diff!
+    if (!diffOut.trim() && !staged && fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
+      const preview = this.readFilePreview(id, cleanRel);
+      isUntracked = true;
+      isBinary = preview.isBinary;
+      if (!preview.isBinary) {
+        const lines = preview.content.split(/\r?\n/);
+        diffOut = [
+          `diff --git a/${cleanRel} b/${cleanRel}`,
+          `new file`,
+          `--- /dev/null`,
+          `+++ b/${cleanRel}`,
+          `@@ -0,0 +1,${lines.length} @@`,
+          ...lines.map((l) => `+${l}`),
+        ].join("\n");
+      }
+    }
+
+    let additions = 0;
+    let deletions = 0;
+    for (const line of diffOut.split(/\r?\n/)) {
+      if (line.startsWith("+") && !line.startsWith("+++")) additions += 1;
+      else if (line.startsWith("-") && !line.startsWith("---")) deletions += 1;
+    }
+
+    return {
+      path: cleanRel,
+      staged,
+      isUntracked,
+      isBinary,
+      diff: diffOut,
+      additions,
+      deletions,
+    };
+  }
+
+  async stageGitFile(
+    id: string,
+    relPath: string,
+    action: "stage" | "unstage"
+  ): Promise<ProjectGitSummary> {
+    const project = this.get(id);
+    if (!project) throw new Error(`Proyecto no encontrado: ${id}`);
+
+    const run = async (args: string[]) =>
+      execFileAsync("git", args, {
+        cwd: project.rootPath,
+        windowsHide: true,
+        timeout: 15_000,
+        maxBuffer: 2 * 1024 * 1024,
+      });
+
+    if (relPath === "*") {
+      if (action === "stage") {
+        await run(["add", "-A"]);
+      } else {
+        try {
+          await run(["reset", "HEAD"]);
+        } catch {
+          await run(["rm", "--cached", "-r", "."]);
+        }
+      }
+    } else {
+      const fullPath = this.resolveSafeProjectPath(project, relPath);
+      const cleanRel = path.relative(project.rootPath, fullPath).replace(/\\/g, "/");
+      if (action === "stage") {
+        await run(["add", "--", cleanRel]);
+      } else {
+        try {
+          await run(["reset", "HEAD", "--", cleanRel]);
+        } catch {
+          await run(["rm", "--cached", "--", cleanRel]);
+        }
+      }
+    }
+
+    return this.getGitSummary(id);
+  }
+
+  private normalizeRemoteUrl(rawUrl: string): string {
+    const trimmed = rawUrl.trim();
+    if (!trimmed) {
+      throw new Error("Indica la URL del repositorio remoto.");
+    }
+    if (trimmed.startsWith("-")) {
+      throw new Error("La URL del remoto no es válida.");
+    }
+    // Allow local paths or file:// URLs (useful for local bare repos or testing)
+    if (trimmed.startsWith("file://") || (path.isAbsolute(trimmed) && fs.existsSync(trimmed))) {
+      return trimmed;
+    }
+    return parseGitRepoUrl(trimmed).normalizedUrl;
+  }
+
+  private formatGitExecError(err: unknown, fallback: string): string {
+    const e = err as { stderr?: string; stdout?: string; message?: string };
+    const raw = (e.stderr || e.stdout || e.message || fallback).trim();
+    if (/Author identity unknown|unable to auto-detect email/i.test(raw)) {
+      return "Git no tiene configurados tu nombre/email. Ejecuta una vez: git config --global user.name \"Tu Nombre\" y git config --global user.email \"tu@email.com\".";
+    }
+    if (/Authentication failed|could not read Username|Permission denied \(publickey\)/i.test(raw)) {
+      return "Error de autenticación con el remoto. Verifica tus credenciales de Git (Git Credential Manager, token HTTPS o clave SSH).";
+    }
+    return raw.slice(0, 420) || fallback;
+  }
+
+  async initGitRepo(
+    id: string,
+    options?: { defaultBranch?: string; remoteUrl?: string }
+  ): Promise<{ git: ProjectGitSummary; message: string }> {
+    const project = this.get(id);
+    if (!project) throw new Error(`Proyecto no encontrado: ${id}`);
+
+    const branch = options?.defaultBranch?.trim() || "main";
+    if (!/^[A-Za-z0-9._/-]+$/.test(branch) || branch.startsWith("-")) {
+      throw new Error("Nombre de rama inicial no válido.");
+    }
+
+    const stack = detectProjectStack(project.rootPath);
+    if (!stack.isGitRepo) {
+      try {
+        await execFileAsync("git", ["init", "-b", branch], {
+          cwd: project.rootPath,
+          windowsHide: true,
+          timeout: 15_000,
+        });
+      } catch {
+        await execFileAsync("git", ["init"], {
+          cwd: project.rootPath,
+          windowsHide: true,
+          timeout: 15_000,
+        });
+      }
+    }
+
+    let message = `Repositorio Git inicializado en la rama "${branch}".`;
+    if (options?.remoteUrl?.trim()) {
+      const normalized = this.normalizeRemoteUrl(options.remoteUrl);
+      await this.setGitRemote(id, normalized, "origin");
+      message = `Repositorio Git inicializado y vinculado a origin (${normalized}).`;
+    }
+
+    return { git: await this.getGitSummary(id), message };
+  }
+
+  async setGitRemote(
+    id: string,
+    remoteUrl: string,
+    remoteName = "origin"
+  ): Promise<{ git: ProjectGitSummary; remoteUrl: string }> {
+    const project = this.get(id);
+    if (!project) throw new Error(`Proyecto no encontrado: ${id}`);
+    const cleanName = remoteName.trim() || "origin";
+    if (!/^[A-Za-z0-9._-]+$/.test(cleanName)) {
+      throw new Error("Nombre de remoto no válido.");
+    }
+    const normalized = this.normalizeRemoteUrl(remoteUrl);
+
+    const { stdout: existingOut } = await execFileAsync("git", ["remote"], {
+      cwd: project.rootPath,
+      windowsHide: true,
+      timeout: 10_000,
+    });
+    const remotes = existingOut
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    try {
+      if (remotes.includes(cleanName)) {
+        await execFileAsync("git", ["remote", "set-url", cleanName, normalized], {
+          cwd: project.rootPath,
+          windowsHide: true,
+          timeout: 10_000,
+        });
+      } else {
+        await execFileAsync("git", ["remote", "add", cleanName, normalized], {
+          cwd: project.rootPath,
+          windowsHide: true,
+          timeout: 10_000,
+        });
+      }
+    } catch (err) {
+      throw new Error(this.formatGitExecError(err, "No se pudo configurar el repositorio remoto."));
+    }
+
+    return { git: await this.getGitSummary(id), remoteUrl: normalized };
+  }
+
+  async commitGit(
+    id: string,
+    message: string,
+    stageAll = false
+  ): Promise<{ git: ProjectGitSummary; output: string }> {
+    const project = this.get(id);
+    if (!project) throw new Error(`Proyecto no encontrado: ${id}`);
+    const trimmedMsg = message.trim();
+    if (!trimmedMsg) {
+      throw new Error("Escribe un mensaje de commit antes de confirmar.");
+    }
+
+    try {
+      if (stageAll) {
+        await execFileAsync("git", ["add", "-A"], {
+          cwd: project.rootPath,
+          windowsHide: true,
+          timeout: 20_000,
+        });
+      }
+
+      const { stdout: cached } = await execFileAsync("git", ["diff", "--cached", "--name-only"], {
+        cwd: project.rootPath,
+        windowsHide: true,
+        timeout: 10_000,
+      });
+      if (!cached.trim()) {
+        throw new Error(
+          "No hay cambios en stage para confirmar. Añade archivos a stage (+) o usa 'Stage todo y Commit'."
+        );
+      }
+
+      const { stdout } = await execFileAsync("git", ["commit", "-m", trimmedMsg], {
+        cwd: project.rootPath,
+        windowsHide: true,
+        timeout: 20_000,
+        maxBuffer: 2 * 1024 * 1024,
+      });
+      return {
+        git: await this.getGitSummary(id),
+        output: stdout.trim() || "Commit creado correctamente.",
+      };
+    } catch (err) {
+      throw new Error(this.formatGitExecError(err, "Error al crear el commit."));
+    }
+  }
+
+  async pushGit(id: string): Promise<{ git: ProjectGitSummary; output: string }> {
+    const project = this.get(id);
+    if (!project) throw new Error(`Proyecto no encontrado: ${id}`);
+    const summary = await this.getGitSummary(id);
+    if (!summary.isGitRepo) {
+      throw new Error("Esta carpeta no es un repositorio Git.");
+    }
+    if (!summary.remoteName || !summary.remoteUrl) {
+      throw new Error("No hay ningún repositorio remoto vinculado. Vincula un remoto (ej. GitHub) antes de hacer push.");
+    }
+
+    const args = summary.upstream
+      ? ["push"]
+      : ["push", "-u", summary.remoteName, summary.branch || "HEAD"];
+
+    try {
+      const { stdout, stderr } = await execFileAsync("git", args, {
+        cwd: project.rootPath,
+        windowsHide: true,
+        timeout: 60_000,
+        maxBuffer: 4 * 1024 * 1024,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      });
+      const combined = [stdout, stderr].map((s) => s.trim()).filter(Boolean).join("\n");
+      return {
+        git: await this.getGitSummary(id),
+        output: combined || `Push completado en ${summary.remoteName}.`,
+      };
+    } catch (err) {
+      throw new Error(this.formatGitExecError(err, "No se pudo hacer push al repositorio remoto."));
+    }
+  }
+
+  async pullGit(id: string): Promise<{ git: ProjectGitSummary; output: string }> {
+    const project = this.get(id);
+    if (!project) throw new Error(`Proyecto no encontrado: ${id}`);
+    const summary = await this.getGitSummary(id);
+    if (!summary.isGitRepo) {
+      throw new Error("Esta carpeta no es un repositorio Git.");
+    }
+    if (!summary.remoteName || !summary.remoteUrl) {
+      throw new Error("No hay ningún repositorio remoto vinculado para hacer pull.");
+    }
+
+    const args = summary.upstream
+      ? ["pull", "--ff-only"]
+      : ["pull", summary.remoteName, summary.branch || "main"];
+
+    try {
+      const { stdout, stderr } = await execFileAsync("git", args, {
+        cwd: project.rootPath,
+        windowsHide: true,
+        timeout: 60_000,
+        maxBuffer: 4 * 1024 * 1024,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      });
+      const combined = [stdout, stderr].map((s) => s.trim()).filter(Boolean).join("\n");
+      return {
+        git: await this.getGitSummary(id),
+        output: combined || "Repositorio actualizado desde el remoto.",
+      };
+    } catch (err) {
+      throw new Error(this.formatGitExecError(err, "No se pudo hacer pull desde el repositorio remoto."));
+    }
+  }
+
+  async checkoutGitBranch(
+    id: string,
+    branchName: string,
+    create = false
+  ): Promise<{ git: ProjectGitSummary; branch: string }> {
+    const project = this.get(id);
+    if (!project) throw new Error(`Proyecto no encontrado: ${id}`);
+    const clean = branchName.trim();
+    if (
+      !clean ||
+      clean.startsWith("-") ||
+      clean.startsWith("/") ||
+      clean.endsWith("/") ||
+      clean.includes("..") ||
+      clean.includes("@{") ||
+      !/^[A-Za-z0-9._/-]+$/.test(clean)
+    ) {
+      throw new Error(`Nombre de rama no válido: "${branchName}"`);
+    }
+
+    const args = create ? ["checkout", "-b", clean] : ["checkout", clean];
+    try {
+      await execFileAsync("git", args, {
+        cwd: project.rootPath,
+        windowsHide: true,
+        timeout: 15_000,
+      });
+    } catch (err) {
+      throw new Error(
+        this.formatGitExecError(
+          err,
+          create
+            ? `No se pudo crear la rama "${clean}".`
+            : `No se pudo cambiar a la rama "${clean}".`
+        )
+      );
+    }
+
+    return { git: await this.getGitSummary(id), branch: clean };
   }
 
   /**
