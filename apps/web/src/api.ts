@@ -28,6 +28,7 @@ import type {
   ModelSpec,
   OAuthFlowMethod,
   OAuthFlowState,
+  PendingRewindUndo,
   PermissionMode,
   ProjectDefinition,
   ProjectFilePreview,
@@ -39,6 +40,7 @@ import type {
   RewindMode,
   RewindPreview,
   RewindResult,
+  RewindUndoResult,
   SessionCompaction,
   SessionContextStatus,
   SkillDefinition,
@@ -257,9 +259,27 @@ export const api = {
       messages: ChatMessage[];
       compactions: SessionCompaction[];
       checkpoints: FileCheckpoint[];
+      pendingUndo?: PendingRewindUndo | null;
     }>(`/api/sessions/${encodeURIComponent(id)}/rewind`, {
       method: "POST",
       body: JSON.stringify({ targetMessageId, mode }),
+    }),
+
+  getPendingRewindUndo: (id: string) =>
+    requestJson<{ undo: PendingRewindUndo | null }>(
+      `/api/sessions/${encodeURIComponent(id)}/rewind/undo`
+    ),
+
+  undoRewind: (id: string, undoId: string) =>
+    requestJson<{
+      result: RewindUndoResult;
+      messages: ChatMessage[];
+      compactions: SessionCompaction[];
+      checkpoints: FileCheckpoint[];
+      pendingUndo?: PendingRewindUndo | null;
+    }>(`/api/sessions/${encodeURIComponent(id)}/rewind/undo`, {
+      method: "POST",
+      body: JSON.stringify({ undoId }),
     }),
 
   forkSession: (

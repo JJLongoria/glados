@@ -865,8 +865,30 @@ export const RewindResultSchema = z.object({
   restoredFiles: z.array(z.string()),
   deletedFiles: z.array(z.string()),
   errors: z.array(z.string()),
+  undoId: z.string().nullable().optional(),
+  undoExpiresAt: z.string().nullable().optional(),
 });
 export type RewindResult = z.infer<typeof RewindResultSchema>;
+
+export const PendingRewindUndoSchema = z.object({
+  undoId: z.string(),
+  sessionId: z.string(),
+  mode: RewindModeSchema,
+  removedMessages: z.number().int().nonnegative(),
+  affectedFiles: z.number().int().nonnegative(),
+  createdAt: z.string(),
+  expiresAt: z.string(),
+});
+export type PendingRewindUndo = z.infer<typeof PendingRewindUndoSchema>;
+
+export const RewindUndoResultSchema = z.object({
+  mode: RewindModeSchema,
+  restoredMessages: z.number().int().nonnegative(),
+  restoredFiles: z.array(z.string()),
+  deletedFiles: z.array(z.string()),
+  errors: z.array(z.string()),
+});
+export type RewindUndoResult = z.infer<typeof RewindUndoResultSchema>;
 
 // ============================================================================
 // Chat Fork & FinOps Usage Telemetry (Phase 14)

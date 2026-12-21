@@ -1130,6 +1130,29 @@ export class GladosDatabase {
     }
   }
 
+  restoreFileCheckpoints(checkpoints: StoredFileCheckpoint[]): void {
+    if (checkpoints.length === 0) return;
+    const stmt = this.db.prepare(
+      `INSERT OR IGNORE INTO file_checkpoints (
+        id, session_id, message_id, tool_name, file_path, existed_before,
+        before_content, after_content, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    for (const cp of checkpoints) {
+      stmt.run(
+        cp.id,
+        cp.sessionId,
+        cp.messageId,
+        cp.toolName,
+        cp.filePath,
+        cp.existedBefore ? 1 : 0,
+        cp.beforeContent,
+        cp.afterContent,
+        cp.createdAt
+      );
+    }
+  }
+
   truncateMessagesByIds(sessionId: string, messageIds: string[]): number {
     if (messageIds.length === 0) return 0;
     const delMsg = this.db.prepare(`DELETE FROM messages WHERE session_id = ? AND id = ?`);
@@ -1148,6 +1171,76 @@ export class GladosDatabase {
       .prepare(`UPDATE sessions SET updated_at = ? WHERE id = ?`)
       .run(new Date().toISOString(), sessionId);
     return removed;
+  }
+
+  restoreTruncatedMessages(
+    sessionId: string,
+    messages: ChatMessage[],
+    compactions: SessionCompaction[]
+  ): number {
+    const insertMsg = this.db.prepare(
+      `INSERT OR IGNORE INTO messages (
+        id, session_id, role, content, agent_name, model,
+        tool_calls_json, subagents_json, blocks_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    const delFts = this.db.prepare(
+      `DELETE FROM messages_fts WHERE session_id = ? AND message_id = ?`
+    );
+    const insertFts = this.db.prepare(
+      `INSERT INTO messages_fts (message_id, session_id, content) VALUES (?, ?, ?)`
+    );
+    const insertComp = this.db.prepare(
+      `INSERT OR IGNORE INTO session_compactions (
+        id, session_id, cutoff_message_id, summary, focus, transcript_path,
+        tokens_before, tokens_after, compacted_count, trigger, model_used, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+
+    let restored = 0;
+    for (const msg of messages) {
+      const res = insertMsg.run(
+        msg.id,
+        sessionId,
+        msg.role,
+        msg.content,
+        msg.agentName ?? null,
+        msg.model ?? null,
+        msg.toolCalls ? JSON.stringify(msg.toolCalls) : null,
+        msg.subagents ? JSON.stringify(msg.subagents) : null,
+        msg.blocks ? JSON.stringify(msg.blocks) : null,
+        msg.createdAt
+      );
+      if (Number(res.changes) > 0) {
+        delFts.run(sessionId, msg.id);
+        insertFts.run(msg.id, sessionId, msg.content);
+        restored += 1;
+      }
+    }
+
+    for (const comp of compactions) {
+      insertComp.run(
+        comp.id,
+        sessionId,
+        comp.cutoffMessageId,
+        comp.summary,
+        comp.focus ?? null,
+        comp.transcriptPath,
+        comp.tokensBefore,
+        comp.tokensAfter,
+        comp.compactedCount,
+        comp.trigger,
+        comp.modelUsed,
+        comp.createdAt
+      );
+    }
+
+    if (restored > 0 || compactions.length > 0) {
+      this.db
+        .prepare(`UPDATE sessions SET updated_at = ? WHERE id = ?`)
+        .run(new Date().toISOString(), sessionId);
+    }
+    return restored;
   }
 
   // ==========================================================================

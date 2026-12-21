@@ -152,6 +152,10 @@ const RewindExecuteSchema = z.object({
   mode: RewindModeSchema,
 });
 
+const RewindUndoSchema = z.object({
+  undoId: z.string().min(1),
+});
+
 const ForkExecuteSchema = z.object({
   targetMessageId: z.string().min(1),
   fileMode: ForkFileModeSchema.default("keep_files"),
@@ -491,6 +495,7 @@ export function createHonoApp(deps: AppDependencies): Hono {
   app.delete("/api/sessions/:id", (c) => {
     const id = c.req.param("id");
     deps.hitlGate.clearSession(id);
+    deps.checkpointManager?.clearSessionUndo(id);
     deps.database.deleteSession(id);
     return c.json({ ok: true });
   });
@@ -605,7 +610,40 @@ export function createHonoApp(deps: AppDependencies): Hono {
       messages: deps.database.getMessages(id),
       compactions: deps.database.listCompactions(id),
       checkpoints: deps.checkpointManager.listSessionCheckpoints(id),
+      pendingUndo: deps.checkpointManager.getPendingUndo(id),
     });
+  });
+
+  app.get("/api/sessions/:id/rewind/undo", (c) => {
+    const id = c.req.param("id");
+    const session = deps.database.getSession(id);
+    if (!session) return c.json({ error: "Session not found" }, 404);
+    return c.json({
+      undo: deps.checkpointManager?.getPendingUndo(id) ?? null,
+    });
+  });
+
+  app.post("/api/sessions/:id/rewind/undo", async (c) => {
+    const id = c.req.param("id");
+    const session = deps.database.getSession(id);
+    if (!session) return c.json({ error: "Session not found" }, 404);
+    if (!deps.checkpointManager) {
+      return c.json({ error: "Checkpoint manager not initialized" }, 503);
+    }
+    const body = RewindUndoSchema.parse(await c.req.json());
+    try {
+      const result = deps.checkpointManager.undoRewind(id, body.undoId);
+      return c.json({
+        result,
+        messages: deps.database.getMessages(id),
+        compactions: deps.database.listCompactions(id),
+        checkpoints: deps.checkpointManager.listSessionCheckpoints(id),
+        pendingUndo: deps.checkpointManager.getPendingUndo(id),
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return c.json({ error: message }, 410);
+    }
   });
 
   app.post("/api/sessions/:id/fork", async (c) => {

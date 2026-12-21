@@ -429,6 +429,8 @@ export class ReactEngine {
       role: "user",
       content: persistedContent,
     });
+    // Moving forward with a new turn invalidates any pending Rewind Undo snapshot for this session
+    this.checkpointManager?.clearSessionUndo(params.sessionId);
 
     const activeProject =
       session.projectId && this.projectManager

@@ -2183,6 +2183,80 @@ await server.connect(transport);
     });
     expect(keySave.status).toBe(200);
     expect(secrets.get("websearch:tavily")).toBe("tvly-test-key");
+
+    // 6. Grace-period Undo Rewind (restores truncated messages, checkpoints, edited & newly created files)
+    const fileNew = path.join(workDir, "new-module.ts");
+    fs.writeFileSync(fileA, "export const v = 2;\n", "utf8");
+    fs.writeFileSync(fileNew, "export const created = true;\n", "utf8");
+    checkpointManager.recordMutation({
+      sessionId: origSess.id,
+      messageId: m3.id,
+      toolName: "fs_write",
+      filePath: fileNew,
+      existedBefore: false,
+      beforeContent: null,
+      afterContent: "export const created = true;\n",
+    });
+
+    const rewindRes = await app.request(`/api/sessions/${origSess.id}/rewind`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        targetMessageId: m2.id,
+        mode: "conversation_and_files",
+      }),
+    });
+    expect(rewindRes.status).toBe(200);
+    const rewindJson = (await rewindRes.json()) as {
+      result: { removedMessages: number; undoId: string | null; undoExpiresAt: string | null };
+      messages: Array<{ id: string }>;
+      pendingUndo: { undoId: string; removedMessages: number; affectedFiles: number } | null;
+    };
+    expect(rewindJson.result.removedMessages).toBe(2);
+    expect(rewindJson.result.undoId).toBeTruthy();
+    expect(rewindJson.result.undoExpiresAt).toBeTruthy();
+    expect(rewindJson.messages).toHaveLength(2);
+    expect(rewindJson.pendingUndo?.undoId).toBe(rewindJson.result.undoId);
+    expect(fs.readFileSync(fileA, "utf8")).toBe("export const v = 1;\n");
+    expect(fs.existsSync(fileNew)).toBe(false);
+
+    // GET /rewind/undo exposes the active grace-period undo snapshot
+    const pendingRes = await app.request(`/api/sessions/${origSess.id}/rewind/undo`);
+    expect(pendingRes.status).toBe(200);
+    const pendingJson = (await pendingRes.json()) as { undo: { undoId: string } | null };
+    expect(pendingJson.undo?.undoId).toBe(rewindJson.result.undoId);
+
+    // POST /rewind/undo reverses the entire Rewind (messages, FTS5, checkpoints, edited & deleted files)
+    const undoRes = await app.request(`/api/sessions/${origSess.id}/rewind/undo`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ undoId: rewindJson.result.undoId }),
+    });
+    expect(undoRes.status).toBe(200);
+    const undoJson = (await undoRes.json()) as {
+      result: { restoredMessages: number; restoredFiles: string[]; errors: string[] };
+      messages: Array<{ id: string; content: string }>;
+      checkpoints: Array<{ id: string }>;
+      pendingUndo: null;
+    };
+    expect(undoJson.result.restoredMessages).toBe(2);
+    expect(undoJson.result.restoredFiles).toHaveLength(2);
+    expect(undoJson.result.errors).toHaveLength(0);
+    expect(undoJson.messages).toHaveLength(4);
+    expect(undoJson.messages.some((m) => m.id === m3.id)).toBe(true);
+    expect(undoJson.checkpoints.length).toBeGreaterThanOrEqual(2);
+    expect(undoJson.pendingUndo).toBeNull();
+    expect(fs.readFileSync(fileA, "utf8")).toBe("export const v = 2;\n");
+    expect(fs.existsSync(fileNew)).toBe(true);
+    expect(fs.readFileSync(fileNew, "utf8")).toBe("export const created = true;\n");
+
+    // Reusing an already consumed undoId returns 410 Gone
+    const reuseRes = await app.request(`/api/sessions/${origSess.id}/rewind/undo`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ undoId: rewindJson.result.undoId }),
+    });
+    expect(reuseRes.status).toBe(410);
   });
 });
 

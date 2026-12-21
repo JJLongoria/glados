@@ -4,6 +4,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Clock,
   Cpu,
   FileArchive,
   FileCode2,
@@ -28,6 +29,7 @@ import {
   Sparkles,
   Square,
   Trash2,
+  Undo2,
   Volume2,
   VolumeX,
   Wrench,
@@ -44,6 +46,7 @@ import type {
   ForkFileMode,
   GladosConfig,
   HitlDecision,
+  PendingRewindUndo,
   PermissionMode,
   ProjectDefinition,
   PublicProviderStatus,
@@ -303,6 +306,9 @@ export function ChatView({
   } | null>(null);
   const [forking, setForking] = useState(false);
   const [rewindNotice, setRewindNotice] = useState<string | null>(null);
+  const [pendingUndo, setPendingUndo] = useState<PendingRewindUndo | null>(null);
+  const [undoRemainingSec, setUndoRemainingSec] = useState(0);
+  const [undoingRewind, setUndoingRewind] = useState(false);
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(config.permissionMode);
   const [desktopMode, setDesktopMode] = useState<DesktopMode>("off");
   const [voiceSettingsOpen, setVoiceSettingsOpen] = useState(false);
@@ -491,6 +497,11 @@ export function ChatView({
       setSelectedProjectId(projectScope ? projectScope.id : (res.session.projectId ?? ""));
       setStreamError(null);
       setRewindNotice(null);
+      setPendingUndo(null);
+      void api
+        .getPendingRewindUndo(activeSessionId)
+        .then((u) => setPendingUndo(u.undo ?? null))
+        .catch(() => setPendingUndo(null));
       void refreshContext(activeSessionId, nextModel || config.defaultModel);
     });
     const loadArtifacts = async () => {
@@ -536,6 +547,30 @@ export function ChatView({
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, streamText, liveTools, liveSubagents, liveBlocks]);
+
+  // Live countdown for grace-period Rewind Undo banner
+  useEffect(() => {
+    if (!pendingUndo) {
+      setUndoRemainingSec(0);
+      return;
+    }
+    const computeRemaining = () =>
+      Math.max(0, Math.ceil((Date.parse(pendingUndo.expiresAt) - Date.now()) / 1000));
+    const initial = computeRemaining();
+    setUndoRemainingSec(initial);
+    if (initial <= 0) {
+      setPendingUndo(null);
+      return;
+    }
+    const timer = setInterval(() => {
+      const rem = computeRemaining();
+      setUndoRemainingSec(rem);
+      if (rem <= 0) {
+        setPendingUndo(null);
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [pendingUndo]);
 
   // Live elapsed seconds ticker while GLaDOS is streaming/generating
   useEffect(() => {
@@ -805,6 +840,8 @@ export function ChatView({
       if (res.result.errors.length > 0) {
         parts.push(`${res.result.errors.length} aviso(s): ${res.result.errors[0]}`);
       }
+      const nextPending = res.pendingUndo ?? null;
+      setPendingUndo(nextPending);
       setRewindNotice(
         parts.length > 0
           ? `Rewind completado: ${parts.join(" · ")}.`
@@ -816,6 +853,48 @@ export function ChatView({
     } finally {
       setRewinding(false);
     }
+  };
+
+  const handleUndoRewind = async () => {
+    if (!activeSessionId || !pendingUndo || undoingRewind || isStreaming) return;
+    setUndoingRewind(true);
+    setStreamError(null);
+    try {
+      const res = await api.undoRewind(activeSessionId, pendingUndo.undoId);
+      setMessages(res.messages);
+      setCompactions(res.compactions);
+      setPendingUndo(res.pendingUndo ?? null);
+      const parts: string[] = [];
+      if (res.result.restoredMessages > 0) {
+        parts.push(`${res.result.restoredMessages} mensaje(s) recuperado(s)`);
+      }
+      if (res.result.restoredFiles.length > 0) {
+        parts.push(`${res.result.restoredFiles.length} fichero(s) restaurado(s)`);
+      }
+      if (res.result.deletedFiles.length > 0) {
+        parts.push(`${res.result.deletedFiles.length} fichero(s) limpiado(s)`);
+      }
+      if (res.result.errors.length > 0) {
+        parts.push(`${res.result.errors.length} aviso(s): ${res.result.errors[0]}`);
+      }
+      setRewindNotice(
+        parts.length > 0
+          ? `Rewind deshecho: ${parts.join(" · ")}.`
+          : "Rewind deshecho."
+      );
+      void refreshContext(activeSessionId, modelOverride || config.defaultModel);
+    } catch (err) {
+      setPendingUndo(null);
+      setStreamError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUndoingRewind(false);
+    }
+  };
+
+  const formatCountdown = (sec: number): string => {
+    const mins = Math.floor(sec / 60);
+    const rem = sec % 60;
+    return `${String(mins).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
   };
 
   const handleOpenFork = async (targetMessage: ChatMessage) => {
@@ -1016,6 +1095,7 @@ export function ChatView({
     setInput("");
     setAttachments([]);
     setStreamError(null);
+    setPendingUndo(null);
 
     sendWs({
       type: "chat.send",
@@ -1942,7 +2022,61 @@ export function ChatView({
             </div>
           )}
 
-          {rewindNotice && (
+          {pendingUndo && (
+            <div className="max-w-3xl p-3.5 rounded-xl bg-amber-950/40 border border-[#ff8c1a]/70 text-amber-100 text-xs flex flex-wrap items-center justify-between gap-3 shadow-lg">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Undo2 className="w-4 h-4 text-[#ff8c1a] shrink-0" />
+                <div className="min-w-0">
+                  <div className="font-medium text-amber-100">
+                    {rewindNotice ??
+                      `Rewind aplicado (${pendingUndo.removedMessages} mensaje(s)${
+                        pendingUndo.affectedFiles > 0
+                          ? ` · ${pendingUndo.affectedFiles} fichero(s)`
+                          : ""
+                      }).`}
+                  </div>
+                  <div className="text-[11px] text-amber-200/75 flex items-center gap-1.5 mt-0.5">
+                    <Clock className="w-3 h-3 shrink-0" />
+                    <span>
+                      Puedes deshacerlo durante{" "}
+                      <span className="font-mono text-amber-200 font-semibold">
+                        {formatCountdown(undoRemainingSec)}
+                      </span>{" "}
+                      (antes de enviar un nuevo mensaje).
+                    </span>
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={undoingRewind || isStreaming}
+                  onClick={() => void handleUndoRewind()}
+                  className="px-3 py-1.5 rounded-lg bg-[#ff8c1a] hover:bg-[#ff9c38] text-[#0b0d11] font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  {undoingRewind ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Undo2 className="w-3.5 h-3.5" />
+                  )}
+                  Deshacer Rewind
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPendingUndo(null);
+                    setRewindNotice(null);
+                  }}
+                  title="Descartar aviso"
+                  className="p-1 text-amber-300/70 hover:text-white cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {rewindNotice && !pendingUndo && (
             <div className="max-w-3xl p-3.5 rounded-xl bg-cyan-950/40 border border-cyan-700/60 text-cyan-200 text-xs flex items-center justify-between gap-2">
               <span className="flex items-center gap-2">
                 <RotateCcw className="w-3.5 h-3.5 shrink-0" />
@@ -2322,28 +2456,34 @@ export function ChatView({
                 </div>
               </div>
 
-              <div className="px-5 py-3.5 bg-[#0e121a] border-t border-[#252e40] flex items-center justify-end gap-2">
-                <button
-                  type="button"
-                  disabled={rewinding}
-                  onClick={() => setRewindModal(null)}
-                  className="px-3.5 py-2 rounded-lg bg-[#171c28] hover:bg-[#222b3e] text-xs text-slate-300 hover:text-white cursor-pointer disabled:opacity-50"
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="button"
-                  disabled={rewinding}
-                  onClick={() => void handleConfirmRewind(rewindModal.selectedMode)}
-                  className="px-4 py-2 rounded-lg bg-[#ff8c1a] hover:bg-[#ff9c38] text-[#0b0d11] text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                >
-                  {rewinding ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <RotateCcw className="w-3.5 h-3.5" />
-                  )}
-                  Confirmar Rewind
-                </button>
+              <div className="px-5 py-3.5 bg-[#0e121a] border-t border-[#252e40] flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] text-slate-400 flex items-center gap-1.5">
+                  <Undo2 className="w-3.5 h-3.5 text-amber-400/80 shrink-0" />
+                  Tendrás 15 min para deshacer el Rewind si cambias de opinión.
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={rewinding}
+                    onClick={() => setRewindModal(null)}
+                    className="px-3.5 py-2 rounded-lg bg-[#171c28] hover:bg-[#222b3e] text-xs text-slate-300 hover:text-white cursor-pointer disabled:opacity-50"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="button"
+                    disabled={rewinding}
+                    onClick={() => void handleConfirmRewind(rewindModal.selectedMode)}
+                    className="px-4 py-2 rounded-lg bg-[#ff8c1a] hover:bg-[#ff9c38] text-[#0b0d11] text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    {rewinding ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <RotateCcw className="w-3.5 h-3.5" />
+                    )}
+                    Confirmar Rewind
+                  </button>
+                </div>
               </div>
             </div>
           </div>
