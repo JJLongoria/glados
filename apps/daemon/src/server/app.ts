@@ -13,6 +13,7 @@ import {
   McpServerConfigSchema,
   OAuthFlowMethodSchema,
   PermissionModeSchema,
+  ArtifactTypeSchema,
   ProjectTypeSchema,
   ProviderEntrySchema,
   RewindModeSchema,
@@ -91,6 +92,7 @@ const ConfigPatchSchema = z.object({
   fastModel: z.string().optional(),
   vaultPath: z.string().min(1).optional(),
   workspacePath: z.string().min(1).optional(),
+  projectsRootPath: z.string().min(1).optional(),
   permissionMode: PermissionModeSchema.optional(),
   autoCompactEnabled: z.boolean().optional(),
   autoCompactThresholdPercent: z.number().min(40).max(95).optional(),
@@ -131,7 +133,7 @@ const SessionPatchSchema = z.object({
 
 const ProjectCreateSchema = z.object({
   name: z.string().min(1),
-  rootPath: z.string().min(1),
+  rootPath: z.string().optional(),
   description: z.string().optional(),
   type: ProjectTypeSchema.optional(),
   defaultModel: z.string().nullable().optional(),
@@ -596,6 +598,159 @@ export function createHonoApp(deps: AppDependencies): Hono {
   });
 
   // --------------------------------------------------------------------------
+  // Artifacts / Live Canvas (Phase 13)
+  // --------------------------------------------------------------------------
+
+  app.get("/api/sessions/:id/artifacts", (c) => {
+    const id = c.req.param("id");
+    const session = deps.database.getSession(id);
+    if (!session) return c.json({ error: "Session not found" }, 404);
+    return c.json({ artifacts: deps.database.listArtifacts(id) });
+  });
+
+  app.post("/api/sessions/:id/artifacts", async (c) => {
+    const id = c.req.param("id");
+    const session = deps.database.getSession(id);
+    if (!session) return c.json({ error: "Session not found" }, 404);
+    const body = z
+      .object({
+        title: z.string().min(1).max(160),
+        type: ArtifactTypeSchema,
+        content: z.string(),
+        language: z.string().nullable().optional(),
+        summary: z.string().max(240).optional(),
+      })
+      .parse(await c.req.json());
+
+    const artifact = deps.database.createArtifact({
+      sessionId: id,
+      projectId: session.projectId ?? null,
+      title: body.title,
+      type: body.type,
+      language: body.language ?? null,
+      content: body.content,
+      summary: body.summary ?? "Creado manualmente por el usuario",
+      author: "user",
+    });
+    deps.broadcastWs?.({
+      type: "chat.artifact",
+      sessionId: id,
+      action: "created",
+      artifact,
+    });
+    return c.json({ artifact }, 201);
+  });
+
+  app.get("/api/projects/:id/artifacts", (c) => {
+    const id = c.req.param("id");
+    return c.json({ artifacts: deps.database.listProjectArtifacts(id) });
+  });
+
+  app.get("/api/artifacts/:id", (c) => {
+    const id = c.req.param("id");
+    const artifact = deps.database.getArtifact(id);
+    if (!artifact) return c.json({ error: "Artifact not found" }, 404);
+    const versions = deps.database.listArtifactVersions(id);
+    return c.json({ artifact, versions });
+  });
+
+  app.put("/api/artifacts/:id", async (c) => {
+    const id = c.req.param("id");
+    const existing = deps.database.getArtifact(id);
+    if (!existing) return c.json({ error: "Artifact not found" }, 404);
+    const body = z
+      .object({
+        title: z.string().min(1).max(160).optional(),
+        content: z.string(),
+        summary: z.string().max(240).optional(),
+      })
+      .parse(await c.req.json());
+
+    const artifact = deps.database.updateArtifact(id, {
+      title: body.title,
+      content: body.content,
+      summary: body.summary ?? "Editado manualmente por el usuario",
+      author: "user",
+    });
+    const versions = deps.database.listArtifactVersions(id);
+    deps.broadcastWs?.({
+      type: "chat.artifact",
+      sessionId: artifact.sessionId,
+      action: "updated",
+      artifact,
+    });
+    return c.json({ artifact, versions });
+  });
+
+  app.delete("/api/artifacts/:id", (c) => {
+    const id = c.req.param("id");
+    const ok = deps.database.deleteArtifact(id);
+    if (!ok) return c.json({ error: "Artifact not found" }, 404);
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/artifacts/:id/save-to-vault", async (c) => {
+    const id = c.req.param("id");
+    const artifact = deps.database.getArtifact(id);
+    if (!artifact) return c.json({ error: "Artifact not found" }, 404);
+    const body = (await c.req.json().catch(() => ({}))) as { notePath?: string };
+    const slug =
+      artifact.title
+        .toLowerCase()
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, "") || "artifact";
+    const notePath = body.notePath?.trim() || `Artifacts/${slug}.md`;
+
+    const bodyMd =
+      artifact.type === "markdown"
+        ? artifact.content
+        : `\`\`\`${artifact.language || artifact.type}\n${artifact.content}\n\`\`\``;
+    const fullNote = [
+      "---",
+      `title: "${artifact.title.replace(/"/g, '\\"')}"`,
+      `tags: [artifact, ${artifact.type}]`,
+      `artifact_version: ${artifact.version}`,
+      "---",
+      "",
+      `# ${artifact.title}`,
+      "",
+      bodyMd,
+      "",
+    ].join("\n");
+
+    const note = deps.vault.writeNote(notePath, fullNote);
+    return c.json({ note });
+  });
+
+  app.post("/api/artifacts/:id/save-to-project", async (c) => {
+    const id = c.req.param("id");
+    const artifact = deps.database.getArtifact(id);
+    if (!artifact) return c.json({ error: "Artifact not found" }, 404);
+    const body = z
+      .object({
+        projectId: z.string().nullable().optional(),
+        relativePath: z.string().min(1),
+      })
+      .parse(await c.req.json());
+
+    const targetProjectId = body.projectId ?? artifact.projectId ?? null;
+    const project = targetProjectId ? deps.projectManager?.get(targetProjectId) : undefined;
+    const baseRoot = path.resolve(project?.rootPath ?? deps.configStore.get().workspacePath);
+    const cleanRel = body.relativePath.replace(/\\/g, "/").replace(/^\/+/, "");
+    const resolvedTarget = path.resolve(baseRoot, cleanRel);
+    const relCheck = path.relative(baseRoot, resolvedTarget);
+    if (relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
+      return c.json({ error: "La ruta debe estar dentro de la carpeta del proyecto." }, 400);
+    }
+
+    fs.mkdirSync(path.dirname(resolvedTarget), { recursive: true });
+    fs.writeFileSync(resolvedTarget, artifact.content, "utf8");
+    return c.json({ savedPath: resolvedTarget, relativePath: relCheck.replace(/\\/g, "/") });
+  });
+
+  // --------------------------------------------------------------------------
   // Multi-Workspace / Projects
   // --------------------------------------------------------------------------
 
@@ -612,6 +767,27 @@ export function createHonoApp(deps: AppDependencies): Hono {
     }
     const body = ProjectCreateSchema.parse(await c.req.json());
     const project = deps.projectManager.create(body);
+    return c.json({ project }, 201);
+  });
+
+  app.post("/api/projects/clone", async (c) => {
+    if (!deps.projectManager) {
+      return c.json({ error: "Project manager not initialized" }, 503);
+    }
+    const body = z
+      .object({
+        repoUrl: z.string().min(1),
+        parentDir: z.string().optional(),
+        folderName: z.string().optional(),
+        branch: z.string().optional(),
+        name: z.string().optional(),
+        description: z.string().optional(),
+        type: ProjectTypeSchema.optional(),
+        defaultModel: z.string().nullable().optional(),
+        defaultAgent: z.string().nullable().optional(),
+      })
+      .parse(await c.req.json());
+    const project = await deps.projectManager.cloneFromGit(body);
     return c.json({ project }, 201);
   });
 

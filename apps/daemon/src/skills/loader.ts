@@ -86,6 +86,39 @@ Actívala cuando el usuario:
    - Díselo con claridad, ayuda directamente con tus herramientas actuales y ofrece crear una skill propia con \`skill_save\`.`,
   },
   {
+    name: "live-canvas",
+    description:
+      "Guía de trabajo colaborativo en GLaDOS Live Canvas: qué tipos de artifacts renderiza (HTML interactivo, Mermaid con zoom/pan, SVG, Markdown enriquecido con alertas GitHub, CSV, JSON y código) y cómo co-editar con el usuario sin pisar nunca sus cambios manuales.",
+    tags: ["canvas", "artifacts", "mermaid", "markdown", "colaboracion"],
+    instructions: `# Live Canvas y Co-edición de Artifacts
+
+El **Live Canvas** es el panel lateral interactivo compartido entre el usuario y los agentes de GLaDOS. Úsalo siempre que el resultado sea un entregable vivo o iterativo en lugar de volcar bloques largos en el chat.
+
+## Capacidades soportadas por tipo
+
+1. **\`html\` (iframe sandboxed):** calculadoras, dashboards, simuladores, prototipos UI interactivos.
+   - Escribe HTML/CSS/JS autocontenido (sin depender de CDNs externos salvo que sea imprescindible), tema oscuro cuidado (\`#0d1118\`, acentos \`#ff8c1a\` / \`#00c8ff\`) y diseño responsivo.
+2. **\`mermaid\`:** diagramas de arquitectura, flujo, secuencia, ER o estado. El Canvas incluye zoom, arrastre (pan) y ajuste automático.
+   - Usa etiquetas claras y entrecomilladas si llevan paréntesis o símbolos especiales (\`id["Label (info)"]\`).
+3. **\`svg\`:** gráficos vectoriales, iconos, esquemas técnicos (también con zoom y pan interactivo).
+4. **\`markdown\` (RichMarkdown):** informes, especificaciones, documentación técnica.
+   - Soporta **diagramas \`\`\`mermaid\`\`\` incrustados en vivo** con zoom/pan.
+   - Soporta **alertas GitHub** (\`> [!NOTE]\`, \`> [!TIP]\`, \`> [!IMPORTANT]\`, \`> [!WARNING]\`, \`> [!CAUTION]\`).
+   - Soporta tablas GFM, listas de tareas, imágenes con lightbox y bloques de código con botón copiar.
+5. **\`csv\` y \`json\`:** se muestran automáticamente como tablas interactivas descargables.
+6. **\`code\`:** módulos o scripts completos con numeración de líneas y lenguaje (\`language\`).
+
+## Reglas de oro de co-edición (CRÍTICO — no pises el trabajo del usuario)
+
+El usuario puede pulsar **Editar** en cualquier momento dentro del Live Canvas para modificar títulos, textos, nodos o código manualmente (eso crea una nueva versión marcada como \`editado por usuario\`).
+
+1. **Lee siempre antes de actualizar:** antes de llamar a \`artifact_update\`, ejecuta \`artifact_list\` y \`artifact_read({ artifactId })\` para revisar la última versión real.
+   - El sistema incluye un *conflict guard*: si el usuario editó un artifact manualmente, \`artifact_update\` bloqueará la escritura hasta que leas su última versión con \`artifact_read\`.
+2. **Respeta y construye sobre sus cambios:** conserva intactos los textos, ajustes, estilos o comentarios que haya añadido el usuario salvo que te pida expresamente eliminarlos o rehacerlos.
+3. **Documenta cada revisión:** incluye siempre un \`summary\` breve y descriptivo en \`artifact_update\` (ej. \`"Añadido filtro por meses respetando estilos del usuario"\`) para que el selector de versiones (\`v1\`, \`v2\`, \`v3\`…) sea claro y auditable.
+4. **Reutilización entre formatos:** si el usuario pide exportar un artifact (p. ej. meter un Mermaid dentro de un Markdown o guardarlo en un archivo del proyecto), lee primero su contenido exacto con \`artifact_read\` en lugar de reconstruirlo de memoria.`,
+  },
+  {
     name: "skill-creator",
     description:
       "Crear o actualizar una nueva skill reutilizable en formato SKILL.md (estándar agentskills.io) a partir de una instrucción o flujo completado.",
@@ -207,7 +240,7 @@ export class SkillsRegistry {
 
   private seedDefaultsOnce(): void {
     fs.mkdirSync(this.globalSkillsDir, { recursive: true });
-    const marker = path.join(this.globalSkillsDir, ".seeded-v2");
+    const marker = path.join(this.globalSkillsDir, ".seeded-v3");
     if (fs.existsSync(marker)) return;
 
     for (const starter of STARTER_SKILLS) {

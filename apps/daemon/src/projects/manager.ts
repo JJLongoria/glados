@@ -40,6 +40,62 @@ const IGNORED_TREE_DIRS = new Set([
 ]);
 const MAX_PREVIEW_BYTES = 200 * 1024;
 
+export interface ParsedGitRepoUrl {
+  normalizedUrl: string;
+  repoName: string;
+  hostLabel: string;
+}
+
+/**
+ * Validates and normalizes a Git repository URL from GitHub, GitLab, Bitbucket,
+ * Azure DevOps, generic HTTPS/SSH remotes, or `owner/repo` GitHub shorthand.
+ */
+export function parseGitRepoUrl(rawInput: string): ParsedGitRepoUrl {
+  const trimmed = rawInput.trim();
+  if (!trimmed) {
+    throw new Error("Indica una URL de repositorio Git (GitHub, GitLab, Bitbucket, SSH o owner/repo).");
+  }
+  if (trimmed.startsWith("-") || /[\r\n\0]/.test(trimmed)) {
+    throw new Error("URL de repositorio Git no válida.");
+  }
+
+  let normalizedUrl = trimmed;
+  let hostLabel = "Git";
+
+  // Shorthand `owner/repo` -> GitHub HTTPS
+  if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(trimmed)) {
+    normalizedUrl = `https://github.com/${trimmed.replace(/\.git$/i, "")}.git`;
+    hostLabel = "GitHub";
+  } else if (/^(https?:\/\/|ssh:\/\/|file:\/\/)/i.test(trimmed)) {
+    normalizedUrl = trimmed;
+    const lower = trimmed.toLowerCase();
+    if (lower.includes("github.com")) hostLabel = "GitHub";
+    else if (lower.includes("gitlab")) hostLabel = "GitLab";
+    else if (lower.includes("bitbucket")) hostLabel = "Bitbucket";
+    else if (lower.includes("dev.azure.com")) hostLabel = "Azure DevOps";
+  } else if (/^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:[A-Za-z0-9._\/-]+$/.test(trimmed)) {
+    // SCP-style SSH URL: git@github.com:owner/repo.git
+    normalizedUrl = trimmed;
+    const lower = trimmed.toLowerCase();
+    if (lower.includes("github.com")) hostLabel = "GitHub";
+    else if (lower.includes("gitlab")) hostLabel = "GitLab";
+    else if (lower.includes("bitbucket")) hostLabel = "Bitbucket";
+  } else {
+    throw new Error(
+      "Formato de repositorio no reconocido. Usa https://..., git@host:org/repo.git o usuario/repo."
+    );
+  }
+
+  const cleanedPath = normalizedUrl
+    .replace(/[?#].*$/, "")
+    .replace(/\/+$/, "")
+    .replace(/\.git$/i, "");
+  const lastSegment = cleanedPath.split(/[/:]/).filter(Boolean).pop() ?? "repo";
+  const repoName = lastSegment.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "repo";
+
+  return { normalizedUrl, repoName, hostLabel };
+}
+
 /**
  * Fast, zero-subprocess inspection of a project folder's language stack, frameworks,
  * package manager, active Git branch, and local instruction file (`GLADOS.md`/`CLAUDE.md`).
@@ -232,18 +288,61 @@ export class ProjectManager {
     return found ? this.withLiveStack(found) : undefined;
   }
 
+  getDefaultProjectsRoot(): string {
+    const cfg = this.configStore.get();
+    if (cfg.projectsRootPath?.trim()) {
+      return path.resolve(cfg.projectsRootPath.trim());
+    }
+    const ws = path.resolve(cfg.workspacePath || process.cwd());
+    const parent = path.dirname(ws);
+    return parent && parent !== ws ? parent : ws;
+  }
+
+  private sanitizeFolderName(raw: string): string {
+    const cleaned = raw
+      .trim()
+      .replace(/[\\/:*?"<>|]+/g, "-")
+      .replace(/^\.+/, "")
+      .replace(/\.+$/, "")
+      .trim();
+    if (!cleaned || cleaned === "." || cleaned === "..") {
+      throw new Error("Nombre de carpeta de proyecto no válido.");
+    }
+    return cleaned;
+  }
+
   create(input: {
     name: string;
-    rootPath: string;
+    rootPath?: string;
     description?: string;
     type?: ProjectType;
     defaultModel?: string | null;
     defaultAgent?: string | null;
   }): ProjectDefinition {
-    const cleanRoot = path.resolve(input.rootPath.trim());
-    if (!fs.existsSync(cleanRoot) || !fs.statSync(cleanRoot).isDirectory()) {
-      throw new Error(`La carpeta del proyecto no existe: ${cleanRoot}`);
+    const rawRoot = input.rootPath?.trim() ?? "";
+    let cleanRoot: string;
+
+    if (rawRoot) {
+      cleanRoot = path.resolve(rawRoot);
+      if (fs.existsSync(cleanRoot)) {
+        if (!fs.statSync(cleanRoot).isDirectory()) {
+          throw new Error(`La ruta indicada no es una carpeta: ${cleanRoot}`);
+        }
+      } else {
+        fs.mkdirSync(cleanRoot, { recursive: true });
+      }
+    } else {
+      const folderName = this.sanitizeFolderName(input.name);
+      const baseRoot = this.getDefaultProjectsRoot();
+      fs.mkdirSync(baseRoot, { recursive: true });
+      cleanRoot = path.resolve(baseRoot, folderName);
+      const relCheck = path.relative(baseRoot, cleanRoot);
+      if (relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
+        throw new Error("La carpeta del proyecto debe quedar dentro del Workspace de proyectos.");
+      }
+      fs.mkdirSync(cleanRoot, { recursive: true });
     }
+
     const now = new Date().toISOString();
     const project = ProjectDefinitionSchema.parse({
       id: crypto.randomUUID(),
@@ -306,6 +405,85 @@ export class ProjectManager {
     const existed = this.projects.delete(id);
     if (existed) this.persist();
     return existed;
+  }
+
+  /**
+   * Clones a remote Git repository (GitHub, GitLab, Bitbucket, SSH/HTTPS, etc.) into a target
+   * folder and registers it immediately as a GLaDOS Project with live stack/Git detection.
+   */
+  async cloneFromGit(input: {
+    repoUrl: string;
+    parentDir?: string;
+    folderName?: string;
+    branch?: string;
+    name?: string;
+    description?: string;
+    type?: ProjectType;
+    defaultModel?: string | null;
+    defaultAgent?: string | null;
+  }): Promise<ProjectDefinition> {
+    const parsed = parseGitRepoUrl(input.repoUrl);
+    const parentResolved = input.parentDir?.trim()
+      ? path.resolve(input.parentDir.trim())
+      : this.getDefaultProjectsRoot();
+    fs.mkdirSync(parentResolved, { recursive: true });
+
+    const rawFolder = this.sanitizeFolderName(
+      input.folderName?.trim() || input.name?.trim() || parsed.repoName
+    );
+
+    const targetDir = path.resolve(parentResolved, rawFolder);
+    const relCheck = path.relative(parentResolved, targetDir);
+    if (relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
+      throw new Error("La carpeta destino debe quedar dentro de la carpeta padre.");
+    }
+
+    if (fs.existsSync(targetDir)) {
+      const existingEntries = fs.readdirSync(targetDir);
+      if (existingEntries.length > 0) {
+        throw new Error(
+          `La carpeta destino ya existe y no está vacía: ${targetDir}. Elige otro nombre o ábrela como carpeta local.`
+        );
+      }
+    }
+
+    const gitArgs = ["clone"];
+    if (input.branch?.trim()) {
+      const branch = input.branch.trim();
+      if (branch.startsWith("-")) {
+        throw new Error("Nombre de rama no válido.");
+      }
+      gitArgs.push("--branch", branch);
+    }
+    gitArgs.push("--", parsed.normalizedUrl, targetDir);
+
+    try {
+      await execFileAsync("git", gitArgs, {
+        cwd: parentResolved,
+        windowsHide: true,
+        timeout: 180_000,
+        maxBuffer: 4 * 1024 * 1024,
+        env: {
+          ...process.env,
+          GIT_TERMINAL_PROMPT: "0",
+        },
+      });
+    } catch (err) {
+      const e = err as { stderr?: string; message?: string };
+      const detail = e.stderr?.trim() || e.message || "Error al clonar el repositorio.";
+      throw new Error(
+        `No se pudo clonar (${parsed.hostLabel}): ${detail}`
+      );
+    }
+
+    return this.create({
+      name: input.name?.trim() || parsed.repoName,
+      rootPath: targetDir,
+      description: input.description?.trim() || `Clonado desde ${parsed.hostLabel} (${parsed.normalizedUrl})`,
+      type: input.type ?? "software",
+      defaultModel: input.defaultModel ?? null,
+      defaultAgent: input.defaultAgent ?? null,
+    });
   }
 
   /**

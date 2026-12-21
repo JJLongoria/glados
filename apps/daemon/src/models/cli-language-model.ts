@@ -19,7 +19,7 @@ const execFileAsync = promisify(execFile);
 export type CliBackendKind = "claude-cli" | "gemini-cli";
 
 const SAFE_MODEL_REGEX = /^[a-zA-Z0-9._:/-]+$/;
-const TOOL_BLOCK_REGEX = /```glados-tool-call\s*([\s\S]*?)```/g;
+const TOOL_FENCE_OPEN_REGEX = /```\s*glados-tool-call\b[^\r\n]*/gi;
 
 export interface ParsedToolCallBlock {
   toolCallId: string;
@@ -28,44 +28,128 @@ export interface ParsedToolCallBlock {
 }
 
 /**
+ * Finds the end index (exclusive) of a balanced JSON object or array starting at `startIdx`,
+ * properly ignoring braces/brackets/backticks inside JSON string literals.
+ */
+function findBalancedJsonEnd(text: string, startIdx: number): number {
+  const opener = text[startIdx];
+  if (opener !== "{" && opener !== "[") return -1;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = startIdx; i < text.length; i++) {
+    const ch = text[i]!;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{" || ch === "[") {
+      depth++;
+    } else if (ch === "}" || ch === "]") {
+      depth--;
+      if (depth === 0) {
+        return i + 1;
+      }
+    }
+  }
+  return -1;
+}
+
+/**
  * Extracts structured `glados-tool-call` fenced JSON blocks emitted by CLI backends
- * so GLaDOS's ReAct engine can execute Vault, FS, Shell, and Subagent tools seamlessly.
+ * using a JSON-string-aware balanced scanner (immune to nested triple backticks like
+ * ```mermaid or ```ts inside file contents or artifacts).
  */
 export function extractGladosToolCalls(text: string): {
   cleanedText: string;
   toolCalls: ParsedToolCallBlock[];
 } {
   const toolCalls: ParsedToolCallBlock[] = [];
-  const cleanedText = text
-    .replace(TOOL_BLOCK_REGEX, (_full, jsonBody: string) => {
-      try {
-        const parsed = JSON.parse(jsonBody.trim()) as unknown;
-        const items = Array.isArray(parsed) ? parsed : [parsed];
-        for (const item of items) {
-          if (
-            item &&
-            typeof item === "object" &&
-            typeof (item as { name?: unknown }).name === "string"
-          ) {
-            const name = (item as { name: string }).name.trim();
-            const rawArgs = (item as { args?: unknown }).args ?? {};
-            if (name) {
-              toolCalls.push({
-                toolCallId: `cli_${crypto.randomUUID().slice(0, 12)}`,
-                toolName: name,
-                args: JSON.stringify(rawArgs),
-              });
-            }
-          }
-        }
-        return "";
-      } catch {
-        return _full;
-      }
-    })
-    .trim();
+  const keptSegments: string[] = [];
+  let cursor = 0;
 
-  return { cleanedText, toolCalls };
+  TOOL_FENCE_OPEN_REGEX.lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = TOOL_FENCE_OPEN_REGEX.exec(text)) !== null) {
+    const fenceStart = match.index;
+    const afterHeader = fenceStart + match[0].length;
+
+    // Skip whitespace/newlines to locate the JSON root `{` or `[`
+    let jsonStart = afterHeader;
+    while (jsonStart < text.length && /\s/.test(text[jsonStart]!)) {
+      jsonStart++;
+    }
+
+    const jsonEnd = findBalancedJsonEnd(text, jsonStart);
+    if (jsonEnd === -1) {
+      continue;
+    }
+
+    const jsonBody = text.slice(jsonStart, jsonEnd);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(jsonBody);
+    } catch {
+      continue;
+    }
+
+    const items = Array.isArray(parsed) ? parsed : [parsed];
+    const extractedFromBlock: ParsedToolCallBlock[] = [];
+    for (const item of items) {
+      if (
+        item &&
+        typeof item === "object" &&
+        typeof (item as { name?: unknown }).name === "string"
+      ) {
+        const name = (item as { name: string }).name.trim();
+        const rawArgs = (item as { args?: unknown }).args ?? {};
+        if (name) {
+          extractedFromBlock.push({
+            toolCallId: `cli_${crypto.randomUUID().slice(0, 12)}`,
+            toolName: name,
+            args: JSON.stringify(rawArgs),
+          });
+        }
+      }
+    }
+
+    if (extractedFromBlock.length === 0) {
+      continue;
+    }
+
+    toolCalls.push(...extractedFromBlock);
+    keptSegments.push(text.slice(cursor, fenceStart));
+
+    // Advance past trailing whitespace and closing ``` fence if present
+    let blockEnd = jsonEnd;
+    while (blockEnd < text.length && /\s/.test(text[blockEnd]!)) {
+      blockEnd++;
+    }
+    if (text.startsWith("```", blockEnd)) {
+      blockEnd += 3;
+    }
+
+    cursor = blockEnd;
+    TOOL_FENCE_OPEN_REGEX.lastIndex = blockEnd;
+  }
+
+  keptSegments.push(text.slice(cursor));
+
+  return {
+    cleanedText: keptSegments.join("").trim(),
+    toolCalls,
+  };
 }
 
 /**
@@ -496,8 +580,18 @@ export class CliLanguageModel implements LanguageModelV1 {
         let usage = { promptTokens: 0, completionTokens: 0 };
         let finished = false;
 
-        // If tools are enabled, buffer text until we know whether it contains a tool-call fence
+        // Progressive streaming even when tools are enabled:
+        // Stream regular prose immediately (keeping a 24-char lookback guard for partial
+        // ```glados-tool-call fences), then emit tool-call-delta progress while JSON streams.
         const bufferForTools = functionTools.length > 0;
+        const FENCE_GUARD_CHARS = 24;
+        const FENCE_REGEX = /```\s*glados-tool-call/i;
+        let emittedPrefixLen = 0;
+        let inToolFence = false;
+        let toolFenceStart = -1;
+        let detectedToolName = "";
+        let pendingToolDelta = "";
+        let lastToolDeltaAt = 0;
 
         const onAbort = () => {
           child.kill();
@@ -515,6 +609,57 @@ export class CliLanguageModel implements LanguageModelV1 {
             accumulatedText += parsed.deltaText;
             if (!bufferForTools) {
               controller.enqueue({ type: "text-delta", textDelta: parsed.deltaText });
+            } else if (!inToolFence) {
+              const tail = accumulatedText.slice(emittedPrefixLen);
+              const fenceMatch = FENCE_REGEX.exec(tail);
+              if (fenceMatch) {
+                const beforeFence = tail.slice(0, fenceMatch.index);
+                if (beforeFence) {
+                  controller.enqueue({ type: "text-delta", textDelta: beforeFence });
+                }
+                inToolFence = true;
+                toolFenceStart = emittedPrefixLen + fenceMatch.index;
+                emittedPrefixLen = toolFenceStart;
+                pendingToolDelta = tail.slice(fenceMatch.index);
+                const nameMatch = pendingToolDelta.match(/"name"\s*:\s*"([^"]+)"/);
+                if (nameMatch?.[1]) detectedToolName = nameMatch[1];
+                controller.enqueue({
+                  type: "tool-call-delta",
+                  toolCallType: "function",
+                  toolCallId: "cli-stream",
+                  toolName: detectedToolName || "tool",
+                  argsTextDelta: pendingToolDelta,
+                });
+                pendingToolDelta = "";
+                lastToolDeltaAt = Date.now();
+              } else if (tail.length > FENCE_GUARD_CHARS) {
+                const safeEnd = accumulatedText.length - FENCE_GUARD_CHARS;
+                const chunk = accumulatedText.slice(emittedPrefixLen, safeEnd);
+                if (chunk) {
+                  controller.enqueue({ type: "text-delta", textDelta: chunk });
+                  emittedPrefixLen = safeEnd;
+                }
+              }
+            } else {
+              pendingToolDelta += parsed.deltaText;
+              if (!detectedToolName) {
+                const nameMatch = accumulatedText
+                  .slice(toolFenceStart)
+                  .match(/"name"\s*:\s*"([^"]+)"/);
+                if (nameMatch?.[1]) detectedToolName = nameMatch[1];
+              }
+              const now = Date.now();
+              if (now - lastToolDeltaAt >= 220) {
+                controller.enqueue({
+                  type: "tool-call-delta",
+                  toolCallType: "function",
+                  toolCallId: "cli-stream",
+                  toolName: detectedToolName || "tool",
+                  argsTextDelta: pendingToolDelta,
+                });
+                pendingToolDelta = "";
+                lastToolDeltaAt = now;
+              }
             }
           } else if (parsed.fallbackFullText) {
             fallbackFullText = parsed.fallbackFullText;
@@ -572,8 +717,20 @@ export class CliLanguageModel implements LanguageModelV1 {
 
           if (bufferForTools) {
             const { cleanedText, toolCalls } = extractGladosToolCalls(fullText);
-            if (cleanedText) {
-              controller.enqueue({ type: "text-delta", textDelta: cleanedText });
+            if (!sawDelta) {
+              if (cleanedText) {
+                controller.enqueue({ type: "text-delta", textDelta: cleanedText });
+              }
+            } else if (!inToolFence) {
+              const unsent = fullText.slice(emittedPrefixLen);
+              if (unsent) {
+                controller.enqueue({ type: "text-delta", textDelta: unsent });
+              }
+            } else {
+              const afterFenceProse = extractGladosToolCalls(fullText.slice(toolFenceStart)).cleanedText;
+              if (afterFenceProse) {
+                controller.enqueue({ type: "text-delta", textDelta: `\n\n${afterFenceProse}` });
+              }
             }
             for (const tc of toolCalls) {
               controller.enqueue({

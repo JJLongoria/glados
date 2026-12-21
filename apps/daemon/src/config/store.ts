@@ -236,12 +236,20 @@ export class ConfigStore {
     this.seedDefaults();
   }
 
+  private deriveDefaultProjectsRoot(workspacePath: string): string {
+    const resolved = path.resolve(workspacePath || process.cwd());
+    const parent = path.dirname(resolved);
+    return parent && parent !== resolved ? parent : resolved;
+  }
+
   private createDefaultConfig(): GladosConfig {
+    const workspacePath = process.cwd();
     return GladosConfigSchema.parse({
       setupCompleted: false,
       defaultModel: "google/gemini-2.5-flash",
       vaultPath: this.paths.defaultVaultDir,
-      workspacePath: process.cwd(),
+      workspacePath,
+      projectsRootPath: this.deriveDefaultProjectsRoot(workspacePath),
       permissionMode: "ask",
       port: Number(process.env.GLADOS_PORT ?? 4242),
       providers: { ...DEFAULT_PROVIDERS },
@@ -262,10 +270,13 @@ export class ConfigStore {
         ...DEFAULT_PROVIDERS,
         ...parsed.providers,
       };
+      const effectiveWorkspace = parsed.workspacePath || process.cwd();
       const finalConfig: GladosConfig = {
         ...parsed,
         vaultPath: parsed.vaultPath || this.paths.defaultVaultDir,
-        workspacePath: parsed.workspacePath || process.cwd(),
+        workspacePath: effectiveWorkspace,
+        projectsRootPath:
+          parsed.projectsRootPath || this.deriveDefaultProjectsRoot(effectiveWorkspace),
         providers: mergedProviders,
       };
       return finalConfig;

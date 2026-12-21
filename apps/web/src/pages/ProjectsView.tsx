@@ -7,8 +7,10 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Code2,
   Copy,
   Cpu,
+  Eye,
   File,
   FileCode2,
   Folder,
@@ -42,6 +44,7 @@ import type {
 } from "@glados/shared";
 import { api } from "../api.js";
 import { ChatView } from "./ChatView.js";
+import { RichMarkdown } from "../components/RichMarkdown.js";
 
 interface ProjectsViewProps {
   config: GladosConfig;
@@ -118,6 +121,10 @@ export function ProjectsView({
 
   // Modal state for creating/editing a project
   const [modalOpen, setModalOpen] = useState(false);
+  const [createSource, setCreateSource] = useState<"local" | "git">("local");
+  const [repoUrl, setRepoUrl] = useState("");
+  const [cloneParentDir, setCloneParentDir] = useState("");
+  const [cloneBranch, setCloneBranch] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [rootPath, setRootPath] = useState("");
@@ -126,6 +133,7 @@ export function ProjectsView({
   const [defaultAgent, setDefaultAgent] = useState<string>("");
   const [defaultModel, setDefaultModel] = useState<string>("");
   const [pickingFolder, setPickingFolder] = useState(false);
+  const [pickingWorkspaceRoot, setPickingWorkspaceRoot] = useState(false);
   const [saving, setSaving] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -139,6 +147,7 @@ export function ProjectsView({
   const [loadingDirs, setLoadingDirs] = useState<Record<string, boolean>>({});
   const [fileFilter, setFileFilter] = useState("");
   const [previewFile, setPreviewFile] = useState<ProjectFilePreview | null>(null);
+  const [previewAsMarkdown, setPreviewAsMarkdown] = useState(true);
   const [loadingFile, setLoadingFile] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
 
@@ -272,6 +281,7 @@ export function ProjectsView({
     try {
       const res = await api.readProjectFile(activeProject.id, relPath);
       setPreviewFile(res.file);
+      setPreviewAsMarkdown(/\.(md|mdx|markdown)$/i.test(res.file.name));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -306,10 +316,55 @@ export function ProjectsView({
   };
 
   // Modal helpers
+  const projectsBaseDir = useMemo(() => {
+    if (config.projectsRootPath?.trim()) return config.projectsRootPath.trim();
+    const ws = config.workspacePath?.trim() || "";
+    if (!ws) return "";
+    const cleaned = ws.replace(/[\\/]+$/, "");
+    const idx = Math.max(cleaned.lastIndexOf("\\"), cleaned.lastIndexOf("/"));
+    return idx > 2 ? cleaned.slice(0, idx) : cleaned;
+  }, [config.projectsRootPath, config.workspacePath]);
+
+  const handleChangeProjectsWorkspace = async () => {
+    setPickingWorkspaceRoot(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.pickProjectFolder(projectsBaseDir || undefined);
+      if (res.error) {
+        setError(`No se pudo abrir el selector de carpetas: ${res.error}`);
+        return;
+      }
+      if (res.path) {
+        await api.updateConfig({ projectsRootPath: res.path });
+        await onRefreshConfig();
+        setNotice(`Workspace base de proyectos actualizado a: ${res.path}`);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPickingWorkspaceRoot(false);
+    }
+  };
+
+  const inferRepoName = (url: string) => {
+    const cleaned = url
+      .trim()
+      .replace(/[?#].*$/, "")
+      .replace(/\/+$/, "")
+      .replace(/\.git$/i, "");
+    const seg = cleaned.split(/[/:]/).filter(Boolean).pop() ?? "";
+    return seg.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+  };
+
   const openCreateModal = () => {
     setEditingId(null);
+    setCreateSource("local");
     setName("");
     setRootPath("");
+    setRepoUrl("");
+    setCloneParentDir("");
+    setCloneBranch("");
     setDescription("");
     setType("software");
     setDefaultAgent("");
@@ -320,6 +375,7 @@ export function ProjectsView({
 
   const openEditModal = (project: ProjectDefinition) => {
     setEditingId(project.id);
+    setCreateSource("local");
     setName(project.name);
     setRootPath(project.rootPath);
     setDescription(project.description);
@@ -334,17 +390,25 @@ export function ProjectsView({
     setPickingFolder(true);
     setError(null);
     try {
-      const res = await api.pickProjectFolder(rootPath.trim() || undefined);
+      const initial =
+        createSource === "git"
+          ? cloneParentDir.trim() || projectsBaseDir || undefined
+          : rootPath.trim() || projectsBaseDir || undefined;
+      const res = await api.pickProjectFolder(initial);
       if (res.error) {
         setError(`No se pudo abrir el selector de carpetas: ${res.error}`);
         return;
       }
       if (res.path) {
-        setRootPath(res.path);
-        if (!name.trim()) {
-          const parts = res.path.replace(/[\\/]+$/, "").split(/[\\/]/);
-          const folderName = parts[parts.length - 1];
-          if (folderName) setName(folderName);
+        if (createSource === "git") {
+          setCloneParentDir(res.path);
+        } else {
+          setRootPath(res.path);
+          if (!name.trim()) {
+            const parts = res.path.replace(/[\\/]+$/, "").split(/[\\/]/);
+            const folderName = parts[parts.length - 1];
+            if (folderName) setName(folderName);
+          }
         }
       }
     } catch (err) {
@@ -356,20 +420,55 @@ export function ProjectsView({
 
   const handleSaveProject = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!rootPath.trim()) {
+    setError(null);
+    setNotice(null);
+
+    if (!editingId && createSource === "git") {
+      if (!repoUrl.trim()) {
+        setError("Indica la URL del repositorio Git (GitHub, GitLab, Bitbucket, SSH o usuario/repo).");
+        return;
+      }
+      setSaving(true);
+      try {
+        const res = await api.cloneProjectFromGit({
+          repoUrl: repoUrl.trim(),
+          parentDir: cloneParentDir.trim() || undefined,
+          folderName: name.trim() || undefined,
+          branch: cloneBranch.trim() || undefined,
+          name: name.trim() || undefined,
+          description: description.trim() || undefined,
+          type,
+          defaultAgent: defaultAgent || null,
+          defaultModel: defaultModel || null,
+        });
+        await onRefreshProjects();
+        setModalOpen(false);
+        setNotice(`Repositorio clonado y abierto: "${res.project.name}".`);
+        setActiveProjectId(res.project.id);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
+
+    if (!editingId && !rootPath.trim() && !name.trim()) {
+      setError("Indica un nombre para crear el proyecto en tu Workspace, o elige una carpeta existente.");
+      return;
+    }
+    if (editingId && !rootPath.trim()) {
       setError("Indica o selecciona la carpeta raíz del proyecto.");
       return;
     }
     setSaving(true);
-    setError(null);
-    setNotice(null);
     try {
       const payload = {
         name:
           name.trim() ||
           rootPath.trim().replace(/[\\/]+$/, "").split(/[\\/]/).pop() ||
           "Proyecto",
-        rootPath: rootPath.trim(),
+        rootPath: rootPath.trim() || undefined,
         description: description.trim(),
         type,
         defaultAgent: defaultAgent || null,
@@ -387,7 +486,6 @@ export function ProjectsView({
       }
       await onRefreshProjects();
       setModalOpen(false);
-      // Automatically enter newly created project workspace so the user starts working immediately!
       if (!editingId) {
         setActiveProjectId(savedProject.id);
       }
@@ -545,37 +643,157 @@ export function ProjectsView({
         </div>
 
         <div className="p-5 space-y-4">
+          {!editingId && (
+            <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[#090b10] border border-[#222b3e] text-xs">
+              <button
+                type="button"
+                onClick={() => {
+                  setCreateSource("local");
+                  setError(null);
+                }}
+                className={`py-1.5 rounded-lg font-medium flex items-center justify-center gap-1.5 cursor-pointer transition ${
+                  createSource === "local"
+                    ? "bg-[#1a2232] text-white border border-[#ff8c1a]/50"
+                    : "text-slate-400 hover:text-slate-200 border border-transparent"
+                }`}
+              >
+                <FolderOpen className="w-3.5 h-3.5 text-[#ff8c1a]" />
+                Carpeta local
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setCreateSource("git");
+                  setError(null);
+                }}
+                className={`py-1.5 rounded-lg font-medium flex items-center justify-center gap-1.5 cursor-pointer transition ${
+                  createSource === "git"
+                    ? "bg-[#1a2232] text-white border border-[#00c8ff]/50"
+                    : "text-slate-400 hover:text-slate-200 border border-transparent"
+                }`}
+              >
+                <GitBranch className="w-3.5 h-3.5 text-[#00c8ff]" />
+                Clonar desde Git
+              </button>
+            </div>
+          )}
+
           {error && (
             <div className="p-2.5 rounded-xl bg-red-950/50 border border-red-700/60 text-red-200 text-xs">
               {error}
             </div>
           )}
 
-          <div className="space-y-1.5">
-            <label className="block text-[11px] text-slate-400">Carpeta raíz en disco</label>
-            <div className="flex gap-2">
-              <input
-                type="text"
-                value={rootPath}
-                onChange={(e) => setRootPath(e.target.value)}
-                placeholder="C:\Users\Juanjo\Development\Projects\MiApp"
-                className="flex-1 min-w-0 px-3 py-2 rounded-lg bg-[#090b10] border border-[#252e40] text-xs font-mono text-white focus:outline-none focus:border-[#00c8ff]"
-              />
-              <button
-                type="button"
-                disabled={pickingFolder}
-                onClick={() => void handlePickFolder()}
-                className="px-3 py-2 rounded-lg bg-[#171c28] hover:bg-[#1f283b] border border-[#252e40] hover:border-[#00c8ff] text-xs text-cyan-200 flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
-              >
-                {pickingFolder ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <FolderOpen className="w-3.5 h-3.5" />
+          {!editingId && createSource === "git" ? (
+            <>
+              <div className="space-y-1.5">
+                <label className="block text-[11px] text-slate-400">
+                  URL del repositorio (GitHub, GitLab, Bitbucket, SSH o <code className="text-cyan-300">usuario/repo</code>)
+                </label>
+                <input
+                  type="text"
+                  value={repoUrl}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setRepoUrl(next);
+                    const inferred = inferRepoName(next);
+                    if (inferred && (!name.trim() || name === inferRepoName(repoUrl))) {
+                      setName(inferred);
+                    }
+                  }}
+                  placeholder="https://github.com/usuario/mi-repo.git"
+                  className="w-full px-3 py-2 rounded-lg bg-[#090b10] border border-[#252e40] text-xs font-mono text-white focus:outline-none focus:border-[#00c8ff]"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-[11px] text-slate-400">
+                  Carpeta padre personalizada (opcional — por defecto en tu Workspace)
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={cloneParentDir}
+                    onChange={(e) => setCloneParentDir(e.target.value)}
+                    placeholder={`Por defecto: ${projectsBaseDir || "Workspace de proyectos"}`}
+                    className="flex-1 min-w-0 px-3 py-2 rounded-lg bg-[#090b10] border border-[#252e40] text-xs font-mono text-white focus:outline-none focus:border-[#00c8ff]"
+                  />
+                  <button
+                    type="button"
+                    disabled={pickingFolder}
+                    onClick={() => void handlePickFolder()}
+                    className="px-3 py-2 rounded-lg bg-[#171c28] hover:bg-[#1f283b] border border-[#252e40] hover:border-[#00c8ff] text-xs text-cyan-200 flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
+                  >
+                    {pickingFolder ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <FolderOpen className="w-3.5 h-3.5" />
+                    )}
+                    Elegir otra…
+                  </button>
+                </div>
+                {(cloneParentDir.trim() || projectsBaseDir) && (name.trim() || inferRepoName(repoUrl)) && (
+                  <div className="text-[10px] font-mono text-emerald-300/80 truncate">
+                    Se clonará en:{" "}
+                    {(cloneParentDir.trim() || projectsBaseDir).replace(/[\\/]+$/, "")}\
+                    {name.trim() || inferRepoName(repoUrl)}
+                  </div>
                 )}
-                Elegir…
-              </button>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-[11px] text-slate-400">
+                  Rama específica (opcional, por defecto la principal)
+                </label>
+                <input
+                  type="text"
+                  value={cloneBranch}
+                  onChange={(e) => setCloneBranch(e.target.value)}
+                  placeholder="main / develop…"
+                  className="w-full px-3 py-2 rounded-lg bg-[#090b10] border border-[#252e40] text-xs font-mono text-white focus:outline-none focus:border-[#00c8ff]"
+                />
+              </div>
+            </>
+          ) : (
+            <div className="space-y-1.5">
+              <label className="block text-[11px] text-slate-400">
+                {editingId
+                  ? "Carpeta raíz en disco"
+                  : "Carpeta personalizada (opcional — déjalo vacío para crearla dentro de tu Workspace)"}
+              </label>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={rootPath}
+                  onChange={(e) => setRootPath(e.target.value)}
+                  placeholder={
+                    editingId
+                      ? "C:\\Users\\Juanjo\\Development\\Projects\\MiApp"
+                      : `Por defecto: ${projectsBaseDir || "Workspace"}\\${name.trim() || "<nombre>"}`
+                  }
+                  className="flex-1 min-w-0 px-3 py-2 rounded-lg bg-[#090b10] border border-[#252e40] text-xs font-mono text-white focus:outline-none focus:border-[#00c8ff]"
+                />
+                <button
+                  type="button"
+                  disabled={pickingFolder}
+                  onClick={() => void handlePickFolder()}
+                  className="px-3 py-2 rounded-lg bg-[#171c28] hover:bg-[#1f283b] border border-[#252e40] hover:border-[#00c8ff] text-xs text-cyan-200 flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
+                >
+                  {pickingFolder ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <FolderOpen className="w-3.5 h-3.5" />
+                  )}
+                  Elegir…
+                </button>
+              </div>
+              {!editingId && !rootPath.trim() && projectsBaseDir && name.trim() && (
+                <div className="text-[10px] font-mono text-emerald-300/80 truncate">
+                  Se creará automáticamente en: {projectsBaseDir.replace(/[\\/]+$/, "")}\{name.trim()}
+                </div>
+              )}
             </div>
-          </div>
+          )}
 
           <div className="grid grid-cols-2 gap-3">
             <div className="space-y-1.5">
@@ -661,7 +879,13 @@ export function ProjectsView({
             className="px-4 py-2 rounded-lg bg-[#ff8c1a] hover:bg-[#ff9c38] text-[#0b0d11] text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
           >
             {saving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-            {editingId ? "Guardar cambios" : "Crear y abrir espacio"}
+            {editingId
+              ? "Guardar cambios"
+              : createSource === "git"
+                ? saving
+                  ? "Clonando repositorio…"
+                  : "Clonar y abrir espacio"
+                : "Crear y abrir espacio"}
           </button>
         </div>
       </form>
@@ -1003,6 +1227,9 @@ export function ProjectsView({
               subscribeWs={subscribeWs}
               wsConnected={wsConnected}
               externalInjectText={injectTextReq}
+              onCanvasOpenChange={(open) => {
+                if (open) setPreviewFile(null);
+              }}
             />
           </div>
 
@@ -1028,6 +1255,26 @@ export function ProjectsView({
                         </div>
                       </div>
                       <div className="flex items-center gap-1 shrink-0">
+                        {/\.(md|mdx|markdown)$/i.test(previewFile.name) && (
+                          <button
+                            type="button"
+                            onClick={() => setPreviewAsMarkdown((v) => !v)}
+                            className="px-2 py-1 rounded-md bg-[#171c28] hover:bg-[#222b3e] border border-[#252e40] text-[10px] text-slate-200 flex items-center gap-1 cursor-pointer"
+                            title="Alternar entre Markdown renderizado y código fuente"
+                          >
+                            {previewAsMarkdown ? (
+                              <>
+                                <Code2 className="w-3 h-3 text-[#ff8c1a]" />
+                                Código
+                              </>
+                            ) : (
+                              <>
+                                <Eye className="w-3 h-3 text-[#00c8ff]" />
+                                Vista
+                              </>
+                            )}
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => injectIntoChat(`@${previewFile.path}`)}
@@ -1069,6 +1316,10 @@ export function ProjectsView({
                         <div className="h-full flex items-center justify-center text-xs text-slate-500">
                           Archivo binario ({formatFileSize(previewFile.size)}) — sin vista previa de texto.
                         </div>
+                      ) : previewAsMarkdown && /\.(md|mdx|markdown)$/i.test(previewFile.name) ? (
+                        <div className="p-2 text-sm text-slate-200">
+                          <RichMarkdown>{previewFile.content}</RichMarkdown>
+                        </div>
                       ) : (
                         <pre className="text-[11px] font-mono text-slate-300 whitespace-pre leading-relaxed">
                           {previewFile.content}
@@ -1094,14 +1345,34 @@ export function ProjectsView({
     <div className="h-full overflow-y-auto bg-[#0b0d11] p-6">
       <div className="max-w-6xl mx-auto space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#252e40] pb-4">
-          <div>
+          <div className="space-y-1.5">
             <h1 className="text-xl font-semibold text-white flex items-center gap-2.5">
               <FolderKanban className="w-5 h-5 text-[#ff8c1a]" />
               Espacios de Proyectos
             </h1>
-            <p className="text-xs text-slate-400 mt-1">
+            <p className="text-xs text-slate-400">
               Cada proyecto tiene su propio espacio con sus hilos dedicados, explorador de carpetas y archivos, <code className="text-cyan-300">GLADOS.md</code> y estado Git en vivo.
             </p>
+            <div className="flex items-center gap-2 pt-0.5 flex-wrap">
+              <span className="text-[11px] text-slate-500">Workspace de proyectos:</span>
+              <code className="px-2 py-0.5 rounded-md bg-[#11151e] border border-[#252e40] text-[11px] font-mono text-cyan-200 max-w-md truncate">
+                {projectsBaseDir || "(sin configurar)"}
+              </code>
+              <button
+                type="button"
+                disabled={pickingWorkspaceRoot}
+                onClick={() => void handleChangeProjectsWorkspace()}
+                className="px-2 py-0.5 rounded-md bg-[#151c29] hover:bg-[#1d273a] border border-[#252e40] hover:border-[#00c8ff]/60 text-[11px] text-slate-300 hover:text-white flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                title="Cambiar la carpeta raíz donde se crean y clonan los proyectos por defecto"
+              >
+                {pickingWorkspaceRoot ? (
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                ) : (
+                  <FolderOpen className="w-3 h-3 text-[#00c8ff]" />
+                )}
+                Cambiar…
+              </button>
+            </div>
           </div>
           <div className="flex items-center gap-2">
             <button

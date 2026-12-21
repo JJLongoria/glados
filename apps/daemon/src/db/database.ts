@@ -3,7 +3,12 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type {
+  Artifact,
+  ArtifactAuthor,
+  ArtifactType,
+  ArtifactVersion,
   ChatMessage,
+  ChatMessageBlock,
   ChatSession,
   CompactionTrigger,
   CronJob,
@@ -15,6 +20,32 @@ import type {
   SubagentActivity,
   ToolCallRecord,
 } from "@glados/shared";
+
+interface ArtifactRow {
+  id: string;
+  session_id: string;
+  project_id: string | null;
+  title: string;
+  type: ArtifactType;
+  language: string | null;
+  content: string;
+  version: number;
+  last_edited_by: ArtifactAuthor | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface ArtifactVersionRow {
+  id: string;
+  artifact_id: string;
+  version: number;
+  title: string;
+  content: string;
+  language: string | null;
+  summary: string | null;
+  author: ArtifactAuthor | null;
+  created_at: string;
+}
 
 interface FileCheckpointRow {
   id: string;
@@ -102,6 +133,7 @@ interface MessageRow {
   model: string | null;
   tool_calls_json: string | null;
   subagents_json: string | null;
+  blocks_json: string | null;
   created_at: string;
 }
 
@@ -250,14 +282,65 @@ export class GladosDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_file_checkpoints_session_created
         ON file_checkpoints(session_id, created_at ASC);
+
+      CREATE TABLE IF NOT EXISTS artifacts (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        project_id TEXT,
+        title TEXT NOT NULL,
+        type TEXT NOT NULL,
+        language TEXT,
+        content TEXT NOT NULL,
+        version INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_artifacts_session_updated
+        ON artifacts(session_id, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS artifact_versions (
+        id TEXT PRIMARY KEY,
+        artifact_id TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
+        version INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        content TEXT NOT NULL,
+        language TEXT,
+        summary TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_artifact_versions_artifact_ver
+        ON artifact_versions(artifact_id, version DESC);
     `);
 
-    // Idempotent column migration for existing SQLite databases: add sessions.project_id
+    // Idempotent column migrations for existing SQLite databases
     const cols = this.db
       .prepare(`PRAGMA table_info(sessions)`)
       .all() as unknown as Array<{ name: string }>;
     if (!cols.some((c) => c.name === "project_id")) {
       this.db.exec(`ALTER TABLE sessions ADD COLUMN project_id TEXT;`);
+    }
+
+    const msgCols = this.db
+      .prepare(`PRAGMA table_info(messages)`)
+      .all() as unknown as Array<{ name: string }>;
+    if (!msgCols.some((c) => c.name === "blocks_json")) {
+      this.db.exec(`ALTER TABLE messages ADD COLUMN blocks_json TEXT;`);
+    }
+
+    const artCols = this.db
+      .prepare(`PRAGMA table_info(artifacts)`)
+      .all() as unknown as Array<{ name: string }>;
+    if (!artCols.some((c) => c.name === "last_edited_by")) {
+      this.db.exec(`ALTER TABLE artifacts ADD COLUMN last_edited_by TEXT NOT NULL DEFAULT 'assistant';`);
+    }
+
+    const artVerCols = this.db
+      .prepare(`PRAGMA table_info(artifact_versions)`)
+      .all() as unknown as Array<{ name: string }>;
+    if (!artVerCols.some((c) => c.name === "author")) {
+      this.db.exec(`ALTER TABLE artifact_versions ADD COLUMN author TEXT NOT NULL DEFAULT 'assistant';`);
     }
   }
 
@@ -383,6 +466,7 @@ export class GladosDatabase {
     model?: string;
     toolCalls?: ToolCallRecord[];
     subagents?: SubagentActivity[];
+    blocks?: ChatMessageBlock[];
   }): ChatMessage {
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
@@ -390,11 +474,13 @@ export class GladosDatabase {
       input.toolCalls && input.toolCalls.length > 0 ? JSON.stringify(input.toolCalls) : null;
     const subagentsJson =
       input.subagents && input.subagents.length > 0 ? JSON.stringify(input.subagents) : null;
+    const blocksJson =
+      input.blocks && input.blocks.length > 0 ? JSON.stringify(input.blocks) : null;
 
     this.db
       .prepare(
-        `INSERT INTO messages (id, session_id, role, content, agent_name, model, tool_calls_json, subagents_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO messages (id, session_id, role, content, agent_name, model, tool_calls_json, subagents_json, blocks_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
@@ -405,6 +491,7 @@ export class GladosDatabase {
         input.model ?? null,
         toolCallsJson,
         subagentsJson,
+        blocksJson,
         now
       );
 
@@ -423,6 +510,7 @@ export class GladosDatabase {
       model: input.model,
       toolCalls: input.toolCalls,
       subagents: input.subagents,
+      blocks: input.blocks,
       createdAt: now,
     };
   }
@@ -444,6 +532,9 @@ export class GladosDatabase {
         : undefined,
       subagents: row.subagents_json
         ? (JSON.parse(row.subagents_json) as SubagentActivity[])
+        : undefined,
+      blocks: row.blocks_json
+        ? (JSON.parse(row.blocks_json) as ChatMessageBlock[])
         : undefined,
       createdAt: row.created_at,
     }));
@@ -1036,6 +1127,173 @@ export class GladosDatabase {
       .prepare(`UPDATE sessions SET updated_at = ? WHERE id = ?`)
       .run(new Date().toISOString(), sessionId);
     return removed;
+  }
+
+  // ==========================================================================
+  // Versioned Artifacts / Live Canvas (Phase 13)
+  // ==========================================================================
+
+  private mapArtifactRow(row: ArtifactRow): Artifact {
+    return {
+      id: row.id,
+      sessionId: row.session_id,
+      projectId: row.project_id ?? null,
+      title: row.title,
+      type: row.type,
+      language: row.language ?? null,
+      content: row.content,
+      version: row.version,
+      lastEditedBy: row.last_edited_by ?? "assistant",
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  private mapArtifactVersionRow(row: ArtifactVersionRow): ArtifactVersion {
+    return {
+      version: row.version,
+      title: row.title,
+      content: row.content,
+      language: row.language ?? null,
+      summary: row.summary ?? null,
+      author: row.author ?? "assistant",
+      createdAt: row.created_at,
+    };
+  }
+
+  createArtifact(input: {
+    sessionId: string;
+    projectId?: string | null;
+    title: string;
+    type: ArtifactType;
+    language?: string | null;
+    content: string;
+    summary?: string | null;
+    author?: ArtifactAuthor;
+  }): Artifact {
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    const author: ArtifactAuthor = input.author ?? "assistant";
+    this.db
+      .prepare(
+        `INSERT INTO artifacts (
+          id, session_id, project_id, title, type, language, content, version, last_edited_by, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.sessionId,
+        input.projectId ?? null,
+        input.title.trim(),
+        input.type,
+        input.language ?? null,
+        input.content,
+        author,
+        now,
+        now
+      );
+
+    this.db
+      .prepare(
+        `INSERT INTO artifact_versions (
+          id, artifact_id, version, title, content, language, summary, author, created_at
+        ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        crypto.randomUUID(),
+        id,
+        input.title.trim(),
+        input.content,
+        input.language ?? null,
+        input.summary ?? "Versión inicial",
+        author,
+        now
+      );
+
+    return this.getArtifact(id)!;
+  }
+
+  updateArtifact(
+    id: string,
+    patch: {
+      title?: string;
+      type?: ArtifactType;
+      language?: string | null;
+      content: string;
+      summary?: string | null;
+      author?: ArtifactAuthor;
+    }
+  ): Artifact {
+    const existing = this.getArtifact(id);
+    if (!existing) throw new Error(`Artifact not found: ${id}`);
+
+    const nextVersion = existing.version + 1;
+    const nextTitle = patch.title?.trim() || existing.title;
+    const nextType = patch.type ?? existing.type;
+    const nextLanguage = patch.language !== undefined ? patch.language : existing.language;
+    const author: ArtifactAuthor = patch.author ?? "assistant";
+    const now = new Date().toISOString();
+
+    this.db
+      .prepare(
+        `UPDATE artifacts
+         SET title = ?, type = ?, language = ?, content = ?, version = ?, last_edited_by = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(nextTitle, nextType, nextLanguage ?? null, patch.content, nextVersion, author, now, id);
+
+    this.db
+      .prepare(
+        `INSERT INTO artifact_versions (
+          id, artifact_id, version, title, content, language, summary, author, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        crypto.randomUUID(),
+        id,
+        nextVersion,
+        nextTitle,
+        patch.content,
+        nextLanguage ?? null,
+        patch.summary ?? (author === "user" ? `Edición manual v${nextVersion}` : `Actualización v${nextVersion}`),
+        author,
+        now
+      );
+
+    return this.getArtifact(id)!;
+  }
+
+  getArtifact(id: string): Artifact | undefined {
+    const row = this.db
+      .prepare(`SELECT * FROM artifacts WHERE id = ?`)
+      .get(id) as unknown as ArtifactRow | undefined;
+    return row ? this.mapArtifactRow(row) : undefined;
+  }
+
+  listArtifacts(sessionId: string): Artifact[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM artifacts WHERE session_id = ? ORDER BY updated_at DESC`)
+      .all(sessionId) as unknown as ArtifactRow[];
+    return rows.map((r) => this.mapArtifactRow(r));
+  }
+
+  listProjectArtifacts(projectId: string): Artifact[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM artifacts WHERE project_id = ? ORDER BY updated_at DESC`)
+      .all(projectId) as unknown as ArtifactRow[];
+    return rows.map((r) => this.mapArtifactRow(r));
+  }
+
+  listArtifactVersions(artifactId: string): ArtifactVersion[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM artifact_versions WHERE artifact_id = ? ORDER BY version DESC`)
+      .all(artifactId) as unknown as ArtifactVersionRow[];
+    return rows.map((r) => this.mapArtifactVersionRow(r));
+  }
+
+  deleteArtifact(id: string): boolean {
+    const res = this.db.prepare(`DELETE FROM artifacts WHERE id = ?`).run(id);
+    return Number(res.changes) > 0;
   }
 }
 

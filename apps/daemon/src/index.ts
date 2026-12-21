@@ -64,6 +64,7 @@ export function startGladosDaemon(options?: {
   const hitlGate = new HitlGate();
   const toolResultStore = new ToolResultStore(paths.toolResultsDir);
   const toolCatalog = new ToolCatalog(vault, agentRegistry, hitlGate, skillsRegistry, mcpManager);
+  toolCatalog.setDatabase(database);
   const stt = new LocalWhisperStt(paths.homeDir);
   const tts = new NeuralTtsService();
   const sessionCompactor = new SessionCompactor(

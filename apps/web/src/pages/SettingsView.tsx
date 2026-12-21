@@ -71,6 +71,8 @@ export function SettingsView({
   // General & Paths
   const [vaultPath, setVaultPath] = useState(config.vaultPath);
   const [workspacePath, setWorkspacePath] = useState(config.workspacePath);
+  const [projectsRootPath, setProjectsRootPath] = useState(config.projectsRootPath ?? "");
+  const [pickingProjectsRoot, setPickingProjectsRoot] = useState(false);
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(config.permissionMode);
   const [autoCompactEnabled, setAutoCompactEnabled] = useState(config.autoCompactEnabled ?? true);
   const [autoCompactThresholdPercent, setAutoCompactThresholdPercent] = useState(
@@ -105,6 +107,7 @@ export function SettingsView({
   useEffect(() => {
     setVaultPath(config.vaultPath);
     setWorkspacePath(config.workspacePath);
+    setProjectsRootPath(config.projectsRootPath ?? "");
     setPermissionMode(config.permissionMode);
     setAutoCompactEnabled(config.autoCompactEnabled ?? true);
     setAutoCompactThresholdPercent(config.autoCompactThresholdPercent ?? 80);
@@ -112,6 +115,7 @@ export function SettingsView({
   }, [
     config.vaultPath,
     config.workspacePath,
+    config.projectsRootPath,
     config.permissionMode,
     config.autoCompactEnabled,
     config.autoCompactThresholdPercent,
@@ -151,6 +155,7 @@ export function SettingsView({
       await api.updateConfig({
         vaultPath: vaultPath.trim(),
         workspacePath: workspacePath.trim(),
+        projectsRootPath: projectsRootPath.trim() || undefined,
         permissionMode,
         autoCompactEnabled,
         autoCompactThresholdPercent,
@@ -400,7 +405,7 @@ export function SettingsView({
 
                   <div>
                     <label className="block text-xs font-medium text-slate-300 mb-1">
-                      Workspace de trabajo por defecto
+                      Workspace de trabajo por defecto (Consola global)
                     </label>
                     <input
                       type="text"
@@ -408,6 +413,47 @@ export function SettingsView({
                       onChange={(e) => setWorkspacePath(e.target.value)}
                       className="w-full px-3 py-2 rounded-lg bg-[#151a25] border border-[#252e40] text-sm text-white font-mono focus:outline-none focus:border-[#00c8ff]"
                     />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1">
+                      Workspace base de Proyectos (carpeta padre para nuevos proyectos y clones Git)
+                    </label>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        value={projectsRootPath}
+                        onChange={(e) => setProjectsRootPath(e.target.value)}
+                        placeholder="C:\Users\Juanjo\Development\Projects"
+                        className="flex-1 px-3 py-2 rounded-lg bg-[#151a25] border border-[#252e40] text-sm text-white font-mono focus:outline-none focus:border-[#00c8ff]"
+                      />
+                      <button
+                        type="button"
+                        disabled={pickingProjectsRoot}
+                        onClick={async () => {
+                          setPickingProjectsRoot(true);
+                          try {
+                            const res = await api.pickProjectFolder(
+                              projectsRootPath.trim() || undefined
+                            );
+                            if (res.path) setProjectsRootPath(res.path);
+                          } finally {
+                            setPickingProjectsRoot(false);
+                          }
+                        }}
+                        className="px-3 py-2 rounded-lg bg-[#171c28] hover:bg-[#1f2738] border border-[#252e40] hover:border-[#00c8ff] text-xs text-cyan-200 flex items-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-50"
+                      >
+                        {pickingProjectsRoot ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <FolderOpen className="w-3.5 h-3.5" />
+                        )}
+                        Elegir…
+                      </button>
+                    </div>
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      Al crear un proyecto por nombre o clonar un repositorio Git sin ruta personalizada, GLaDOS creará su carpeta automáticamente dentro de este directorio.
+                    </p>
                   </div>
                 </div>
               </section>

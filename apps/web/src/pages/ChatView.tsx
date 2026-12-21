@@ -1,6 +1,4 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
 import {
   Bot,
   Check,
@@ -19,12 +17,14 @@ import {
   Minimize2,
   Monitor,
   Paperclip,
+  Pencil,
   Plus,
   RotateCcw,
   Send,
   Shield,
   ShieldAlert,
   SlidersHorizontal,
+  Sparkles,
   Square,
   Trash2,
   Volume2,
@@ -34,8 +34,10 @@ import {
 } from "lucide-react";
 import type {
   AgentDefinition,
+  Artifact,
   ChatAttachment,
   ChatMessage,
+  ChatMessageBlock,
   ChatSession,
   DesktopMode,
   GladosConfig,
@@ -53,6 +55,8 @@ import type {
 } from "@glados/shared";
 import { api } from "../api.js";
 import { useVoice } from "../hooks/useVoice.js";
+import { ArtifactCanvas } from "../components/ArtifactCanvas.js";
+import { RichMarkdown } from "../components/RichMarkdown.js";
 
 interface PendingHitl {
   requestId: string;
@@ -79,11 +83,65 @@ interface ChatViewProps {
   externalNewSessionNonce?: number;
   externalNewProjectChat?: { project: ProjectDefinition; nonce: number } | null;
   externalInjectText?: { text: string; nonce: number } | null;
+  onCanvasOpenChange?: (open: boolean) => void;
 }
 
-function ToolCallCard({ item }: { item: ToolCallRecord }) {
+function ToolCallCard({
+  item,
+  onOpenArtifact,
+}: {
+  item: ToolCallRecord;
+  onOpenArtifact?: (artifactId: string) => void;
+}) {
   const [open, setOpen] = useState(false);
   const done = item.result !== undefined;
+
+  const artifactMeta = useMemo(() => {
+    if (
+      !done ||
+      item.isError ||
+      (item.toolName !== "artifact_create" && item.toolName !== "artifact_update")
+    ) {
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(item.result ?? "{}") as {
+        artifactId?: string;
+        title?: string;
+        version?: number;
+        type?: string;
+      };
+      if (parsed.artifactId) return parsed;
+    } catch {
+      // ignore non-JSON output
+    }
+    return null;
+  }, [done, item.isError, item.result, item.toolName]);
+
+  if (artifactMeta?.artifactId && onOpenArtifact) {
+    return (
+      <div className="rounded-xl border border-[#ff8c1a]/50 bg-[#15120e] px-3.5 py-2.5 text-xs flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <Sparkles className="w-4 h-4 text-[#ff8c1a] shrink-0" />
+          <div className="min-w-0">
+            <div className="font-semibold text-amber-100 truncate">
+              {artifactMeta.title || "Artifact"}
+            </div>
+            <div className="text-[10px] text-slate-400 font-mono">
+              {artifactMeta.type ?? "artifact"} · v{artifactMeta.version ?? 1} · Live Canvas
+            </div>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => onOpenArtifact(artifactMeta.artifactId!)}
+          className="px-2.5 py-1 rounded-lg bg-[#ff8c1a] hover:bg-[#ff9c38] text-[#0b0d11] text-[11px] font-semibold shrink-0 cursor-pointer"
+        >
+          Abrir en Canvas
+        </button>
+      </div>
+    );
+  }
 
   return (
     <div className="rounded-lg border border-[#252e40] bg-[#0d1017] text-xs overflow-hidden">
@@ -188,10 +246,27 @@ export function ChatView({
   externalNewSessionNonce,
   externalNewProjectChat,
   externalInjectText,
+  onCanvasOpenChange,
 }: ChatViewProps) {
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [artifacts, setArtifacts] = useState<Artifact[]>([]);
+  const [canvasOpen, setCanvasOpen] = useState(false);
+  const [selectedArtifactId, setSelectedArtifactId] = useState<string | null>(null);
+  const [canvasWidthPx, setCanvasWidthPx] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem("glados.canvasWidthPx"));
+      if (Number.isFinite(saved) && saved >= 340 && saved <= 1200) return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return 560;
+  });
+  const [isResizingCanvas, setIsResizingCanvas] = useState(false);
+  const chatRootRef = useRef<HTMLDivElement>(null);
   const [compactions, setCompactions] = useState<SessionCompaction[]>([]);
   const [contextStatus, setContextStatus] = useState<SessionContextStatus | null>(null);
   const [compacting, setCompacting] = useState(false);
@@ -230,6 +305,9 @@ export function ChatView({
   const [streamModel, setStreamModel] = useState(config.defaultModel);
   const [liveTools, setLiveTools] = useState<ToolCallRecord[]>([]);
   const [liveSubagents, setLiveSubagents] = useState<SubagentActivity[]>([]);
+  const [liveBlocks, setLiveBlocks] = useState<ChatMessageBlock[]>([]);
+  const [streamStatus, setStreamStatus] = useState<string>("Pensando respuesta…");
+  const [streamElapsedSec, setStreamElapsedSec] = useState(0);
   const [streamError, setStreamError] = useState<string | null>(null);
   const [pendingHitl, setPendingHitl] = useState<PendingHitl | null>(null);
 
@@ -405,7 +483,40 @@ export function ChatView({
       setRewindNotice(null);
       void refreshContext(activeSessionId, nextModel || config.defaultModel);
     });
-  }, [activeSessionId, config.defaultModel]);
+    const loadArtifacts = async () => {
+      try {
+        const [sessRes, projRes] = await Promise.all([
+          api.listSessionArtifacts(activeSessionId),
+          projectScope
+            ? api.listProjectArtifacts(projectScope.id).catch(() => ({ artifacts: [] as Artifact[] }))
+            : Promise.resolve({ artifacts: [] as Artifact[] }),
+        ]);
+        const mergedMap = new Map<string, Artifact>();
+        for (const a of sessRes.artifacts) mergedMap.set(a.id, a);
+        for (const a of projRes.artifacts) {
+          if (!mergedMap.has(a.id)) mergedMap.set(a.id, a);
+        }
+        const merged = [...mergedMap.values()].sort((a, b) =>
+          b.updatedAt.localeCompare(a.updatedAt)
+        );
+        setArtifacts(merged);
+        if (merged.length === 0) {
+          setSelectedArtifactId(null);
+        } else {
+          setSelectedArtifactId((prev) =>
+            prev && merged.some((a) => a.id === prev) ? prev : merged[0]!.id
+          );
+        }
+      } catch {
+        setArtifacts([]);
+      }
+    };
+    void loadArtifacts();
+  }, [activeSessionId, config.defaultModel, projectScope?.id]);
+
+  useEffect(() => {
+    onCanvasOpenChange?.(canvasOpen);
+  }, [canvasOpen, onCanvasOpenChange]);
 
   useEffect(() => {
     if (!activeSessionId) return;
@@ -414,7 +525,47 @@ export function ChatView({
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, streamText, liveTools, liveSubagents]);
+  }, [messages, streamText, liveTools, liveSubagents, liveBlocks]);
+
+  // Live elapsed seconds ticker while GLaDOS is streaming/generating
+  useEffect(() => {
+    if (!isStreaming) {
+      setStreamElapsedSec(0);
+      return;
+    }
+    const startedAt = Date.now();
+    const timer = setInterval(() => {
+      setStreamElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [isStreaming]);
+
+  // Interactive drag-resize handler for the Chat <-> Live Canvas splitter
+  useEffect(() => {
+    if (!isResizingCanvas) return;
+    const onMove = (e: MouseEvent) => {
+      const root = chatRootRef.current;
+      if (!root) return;
+      const rect = root.getBoundingClientRect();
+      const maxWidth = Math.max(420, Math.floor(rect.width * 0.72));
+      const next = Math.max(340, Math.min(maxWidth, Math.round(rect.right - e.clientX)));
+      setCanvasWidthPx(next);
+    };
+    const onUp = () => {
+      setIsResizingCanvas(false);
+      try {
+        localStorage.setItem("glados.canvasWidthPx", String(canvasWidthPx));
+      } catch {
+        // ignore storage errors
+      }
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, [isResizingCanvas, canvasWidthPx]);
 
   useEffect(() => {
     return subscribeWs((msg) => {
@@ -446,6 +597,18 @@ export function ChatView({
         return;
       }
 
+      if (msg.type === "chat.artifact") {
+        if (msg.sessionId === activeSessionId) {
+          setArtifacts((prev) => {
+            const rest = prev.filter((a) => a.id !== msg.artifact.id);
+            return [msg.artifact, ...rest];
+          });
+          setSelectedArtifactId(msg.artifact.id);
+          setCanvasOpen(true);
+        }
+        return;
+      }
+
       if (msg.sessionId !== activeSessionId) return;
 
       switch (msg.type) {
@@ -454,14 +617,28 @@ export function ChatView({
           setStreamText("");
           setLiveTools([]);
           setLiveSubagents([]);
+          setLiveBlocks([]);
+          setStreamStatus("Pensando respuesta…");
+          setStreamElapsedSec(0);
           setStreamError(null);
           setStreamAgent(msg.agentName);
           setStreamModel(msg.model);
           break;
 
+        case "chat.status":
+          setStreamStatus(msg.label);
+          break;
+
         case "chat.delta":
           if (!msg.subagentId) {
             setStreamText((prev) => prev + msg.text);
+            setLiveBlocks((prev) => {
+              const last = prev[prev.length - 1];
+              if (last && last.kind === "text") {
+                return [...prev.slice(0, -1), { kind: "text", text: last.text + msg.text }];
+              }
+              return [...prev, { kind: "text", text: msg.text }];
+            });
           }
           break;
 
@@ -475,6 +652,9 @@ export function ChatView({
               subagentId: msg.subagentId,
             },
           ]);
+          if (!msg.subagentId) {
+            setLiveBlocks((prev) => [...prev, { kind: "tool", toolCallId: msg.toolCallId }]);
+          }
           break;
 
         case "chat.tool_result":
@@ -503,6 +683,7 @@ export function ChatView({
               status: "running",
             },
           ]);
+          setLiveBlocks((prev) => [...prev, { kind: "subagent", subagentId: msg.subagentId }]);
           break;
 
         case "chat.subagent_end":
@@ -525,6 +706,7 @@ export function ChatView({
           setStreamText("");
           setLiveTools([]);
           setLiveSubagents([]);
+          setLiveBlocks([]);
           setMessages((prev) => [...prev, msg.message]);
           if (sentFromHereRef.current) {
             sentFromHereRef.current = false;
@@ -701,6 +883,26 @@ export function ChatView({
     }
   };
 
+  const startRenameSession = (session: ChatSession) => {
+    setRenamingSessionId(session.id);
+    setRenameDraft(session.title);
+  };
+
+  const commitRenameSession = async (id: string) => {
+    const trimmed = renameDraft.trim();
+    setRenamingSessionId(null);
+    if (!trimmed) return;
+    const current = sessions.find((s) => s.id === id);
+    if (!current || current.title === trimmed) return;
+    setSessions((prev) => prev.map((s) => (s.id === id ? { ...s, title: trimmed } : s)));
+    try {
+      const res = await api.updateSession(id, { title: trimmed });
+      setSessions((prev) => prev.map((s) => (s.id === id ? res.session : s)));
+    } catch {
+      // keep optimistic or reload on next fetch
+    }
+  };
+
   const addFilesAsAttachments = async (files: FileList | File[]) => {
     const list = Array.from(files).slice(0, 5);
     if (list.length === 0) return;
@@ -782,7 +984,7 @@ export function ChatView({
   };
 
   return (
-    <div className="flex h-full min-h-0">
+    <div ref={chatRootRef} className="flex h-full min-h-0">
       {/* Sessions Sidebar */}
       <aside className={`${projectScope ? "w-52" : "w-60"} shrink-0 border-r border-[#252e40] bg-[#0e121a] flex flex-col`}>
         <div className="p-3 border-b border-[#252e40] space-y-2">
@@ -836,7 +1038,36 @@ export function ChatView({
                 }`}
               >
                 <div className="min-w-0 flex-1 pr-1">
-                  <div className="truncate">{session.title}</div>
+                  {renamingSessionId === session.id ? (
+                    <input
+                      autoFocus
+                      type="text"
+                      value={renameDraft}
+                      onClick={(e) => e.stopPropagation()}
+                      onChange={(e) => setRenameDraft(e.target.value)}
+                      onBlur={() => void commitRenameSession(session.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void commitRenameSession(session.id);
+                        } else if (e.key === "Escape") {
+                          setRenamingSessionId(null);
+                        }
+                      }}
+                      className="w-full px-1.5 py-0.5 rounded bg-[#090b10] border border-[#00c8ff] text-xs text-white focus:outline-none"
+                    />
+                  ) : (
+                    <div
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        startRenameSession(session);
+                      }}
+                      title="Doble clic para renombrar"
+                      className="truncate"
+                    >
+                      {session.title}
+                    </div>
+                  )}
                   {sessProject && (
                     <button
                       type="button"
@@ -852,17 +1083,32 @@ export function ChatView({
                     </button>
                   )}
                 </div>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void handleDeleteSession(session.id);
-                  }}
-                  className="opacity-0 group-hover:opacity-100 text-slate-500 hover:text-red-400 p-0.5 cursor-pointer shrink-0"
-                  title="Eliminar sesión"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
+                {renamingSessionId !== session.id && (
+                  <div className="flex items-center gap-0.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        startRenameSession(session);
+                      }}
+                      className="opacity-0 group-hover:opacity-100 text-slate-500 hover:text-[#00c8ff] p-0.5 cursor-pointer"
+                      title="Renombrar conversación"
+                    >
+                      <Pencil className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleDeleteSession(session.id);
+                      }}
+                      className="opacity-0 group-hover:opacity-100 text-slate-500 hover:text-red-400 p-0.5 cursor-pointer"
+                      title="Eliminar sesión"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
               </div>
             );
           })}
@@ -972,6 +1218,26 @@ export function ChatView({
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
+            {/* Live Canvas / Artifacts Toggle (always accessible in Console & Projects) */}
+            <button
+              type="button"
+              onClick={() => {
+                if (!selectedArtifactId && artifacts[0]) {
+                  setSelectedArtifactId(artifacts[0].id);
+                }
+                setCanvasOpen((v) => !v);
+              }}
+              className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 cursor-pointer transition ${
+                canvasOpen
+                  ? "bg-[#ff8c1a]/20 border-[#ff8c1a] text-amber-200"
+                  : "bg-[#151a25] border-[#252e40] hover:border-[#ff8c1a]/60 text-slate-200"
+              }`}
+              title="Abrir o cerrar el panel lateral Live Canvas (ver o crear artifacts)"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-[#ff8c1a]" />
+              Canvas{artifacts.length > 0 ? ` (${artifacts.length})` : ""}
+            </button>
+
             {/* Live Context Window Meter + Compact Trigger */}
             {contextStatus && (
               <div className="relative flex items-center gap-1.5">
@@ -1414,25 +1680,58 @@ export function ChatView({
                       </div>
                     )}
 
-                    {msg.subagents && msg.subagents.length > 0 && (
-                      <div className="space-y-1.5 mb-3">
-                        {msg.subagents.map((sub) => (
-                          <SubagentBadge key={sub.subagentId} sub={sub} />
-                        ))}
+                    {msg.role === "assistant" && msg.blocks && msg.blocks.length > 0 ? (
+                      <div className="space-y-3">
+                        {msg.blocks.map((block, bIdx) => {
+                          if (block.kind === "text") {
+                            return <RichMarkdown key={`t-${bIdx}`}>{block.text}</RichMarkdown>;
+                          }
+                          if (block.kind === "tool") {
+                            const tc = msg.toolCalls?.find((t) => t.toolCallId === block.toolCallId);
+                            if (!tc) return null;
+                            return (
+                              <ToolCallCard
+                                key={tc.toolCallId}
+                                item={tc}
+                                onOpenArtifact={(artifactId) => {
+                                  setSelectedArtifactId(artifactId);
+                                  setCanvasOpen(true);
+                                }}
+                              />
+                            );
+                          }
+                          const sub = msg.subagents?.find((s) => s.subagentId === block.subagentId);
+                          return sub ? <SubagentBadge key={sub.subagentId} sub={sub} /> : null;
+                        })}
                       </div>
-                    )}
+                    ) : (
+                      <>
+                        {msg.subagents && msg.subagents.length > 0 && (
+                          <div className="space-y-1.5 mb-3">
+                            {msg.subagents.map((sub) => (
+                              <SubagentBadge key={sub.subagentId} sub={sub} />
+                            ))}
+                          </div>
+                        )}
 
-                    {msg.toolCalls && msg.toolCalls.length > 0 && (
-                      <div className="space-y-1.5 mb-3">
-                        {msg.toolCalls.map((tc) => (
-                          <ToolCallCard key={tc.toolCallId} item={tc} />
-                        ))}
-                      </div>
-                    )}
+                        {msg.toolCalls && msg.toolCalls.length > 0 && (
+                          <div className="space-y-1.5 mb-3">
+                            {msg.toolCalls.map((tc) => (
+                              <ToolCallCard
+                                key={tc.toolCallId}
+                                item={tc}
+                                onOpenArtifact={(artifactId) => {
+                                  setSelectedArtifactId(artifactId);
+                                  setCanvasOpen(true);
+                                }}
+                              />
+                            ))}
+                          </div>
+                        )}
 
-                    <div className="glados-md">
-                      <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content}</ReactMarkdown>
-                    </div>
+                        <RichMarkdown>{msg.content}</RichMarkdown>
+                      </>
+                    )}
                   </div>
                 </div>
 
@@ -1490,9 +1789,7 @@ export function ChatView({
                               Ver transcripción original
                             </button>
                           </div>
-                          <div className="glados-md text-xs text-slate-200">
-                            <ReactMarkdown remarkPlugins={[remarkGfm]}>{comp.summary}</ReactMarkdown>
-                          </div>
+                          <RichMarkdown className="text-xs text-slate-200">{comp.summary}</RichMarkdown>
                         </div>
                       )}
                     </div>
@@ -1504,40 +1801,57 @@ export function ChatView({
 
           {isStreaming && (
             <div className="flex justify-start">
-              <div className="max-w-3xl w-full rounded-2xl px-4 py-3 text-sm bg-[#11151e] border border-[#ff8c1a]/60 text-slate-200">
-                <div className="flex items-center justify-between text-[11px] text-slate-400 mb-2 pb-1.5 border-b border-[#1d2433]">
+              <div className="max-w-3xl w-full rounded-2xl px-4 py-3 text-sm bg-[#11151e] border border-[#ff8c1a]/60 text-slate-200 space-y-3">
+                <div className="flex items-center justify-between text-[11px] text-slate-400 pb-1.5 border-b border-[#1d2433]">
                   <span className="font-semibold text-[#ff8c1a] uppercase tracking-wider flex items-center gap-2">
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    {streamAgent} — procesando…
+                    {streamAgent}
+                    <span className="normal-case font-normal text-cyan-300/90">
+                      · {streamStatus}
+                    </span>
                   </span>
-                  <span className="font-mono text-slate-500">{streamModel}</span>
+                  <span className="font-mono text-slate-500">
+                    {streamElapsedSec > 0 ? `${streamElapsedSec}s · ` : ""}
+                    {streamModel}
+                  </span>
                 </div>
 
-                {liveSubagents.length > 0 && (
-                  <div className="space-y-1.5 mb-3">
-                    {liveSubagents.map((sub) => (
-                      <SubagentBadge key={sub.subagentId} sub={sub} />
-                    ))}
+                {liveBlocks.length > 0 && (
+                  <div className="space-y-3">
+                    {liveBlocks.map((block, bIdx) => {
+                      if (block.kind === "text") {
+                        return <RichMarkdown key={`lt-${bIdx}`}>{block.text}</RichMarkdown>;
+                      }
+                      if (block.kind === "tool") {
+                        const tc = liveTools.find((t) => t.toolCallId === block.toolCallId);
+                        if (!tc) return null;
+                        return (
+                          <ToolCallCard
+                            key={tc.toolCallId}
+                            item={tc}
+                            onOpenArtifact={(artifactId) => {
+                              setSelectedArtifactId(artifactId);
+                              setCanvasOpen(true);
+                            }}
+                          />
+                        );
+                      }
+                      const sub = liveSubagents.find((s) => s.subagentId === block.subagentId);
+                      return sub ? <SubagentBadge key={sub.subagentId} sub={sub} /> : null;
+                    })}
                   </div>
                 )}
 
-                {liveTools.length > 0 && (
-                  <div className="space-y-1.5 mb-3">
-                    {liveTools.map((tc) => (
-                      <ToolCallCard key={tc.toolCallId} item={tc} />
-                    ))}
-                  </div>
-                )}
-
-                {streamText ? (
-                  <div className="glados-md">
-                    <ReactMarkdown remarkPlugins={[remarkGfm]}>{streamText}</ReactMarkdown>
-                  </div>
-                ) : (
-                  <div className="text-xs text-slate-400 italic">
-                    Evaluando herramientas y contexto…
-                  </div>
-                )}
+                {/* Always show live activity indicator at the bottom of the streaming card */}
+                <div className="flex items-center gap-2 text-xs text-cyan-300/90 pt-1">
+                  <span className="w-2 h-2 rounded-full bg-[#00c8ff] animate-pulse shrink-0" />
+                  <span>{streamStatus}</span>
+                  {streamElapsedSec > 0 && (
+                    <span className="text-[11px] font-mono text-slate-500">
+                      ({streamElapsedSec}s)
+                    </span>
+                  )}
+                </div>
               </div>
             </div>
           )}
@@ -1923,6 +2237,62 @@ export function ChatView({
           </div>
         </div>
       </div>
+
+      {/* Live Canvas Side Panel (Phase 13) with interactive drag-resize splitter */}
+      {canvasOpen && (
+        <>
+          <div
+            onMouseDown={(e) => {
+              e.preventDefault();
+              setIsResizingCanvas(true);
+            }}
+            title="Arrastra para redimensionar el Live Canvas"
+            className={`w-1.5 shrink-0 cursor-col-resize relative group transition-colors ${
+              isResizingCanvas
+                ? "bg-[#ff8c1a]"
+                : "bg-[#252e40] hover:bg-[#00c8ff]"
+            }`}
+          >
+            <div className="absolute inset-y-0 -left-1 -right-1" />
+            <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-1 h-10 rounded-full bg-slate-400/50 group-hover:bg-white transition-colors" />
+          </div>
+          <ArtifactCanvas
+            sessionId={activeSessionId}
+            artifacts={artifacts}
+            selectedArtifactId={selectedArtifactId}
+            onSelectArtifact={(id) => setSelectedArtifactId(id)}
+            onClose={() => setCanvasOpen(false)}
+            onCreated={(created) => {
+              setArtifacts((prev) => [
+                created,
+                ...prev.filter((a) => a.id !== created.id),
+              ]);
+              setSelectedArtifactId(created.id);
+            }}
+            onUpdated={(updated) => {
+              setArtifacts((prev) => [
+                updated,
+                ...prev.filter((a) => a.id !== updated.id),
+              ]);
+              setSelectedArtifactId(updated.id);
+            }}
+            onDeleted={(deletedId) => {
+              setArtifacts((prev) => {
+                const remaining = prev.filter((a) => a.id !== deletedId);
+                if (remaining.length === 0) {
+                  setSelectedArtifactId(null);
+                } else if (selectedArtifactId === deletedId) {
+                  setSelectedArtifactId(remaining[0]!.id);
+                }
+                return remaining;
+              });
+            }}
+            activeProject={activeProject}
+            widthPx={canvasWidthPx}
+            isResizing={isResizingCanvas}
+          />
+        </>
+      )}
 
       {/* HITL Approval Modal */}
       {pendingHitl && (

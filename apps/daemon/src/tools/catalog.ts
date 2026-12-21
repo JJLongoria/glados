@@ -5,7 +5,8 @@ import { promisify } from "node:util";
 import { z } from "zod";
 
 const execFileAsync = promisify(execFile);
-import type { DesktopMode, PermissionMode, ServerWsMessage, ToolDescriptor } from "@glados/shared";
+import { ArtifactTypeSchema, type DesktopMode, type PermissionMode, type ServerWsMessage, type ToolDescriptor } from "@glados/shared";
+import type { GladosDatabase } from "../db/database.js";
 import type { VaultService } from "../memory/vault.js";
 import type { AgentRegistry } from "../agents/loader.js";
 import type { HitlGate } from "../engine/hitl.js";
@@ -53,6 +54,7 @@ export interface ToolExecutionContext {
   permissionMode: PermissionMode;
   desktopMode: DesktopMode;
   readFiles: Map<string, ReadFileRecord>;
+  readArtifactVersions?: Map<string, number>;
   pendingImages?: PendingImageAttachment[];
   recordFileCheckpoint?: (params: {
     toolName: string;
@@ -235,6 +237,7 @@ export class ToolCatalog {
   private channelManager?: ChannelManager;
   private memoryConsolidator?: MemoryConsolidator;
   private sessionCompactor?: SessionCompactor;
+  private database?: GladosDatabase;
 
   constructor(
     private readonly vault: VaultService,
@@ -256,6 +259,10 @@ export class ToolCatalog {
 
   setMemoryConsolidator(consolidator: MemoryConsolidator): void {
     this.memoryConsolidator = consolidator;
+  }
+
+  setDatabase(database: GladosDatabase): void {
+    this.database = database;
   }
 
   setSessionCompactor(compactor: SessionCompactor): void {
@@ -1925,6 +1932,193 @@ export class ToolCatalog {
           ["log", `-n${limit}`, "--pretty=format:%h %ad %an — %s", "--date=short"],
           ctx.workspaceRoot
         );
+      },
+    });
+
+    // ---- Versioned Artifacts / Live Canvas (Phase 13) ----
+
+    this.register({
+      descriptor: {
+        name: "artifact_create",
+        description:
+          "Create a rich interactive Artifact in GLaDOS Live Canvas (side panel): self-contained HTML/CSS/JS widgets, Mermaid diagrams, SVG graphics, Markdown reports, code modules, CSV tables, or JSON datasets. Persisted with version history (v1, v2, ...).",
+        category: "artifacts",
+        readOnly: false,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        title: z.string().min(1).max(160).describe("Clear title displayed in the Live Canvas header"),
+        type: ArtifactTypeSchema.describe("Artifact renderer type: html, mermaid, svg, markdown, code, csv, or json"),
+        content: z.string().min(1).describe("Full content of the artifact"),
+        language: z.string().optional().describe("Optional programming language when type is 'code' (e.g. typescript, python, sql)"),
+        summary: z.string().optional().describe("Optional short note describing this version"),
+      }),
+      execute: async (args, ctx) => {
+        if (!this.database) {
+          throw new Error("Database not attached to ToolCatalog for artifacts.");
+        }
+        const session = this.database.getSession(ctx.sessionId);
+        const artifact = this.database.createArtifact({
+          sessionId: ctx.sessionId,
+          projectId: session?.projectId ?? null,
+          title: args.title,
+          type: args.type,
+          language: args.language ?? null,
+          content: args.content,
+          summary: args.summary ?? "Versión inicial",
+          author: "assistant",
+        });
+        ctx.readArtifactVersions?.set(artifact.id, artifact.version);
+        ctx.emit({
+          type: "chat.artifact",
+          sessionId: ctx.sessionId,
+          action: "created",
+          artifact,
+        });
+        return JSON.stringify({
+          artifactId: artifact.id,
+          version: artifact.version,
+          title: artifact.title,
+          type: artifact.type,
+          note: "Artifact rendered live in the user's Canvas side panel.",
+        });
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "artifact_update",
+        description:
+          "Update an existing Artifact in GLaDOS Live Canvas, creating a new version (v2, v3, ...) while preserving previous versions.",
+        category: "artifacts",
+        readOnly: false,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        artifactId: z.string().min(1).describe("ID of the existing artifact (from artifact_create or artifact_list)"),
+        content: z.string().min(1).describe("Complete updated content for the new version"),
+        title: z.string().optional().describe("Optional updated title"),
+        type: ArtifactTypeSchema.optional().describe("Optional updated type"),
+        language: z.string().optional().describe("Optional programming language"),
+        summary: z.string().optional().describe("Short description of what changed in this version"),
+      }),
+      execute: async (args, ctx) => {
+        if (!this.database) {
+          throw new Error("Database not attached to ToolCatalog for artifacts.");
+        }
+        const existing = this.database.getArtifact(args.artifactId);
+        if (!existing) {
+          throw new Error(`Artifact not found: ${args.artifactId}`);
+        }
+        // Co-editing conflict guard: never silently overwrite manual user edits!
+        if (
+          existing.lastEditedBy === "user" &&
+          ctx.readArtifactVersions?.get(existing.id) !== existing.version
+        ) {
+          throw new Error(
+            `Co-editing conflict guard: the user manually edited artifact "${existing.title}" to v${existing.version}. Call artifact_read({ artifactId: "${existing.id}" }) first to inspect their changes, merge them carefully, and then call artifact_update so you do not overwrite their work.`
+          );
+        }
+        const artifact = this.database.updateArtifact(args.artifactId, {
+          title: args.title,
+          type: args.type,
+          language: args.language,
+          content: args.content,
+          summary: args.summary,
+          author: "assistant",
+        });
+        ctx.readArtifactVersions?.set(artifact.id, artifact.version);
+        ctx.emit({
+          type: "chat.artifact",
+          sessionId: ctx.sessionId,
+          action: "updated",
+          artifact,
+        });
+        return JSON.stringify({
+          artifactId: artifact.id,
+          version: artifact.version,
+          title: artifact.title,
+          type: artifact.type,
+          note: `Artifact updated to v${artifact.version} in Live Canvas.`,
+        });
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "artifact_list",
+        description:
+          "List all Artifacts created in the current chat session with their IDs, types, titles, current version numbers, and whether the user edited them manually.",
+        category: "artifacts",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({}),
+      execute: async (_args, ctx) => {
+        if (!this.database) return "No artifacts store available.";
+        const list = this.database.listArtifacts(ctx.sessionId);
+        if (list.length === 0) return "No artifacts exist in this session yet.";
+        return list
+          .map(
+            (a) =>
+              `- ${a.id} | v${a.version} (${a.lastEditedBy === "user" ? "editado por usuario" : "GLaDOS"}) | [${a.type}] ${a.title} (updated ${a.updatedAt})`
+          )
+          .join("\n");
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "artifact_read",
+        description:
+          "Read the full content and metadata of an existing Artifact (latest version by default, or a specific version number) so you can inspect user edits, refine it, or embed it into files or Markdown.",
+        category: "artifacts",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        artifactId: z.string().min(1).describe("Artifact ID (from artifact_list or artifact_create)"),
+        version: z
+          .number()
+          .int()
+          .positive()
+          .optional()
+          .describe("Optional specific version number to read (defaults to latest version)"),
+      }),
+      execute: async (args, ctx) => {
+        if (!this.database) {
+          throw new Error("Database not attached to ToolCatalog for artifacts.");
+        }
+        const artifact = this.database.getArtifact(args.artifactId);
+        if (!artifact) {
+          throw new Error(`Artifact not found: ${args.artifactId}`);
+        }
+        if (args.version !== undefined && args.version !== artifact.version) {
+          const versions = this.database.listArtifactVersions(artifact.id);
+          const match = versions.find((v) => v.version === args.version);
+          if (!match) {
+            throw new Error(
+              `Version v${args.version} not found for artifact ${artifact.id} (available: ${versions.map((v) => `v${v.version}`).join(", ")})`
+            );
+          }
+          return [
+            `Artifact: ${match.title} (${artifact.id})`,
+            `Type: ${artifact.type}${match.language ? ` (${match.language})` : ""} | Version: v${match.version} by ${match.author} (latest: v${artifact.version})`,
+            "",
+            match.content,
+          ].join("\n");
+        }
+        ctx.readArtifactVersions?.set(artifact.id, artifact.version);
+        return [
+          `Artifact: ${artifact.title} (${artifact.id})`,
+          `Type: ${artifact.type}${artifact.language ? ` (${artifact.language})` : ""} | Version: v${artifact.version} | Last edited by: ${artifact.lastEditedBy}`,
+          "",
+          artifact.content,
+        ].join("\n");
       },
     });
   }

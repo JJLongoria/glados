@@ -60,6 +60,7 @@ export const GladosConfigSchema = z.object({
   fastModel: z.string().optional(),
   vaultPath: z.string().default(""),
   workspacePath: z.string().default(""),
+  projectsRootPath: z.string().default(""),
   permissionMode: PermissionModeSchema.default("ask"),
   port: z.number().int().min(1024).max(65535).default(4242),
   providers: z.record(z.string(), ProviderEntrySchema).default({}),
@@ -167,6 +168,13 @@ export const ChatAttachmentSchema = z.object({
 });
 export type ChatAttachment = z.infer<typeof ChatAttachmentSchema>;
 
+export const ChatMessageBlockSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("text"), text: z.string() }),
+  z.object({ kind: z.literal("tool"), toolCallId: z.string() }),
+  z.object({ kind: z.literal("subagent"), subagentId: z.string() }),
+]);
+export type ChatMessageBlock = z.infer<typeof ChatMessageBlockSchema>;
+
 export const ChatMessageSchema = z.object({
   id: z.string(),
   sessionId: z.string(),
@@ -176,6 +184,7 @@ export const ChatMessageSchema = z.object({
   model: z.string().optional(),
   toolCalls: z.array(ToolCallRecordSchema).optional(),
   subagents: z.array(SubagentActivitySchema).optional(),
+  blocks: z.array(ChatMessageBlockSchema).optional(),
   createdAt: z.string(),
 });
 export type ChatMessage = z.infer<typeof ChatMessageSchema>;
@@ -467,6 +476,50 @@ export const ClientWsMessageSchema = z.discriminatedUnion("type", [
 ]);
 export type ClientWsMessage = z.infer<typeof ClientWsMessageSchema>;
 
+// ============================================================================
+// Artifacts / Live Canvas (Phase 13)
+// ============================================================================
+
+export const ArtifactTypeSchema = z.enum([
+  "html",
+  "mermaid",
+  "svg",
+  "markdown",
+  "code",
+  "csv",
+  "json",
+]);
+export type ArtifactType = z.infer<typeof ArtifactTypeSchema>;
+
+export const ArtifactAuthorSchema = z.enum(["assistant", "user"]);
+export type ArtifactAuthor = z.infer<typeof ArtifactAuthorSchema>;
+
+export const ArtifactVersionSchema = z.object({
+  version: z.number().int().positive(),
+  title: z.string(),
+  content: z.string(),
+  language: z.string().nullable().default(null),
+  summary: z.string().nullable().default(null),
+  author: ArtifactAuthorSchema.default("assistant"),
+  createdAt: z.string(),
+});
+export type ArtifactVersion = z.infer<typeof ArtifactVersionSchema>;
+
+export const ArtifactSchema = z.object({
+  id: z.string(),
+  sessionId: z.string(),
+  projectId: z.string().nullable().default(null),
+  title: z.string().min(1),
+  type: ArtifactTypeSchema,
+  language: z.string().nullable().default(null),
+  content: z.string(),
+  version: z.number().int().positive(),
+  lastEditedBy: ArtifactAuthorSchema.default("assistant"),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type Artifact = z.infer<typeof ArtifactSchema>;
+
 export const ServerWsMessageSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("chat.started"),
@@ -481,6 +534,15 @@ export const ServerWsMessageSchema = z.discriminatedUnion("type", [
     runId: z.string(),
     text: z.string(),
     subagentId: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("chat.status"),
+    sessionId: z.string(),
+    runId: z.string(),
+    phase: z.enum(["thinking", "generating_tool", "running_tool"]),
+    label: z.string(),
+    toolName: z.string().optional(),
+    bytes: z.number().optional(),
   }),
   z.object({
     type: z.literal("chat.tool_start"),
@@ -565,6 +627,12 @@ export const ServerWsMessageSchema = z.discriminatedUnion("type", [
     transcriptPath: z.string(),
   }),
   z.object({
+    type: z.literal("chat.artifact"),
+    sessionId: z.string(),
+    action: z.enum(["created", "updated"]),
+    artifact: ArtifactSchema,
+  }),
+  z.object({
     type: z.literal("cron.notification"),
     jobId: z.string(),
     runId: z.string(),
@@ -605,6 +673,7 @@ export const ToolDescriptorSchema = z.object({
     "orchestration",
     "session",
     "git",
+    "artifacts",
   ]),
   readOnly: z.boolean(),
   requiresApproval: z.boolean(),

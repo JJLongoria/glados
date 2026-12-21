@@ -3,8 +3,10 @@ import fs from "node:fs";
 import { jsonSchema, streamText, tool, type CoreMessage, type ToolSet } from "ai";
 import type {
   AgentDefinition,
+  Artifact,
   ChatAttachment,
   ChatMessage,
+  ChatMessageBlock,
   DesktopMode,
   McpServerStatus,
   PermissionMode,
@@ -104,6 +106,7 @@ function buildSystemPrompt(params: {
   preloadedSkill?: SkillDefinition;
   activeProject?: ProjectDefinition;
   projectInstructions?: { fileName: string; content: string } | null;
+  sessionArtifacts?: Artifact[];
   workspaceRoot: string;
   vaultRoot: string;
   permissionMode: PermissionMode;
@@ -172,6 +175,7 @@ function buildSystemPrompt(params: {
     `Modo de permisos: ${params.permissionMode}`,
     `Control de escritorio (Skydive/Windows): ${params.desktopMode}`,
     "Memoria neuronal (Vault Obsidian): organiza el conocimiento duradero en carpetas y subcarpetas temáticas (`vault_list_folders`, `vault_create_folder`, `vault_move`, `vault_write`) en lugar de acumular todo en la raíz, enlaza siempre conceptos relacionados con `[[wikilinks]]` para formar caminos neuronales y usa `vault_graph` para recorrer ideas conectadas.",
+    "Artifacts / Live Canvas: cuando el usuario te pida prototipos interactivos HTML/CSS/JS, calculadoras, dashboards, diagramas Mermaid, gráficos SVG, informes largos en Markdown, tablas CSV/JSON o módulos de código completos, créalos con `artifact_create` y refínalos con `artifact_update` (consulta la skill `live-canvas` para mejores prácticas). El usuario puede editar artifacts manualmente en el Live Canvas: llama SIEMPRE a `artifact_read` antes de `artifact_update` para revisar y respetar sus cambios.",
     "Interfaz de voz: la consola web de GLaDOS incluye micrófono (STT) y síntesis de voz (TTS) integrada; cuando el usuario activa 'Voz: ON', tus respuestas se leen en voz alta automáticamente, así que no digas que careces de salida de voz.",
   ];
 
@@ -203,6 +207,25 @@ function buildSystemPrompt(params: {
     }
   }
 
+  if (params.sessionArtifacts && params.sessionArtifacts.length > 0) {
+    const userEdited = params.sessionArtifacts.filter((a) => a.lastEditedBy === "user");
+    dynamicParts.push(
+      "",
+      "## Artifacts activos en Live Canvas de esta sesión",
+      ...params.sessionArtifacts
+        .slice(0, 8)
+        .map(
+          (a) =>
+            `- ${a.id} | v${a.version} (${a.lastEditedBy === "user" ? "EDITADO POR USUARIO — lee con artifact_read antes de modificar" : "GLaDOS"}) | [${a.type}] ${a.title}`
+        ),
+      ...(userEdited.length > 0
+        ? [
+            "IMPORTANTE: hay artifacts editados manualmente por el usuario. Debes leerlos con `artifact_read` y preservar sus cambios al actualizarlos.",
+          ]
+        : [])
+    );
+  }
+
   if (params.desktopMode !== "off") {
     dynamicParts.push(
       [
@@ -225,6 +248,7 @@ function buildSystemPrompt(params: {
 
 export class ReactEngine {
   private readonly sessionReadFiles = new Map<string, Map<string, ReadFileRecord>>();
+  private readonly sessionReadArtifacts = new Map<string, Map<string, number>>();
   private sessionCompactor?: SessionCompactor;
   private projectManager?: ProjectManager;
   private checkpointManager?: CheckpointManager;
@@ -258,6 +282,15 @@ export class ReactEngine {
     if (!map) {
       map = new Map<string, ReadFileRecord>();
       this.sessionReadFiles.set(sessionId, map);
+    }
+    return map;
+  }
+
+  private getSessionReadArtifactsMap(sessionId: string): Map<string, number> {
+    let map = this.sessionReadArtifacts.get(sessionId);
+    if (!map) {
+      map = new Map<string, number>();
+      this.sessionReadArtifacts.set(sessionId, map);
     }
     return map;
   }
@@ -524,6 +557,7 @@ export class ReactEngine {
 
     const toolCallsLog: ToolCallRecord[] = [];
     const subagentsLog: SubagentActivity[] = [];
+    const blocksLog: ChatMessageBlock[] = [];
 
     let result: { text: string; usage: { inputTokens: number; outputTokens: number } };
     try {
@@ -545,6 +579,7 @@ export class ReactEngine {
         maxTurns: MAX_MAIN_TURNS,
         toolCallsLog,
         subagentsLog,
+        blocksLog,
       });
     } catch (err) {
       // Overflow auto-recovery: if the upstream model rejected due to context window overflow, compact & retry once
@@ -585,6 +620,7 @@ export class ReactEngine {
           maxTurns: MAX_MAIN_TURNS,
           toolCallsLog,
           subagentsLog,
+          blocksLog,
         });
       } else {
         throw err;
@@ -599,6 +635,7 @@ export class ReactEngine {
       model: effectiveModelId,
       toolCalls: toolCallsLog.length > 0 ? toolCallsLog : undefined,
       subagents: subagentsLog.length > 0 ? subagentsLog : undefined,
+      blocks: blocksLog.length > 0 ? blocksLog : undefined,
     });
 
     params.emit({
@@ -684,6 +721,7 @@ export class ReactEngine {
     subagentId?: string;
     toolCallsLog: ToolCallRecord[];
     subagentsLog: SubagentActivity[];
+    blocksLog?: ChatMessageBlock[];
   }): Promise<{ text: string; usage: { inputTokens: number; outputTokens: number } }> {
     const config = this.configStore.get();
     const effectiveWorkspaceRoot = params.workspaceRoot ?? config.workspacePath;
@@ -700,6 +738,8 @@ export class ReactEngine {
         ? this.mcpManager.listStatuses().filter((s) => s.status === "connected" && s.toolCount > 0)
         : [];
 
+    const sessionArtifacts = !isChild ? this.database.listArtifacts(params.sessionId) : [];
+
     const systemPrompt = buildSystemPrompt({
       agent: params.agent,
       userProfile,
@@ -709,6 +749,7 @@ export class ReactEngine {
       preloadedSkill: isChild ? undefined : params.preloadedSkill,
       activeProject: params.activeProject,
       projectInstructions,
+      sessionArtifacts,
       workspaceRoot: effectiveWorkspaceRoot,
       vaultRoot: this.vault.getRoot(),
       permissionMode: params.permissionMode,
@@ -744,6 +785,7 @@ export class ReactEngine {
 
     const messages: CoreMessage[] = [...params.messages];
     const readFiles = this.getSessionReadMap(params.sessionId);
+    const readArtifactVersions = this.getSessionReadArtifactsMap(params.sessionId);
     let finalText = "";
     let totalInputTokens = 0;
     let totalOutputTokens = 0;
@@ -764,6 +806,7 @@ export class ReactEngine {
         status: "running",
       };
       params.subagentsLog.push(activity);
+      params.blocksLog?.push({ kind: "subagent", subagentId });
 
       params.emit({
         type: "chat.subagent_start",
@@ -847,6 +890,16 @@ export class ReactEngine {
         throw new Error("Execution aborted by user.");
       }
 
+      if (!isChild) {
+        params.emit({
+          type: "chat.status",
+          sessionId: params.sessionId,
+          runId: params.runId,
+          phase: "thinking",
+          label: turn === 0 ? "Pensando respuesta…" : "Analizando resultados de herramientas…",
+        });
+      }
+
       const compacted = microcompactMessages(messages, (toolCallId, toolName, content) => {
         const saved = this.toolResultStore.saveToDisk(
           params.sessionId,
@@ -866,6 +919,10 @@ export class ReactEngine {
       });
 
       let stepText = "";
+      let generatingToolName = "";
+      let generatingToolBytes = 0;
+      let lastGenStatusAt = 0;
+
       for await (const part of stream.fullStream) {
         if (part.type === "text-delta") {
           stepText += part.textDelta;
@@ -878,6 +935,27 @@ export class ReactEngine {
               subagentId: params.subagentId,
             });
           }
+        } else if (part.type === "tool-call-delta") {
+          generatingToolName = part.toolName || generatingToolName || "herramienta";
+          generatingToolBytes += Buffer.byteLength(part.argsTextDelta ?? "", "utf8");
+          const now = Date.now();
+          if (!isChild && now - lastGenStatusAt >= 200) {
+            lastGenStatusAt = now;
+            const kb = (generatingToolBytes / 1024).toFixed(1);
+            const friendly =
+              generatingToolName === "artifact_create" || generatingToolName === "artifact_update"
+                ? `Generando Live Canvas (${kb} KB)…`
+                : `Preparando ${generatingToolName} (${kb} KB)…`;
+            params.emit({
+              type: "chat.status",
+              sessionId: params.sessionId,
+              runId: params.runId,
+              phase: "generating_tool",
+              label: friendly,
+              toolName: generatingToolName,
+              bytes: generatingToolBytes,
+            });
+          }
         } else if (part.type === "error") {
           throw part.error instanceof Error ? part.error : new Error(String(part.error));
         }
@@ -887,8 +965,11 @@ export class ReactEngine {
       totalInputTokens += Number.isFinite(usage.promptTokens) ? usage.promptTokens : 0;
       totalOutputTokens += Number.isFinite(usage.completionTokens) ? usage.completionTokens : 0;
 
-      if (stepText) {
+      if (stepText.trim()) {
         finalText = finalText ? `${finalText}\n\n${stepText}` : stepText;
+        if (!isChild && params.blocksLog) {
+          params.blocksLog.push({ kind: "text", text: stepText.trim() });
+        }
       }
 
       if (!toolCalls || toolCalls.length === 0) {
@@ -917,6 +998,7 @@ export class ReactEngine {
         permissionMode: params.permissionMode,
         desktopMode: params.desktopMode,
         readFiles,
+        readArtifactVersions,
         pendingImages,
         recordFileCheckpoint:
           this.checkpointManager && params.turnAnchorMessageId
@@ -953,6 +1035,19 @@ export class ReactEngine {
 
       const executeSingle = async (tc: (typeof toolCalls)[number]) => {
         const startedAt = Date.now();
+        if (!isChild && params.blocksLog) {
+          params.blocksLog.push({ kind: "tool", toolCallId: tc.toolCallId });
+        }
+        if (!isChild) {
+          params.emit({
+            type: "chat.status",
+            sessionId: params.sessionId,
+            runId: params.runId,
+            phase: "running_tool",
+            label: `Ejecutando ${tc.toolName}…`,
+            toolName: tc.toolName,
+          });
+        }
         params.emit({
           type: "chat.tool_start",
           sessionId: params.sessionId,

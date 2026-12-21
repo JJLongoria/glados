@@ -41,7 +41,7 @@ import { MemoryConsolidator } from "../memory/consolidator.js";
 import { ModelCatalogService, parseModelsDevPayload } from "../models/catalog.js";
 import { SessionCompactor, isContextOverflowError } from "../engine/compactor.js";
 import { ToolResultStore, stripAnsiCodes } from "../engine/tool-result-store.js";
-import { ProjectManager, detectProjectStack } from "../projects/manager.js";
+import { ProjectManager, detectProjectStack, parseGitRepoUrl } from "../projects/manager.js";
 import { CheckpointManager } from "../engine/checkpoints.js";
 import {
   buildApertureIcoBuffer,
@@ -1715,6 +1715,23 @@ await server.connect(transport);
     expect(saveInstrRes.status).toBe(200);
     expect(fs.readFileSync(path.join(projDir, "GLADOS.md"), "utf8")).toContain("Keep tests green.");
 
+    // Git URL parsing for GitHub / GitLab / Bitbucket / SSH / shorthand + rejecting flags
+    expect(parseGitRepoUrl("owner/my-app")).toEqual({
+      normalizedUrl: "https://github.com/owner/my-app.git",
+      repoName: "my-app",
+      hostLabel: "GitHub",
+    });
+    expect(parseGitRepoUrl("https://gitlab.com/team/sub/service.git").hostLabel).toBe("GitLab");
+    expect(parseGitRepoUrl("git@bitbucket.org:org/repo.git").repoName).toBe("repo");
+    expect(() => parseGitRepoUrl("--upload-pack=evil")).toThrow();
+
+    // Auto-create project folder inside configured projectsRootPath when rootPath is omitted
+    const customProjectsRoot = path.join(tmpDir, "my-projects-root");
+    configStore.update({ projectsRootPath: customProjectsRoot });
+    const autoProj = projectManager.create({ name: "AutoFolderApp" });
+    expect(autoProj.rootPath).toBe(path.join(customProjectsRoot, "AutoFolderApp"));
+    expect(fs.existsSync(autoProj.rootPath)).toBe(true);
+
     // REST conversation_only rewind to a2: trims u3 & a3, keeps MODIFIED_V3 on disk
     const convOnlyRes = await app.request(`/api/sessions/${session.id}/rewind`, {
       method: "POST",
@@ -1746,6 +1763,241 @@ await server.connect(transport);
     expect(bothJson.result.restoredFiles).toHaveLength(1);
     expect(bothJson.messages).toHaveLength(1);
     expect(fs.readFileSync(targetFile, "utf8")).toBe("ORIGINAL_CONTENT_V1");
+  });
+
+  it("creates, versions, streams, exports to Vault/Project, and deletes Live Canvas Artifacts", async () => {
+    const paths = resolveGladosPaths(tmpDir);
+    const secrets = new SecretsStore(paths.secretsFile);
+    const oauthManager = new OAuthManager(secrets);
+    const configStore = new ConfigStore(paths, secrets, oauthManager);
+    db = new GladosDatabase(paths.dbFile);
+    vault = new VaultService(configStore.get().vaultPath, db);
+    const registry = new AgentRegistry(paths.agentsDir, vault, configStore);
+    const hitl = new HitlGate();
+    const toolCatalog = new ToolCatalog(vault, registry, hitl);
+    toolCatalog.setDatabase(db);
+    const modelResolver = new ModelResolver(configStore, secrets, oauthManager);
+    const projectManager = new ProjectManager(paths.projectsFile, configStore);
+
+    const projDir = path.join(tmpDir, "canvas-proj");
+    fs.mkdirSync(projDir, { recursive: true });
+    const proj = projectManager.create({
+      name: "Canvas Proj",
+      rootPath: projDir,
+    });
+    const session = db.createSession({
+      title: "Canvas E2E",
+      projectId: proj.id,
+    });
+
+    const emitted: Array<{ type: string; action?: string; artifact?: { id: string; version: number } }> = [];
+    const readArtifactVersions = new Map<string, number>();
+    const ctx: ToolExecutionContext = {
+      sessionId: session.id,
+      runId: "run-art",
+      workspaceRoot: projDir,
+      permissionMode: "deny", // Artifacts require no HITL approval
+      desktopMode: "off",
+      readFiles: new Map(),
+      readArtifactVersions,
+      depth: 0,
+      emit: (evt) => {
+        emitted.push(evt as { type: string; action?: string; artifact?: { id: string; version: number } });
+      },
+      runChildAgent: async () => "ok",
+    };
+
+    // 1. artifact_create -> v1 + chat.artifact event
+    const createRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("artifact_create")!,
+      {
+        title: "Diagrama Aperture",
+        type: "mermaid",
+        content: "flowchart LR\n  A[Usuario] --> B[GLaDOS]\n",
+      },
+      ctx
+    );
+    expect(createRes.isError).toBe(false);
+    const createdMeta = JSON.parse(createRes.output) as { artifactId: string; version: number };
+    expect(createdMeta.version).toBe(1);
+    expect(emitted.some((e) => e.type === "chat.artifact" && e.action === "created")).toBe(true);
+
+    // 2. artifact_update -> v2 preserving v1 in history
+    const updateRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("artifact_update")!,
+      {
+        artifactId: createdMeta.artifactId,
+        content: "flowchart LR\n  A[Usuario] --> B[GLaDOS] --> C[Live Canvas]\n",
+        summary: "Añadido nodo Live Canvas",
+      },
+      ctx
+    );
+    expect(updateRes.isError).toBe(false);
+    const updatedMeta = JSON.parse(updateRes.output) as { version: number };
+    expect(updatedMeta.version).toBe(2);
+    expect(emitted.some((e) => e.type === "chat.artifact" && e.action === "updated")).toBe(true);
+
+    // 3. artifact_list & artifact_read (latest v2 + historical v1)
+    const listRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("artifact_list")!,
+      {},
+      ctx
+    );
+    expect(listRes.isError).toBe(false);
+    expect(listRes.output).toContain("Diagrama Aperture");
+    expect(listRes.output).toContain("v2");
+
+    const readV2 = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("artifact_read")!,
+      { artifactId: createdMeta.artifactId },
+      ctx
+    );
+    expect(readV2.isError).toBe(false);
+    expect(readV2.output).toContain("Live Canvas");
+
+    const readV1 = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("artifact_read")!,
+      { artifactId: createdMeta.artifactId, version: 1 },
+      ctx
+    );
+    expect(readV1.isError).toBe(false);
+    expect(readV1.output).toContain("A[Usuario] --> B[GLaDOS]");
+    expect(readV1.output).not.toContain("Live Canvas");
+
+    // 3b. Regression check: extractGladosToolCalls handles nested triple backticks (```mermaid) inside JSON strings
+    const nestedFenceSample = [
+      "Escribo el archivo markdown ahora.",
+      "```glados-tool-call",
+      JSON.stringify({
+        name: "fs_write",
+        args: {
+          path: "docs/arquitectura.md",
+          content: "# Arquitectura\n\n```mermaid\nflowchart LR\n  A --> B\n```\n\nListo.",
+        },
+      }),
+      "```",
+    ].join("\n");
+    const extracted = extractGladosToolCalls(nestedFenceSample);
+    expect(extracted.toolCalls).toHaveLength(1);
+    expect(extracted.toolCalls[0]?.toolName).toBe("fs_write");
+    expect(JSON.parse(extracted.toolCalls[0]!.args).content).toContain("```mermaid");
+    expect(extracted.cleanedText).toBe("Escribo el archivo markdown ahora.");
+
+    // 4. REST API: list, get with versions, save-to-vault, save-to-project (with traversal check), delete
+    const app = createHonoApp({
+      configStore,
+      secrets,
+      oauthManager,
+      database: db,
+      vault,
+      modelResolver,
+      agentRegistry: registry,
+      projectManager,
+      toolCatalog,
+      hitlGate: hitl,
+    });
+
+    const sessArtsRes = await app.request(`/api/sessions/${session.id}/artifacts`);
+    expect(sessArtsRes.status).toBe(200);
+    const sessArtsJson = (await sessArtsRes.json()) as { artifacts: Array<{ id: string; version: number }> };
+    expect(sessArtsJson.artifacts).toHaveLength(1);
+    expect(sessArtsJson.artifacts[0]?.version).toBe(2);
+
+    const verRes = await app.request(`/api/artifacts/${createdMeta.artifactId}`);
+    expect(verRes.status).toBe(200);
+    const verJson = (await verRes.json()) as { versions: Array<{ version: number; content: string }> };
+    expect(verJson.versions).toHaveLength(2);
+    expect(verJson.versions[0]?.version).toBe(2);
+    expect(verJson.versions[1]?.version).toBe(1);
+
+    const saveVaultRes = await app.request(`/api/artifacts/${createdMeta.artifactId}/save-to-vault`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(saveVaultRes.status).toBe(200);
+    const vaultNote = vault.readNote("Artifacts/diagrama-aperture.md");
+    expect(vaultNote?.content).toContain("```mermaid");
+    expect(vaultNote?.content).toContain("Live Canvas");
+
+    const badSaveRes = await app.request(`/api/artifacts/${createdMeta.artifactId}/save-to-project`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ relativePath: "../escape.mmd" }),
+    });
+    expect(badSaveRes.status).toBe(400);
+
+    const saveProjRes = await app.request(`/api/artifacts/${createdMeta.artifactId}/save-to-project`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ relativePath: "docs/aperture.mmd" }),
+    });
+    expect(saveProjRes.status).toBe(200);
+    expect(fs.readFileSync(path.join(projDir, "docs", "aperture.mmd"), "utf8")).toContain("Live Canvas");
+
+    // 5. Co-editing guard: user edits artifact via PUT -> v3 (author: "user")
+    const userEditRes = await app.request(`/api/artifacts/${createdMeta.artifactId}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        content: "flowchart LR\n  A[Usuario] --> B[GLaDOS] --> C[Live Canvas] --> D[Nota del Usuario]\n",
+        summary: "Añadido nodo manual por Juanjo",
+      }),
+    });
+    expect(userEditRes.status).toBe(200);
+    const userEditJson = (await userEditRes.json()) as {
+      artifact: { version: number; lastEditedBy: string };
+      versions: Array<{ version: number; author: string }>;
+    };
+    expect(userEditJson.artifact.version).toBe(3);
+    expect(userEditJson.artifact.lastEditedBy).toBe("user");
+    expect(userEditJson.versions[0]?.author).toBe("user");
+
+    // Agent attempts blind artifact_update without reading v3 -> BLOCKED by conflict guard!
+    const blindUpdateRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("artifact_update")!,
+      {
+        artifactId: createdMeta.artifactId,
+        content: "flowchart LR\n  A --> B\n",
+      },
+      ctx
+    );
+    expect(blindUpdateRes.isError).toBe(true);
+    expect(blindUpdateRes.output).toContain("artifact_read");
+
+    // After reading v3, agent's artifact_update succeeds -> v4 (author: "assistant")
+    const readV3 = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("artifact_read")!,
+      { artifactId: createdMeta.artifactId },
+      ctx
+    );
+    expect(readV3.isError).toBe(false);
+    expect(readV3.output).toContain("Nota del Usuario");
+
+    const mergedUpdateRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("artifact_update")!,
+      {
+        artifactId: createdMeta.artifactId,
+        content:
+          "flowchart LR\n  A[Usuario] --> B[GLaDOS] --> C[Live Canvas] --> D[Nota del Usuario] --> E[Merged]\n",
+        summary: "Integrado nodo respetando edición del usuario",
+      },
+      ctx
+    );
+    expect(mergedUpdateRes.isError).toBe(false);
+    expect(JSON.parse(mergedUpdateRes.output).version).toBe(4);
+
+    // 6. Verify starter skill `live-canvas` is seeded automatically
+    const skillsReg = new SkillsRegistry(paths.skillsDir, () => projDir);
+    const canvasSkill = skillsReg.get("live-canvas");
+    expect(canvasSkill).toBeDefined();
+    expect(canvasSkill?.instructions).toContain("artifact_read");
+
+    const delRes = await app.request(`/api/artifacts/${createdMeta.artifactId}`, {
+      method: "DELETE",
+    });
+    expect(delRes.status).toBe(200);
+    expect(db.listArtifacts(session.id)).toHaveLength(0);
   });
 });
 

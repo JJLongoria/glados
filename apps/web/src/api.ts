@@ -1,5 +1,8 @@
 import type {
   AgentDefinition,
+  Artifact,
+  ArtifactType,
+  ArtifactVersion,
   ChannelActivity,
   ChannelConfig,
   ChannelId,
@@ -72,6 +75,7 @@ export const api = {
     fastModel?: string;
     vaultPath?: string;
     workspacePath?: string;
+    projectsRootPath?: string;
     permissionMode?: PermissionMode;
     autoCompactEnabled?: boolean;
     autoCompactThresholdPercent?: number;
@@ -251,17 +255,104 @@ export const api = {
       body: JSON.stringify({ targetMessageId, mode }),
     }),
 
+  listSessionArtifacts: (sessionId: string) =>
+    requestJson<{ artifacts: Artifact[] }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/artifacts`
+    ),
+
+  listProjectArtifacts: (projectId: string) =>
+    requestJson<{ artifacts: Artifact[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/artifacts`
+    ),
+
+  createArtifact: (
+    sessionId: string,
+    payload: {
+      title: string;
+      type: ArtifactType;
+      content: string;
+      language?: string | null;
+      summary?: string;
+    }
+  ) =>
+    requestJson<{ artifact: Artifact }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/artifacts`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  getArtifactWithVersions: (artifactId: string) =>
+    requestJson<{ artifact: Artifact; versions: ArtifactVersion[] }>(
+      `/api/artifacts/${encodeURIComponent(artifactId)}`
+    ),
+
+  updateArtifact: (
+    artifactId: string,
+    payload: { title?: string; content: string; summary?: string }
+  ) =>
+    requestJson<{ artifact: Artifact; versions: ArtifactVersion[] }>(
+      `/api/artifacts/${encodeURIComponent(artifactId)}`,
+      {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  deleteArtifact: (artifactId: string) =>
+    requestJson<{ ok: boolean }>(`/api/artifacts/${encodeURIComponent(artifactId)}`, {
+      method: "DELETE",
+    }),
+
+  saveArtifactToVault: (artifactId: string, notePath?: string) =>
+    requestJson<{ note: VaultNote }>(
+      `/api/artifacts/${encodeURIComponent(artifactId)}/save-to-vault`,
+      {
+        method: "POST",
+        body: JSON.stringify(notePath ? { notePath } : {}),
+      }
+    ),
+
+  saveArtifactToProject: (
+    artifactId: string,
+    payload: { projectId?: string | null; relativePath: string }
+  ) =>
+    requestJson<{ savedPath: string; relativePath: string }>(
+      `/api/artifacts/${encodeURIComponent(artifactId)}/save-to-project`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+
   listProjects: () => requestJson<{ projects: ProjectDefinition[] }>("/api/projects"),
 
   createProject: (payload: {
     name: string;
-    rootPath: string;
+    rootPath?: string;
     description?: string;
     type?: ProjectType;
     defaultModel?: string | null;
     defaultAgent?: string | null;
   }) =>
     requestJson<{ project: ProjectDefinition }>("/api/projects", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  cloneProjectFromGit: (payload: {
+    repoUrl: string;
+    parentDir?: string;
+    folderName?: string;
+    branch?: string;
+    name?: string;
+    description?: string;
+    type?: ProjectType;
+    defaultModel?: string | null;
+    defaultAgent?: string | null;
+  }) =>
+    requestJson<{ project: ProjectDefinition }>("/api/projects/clone", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
