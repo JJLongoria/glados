@@ -7,7 +7,10 @@ import { z } from "zod";
 const execFileAsync = promisify(execFile);
 import { ArtifactTypeSchema, type DesktopMode, type PermissionMode, type ServerWsMessage, type ToolDescriptor } from "@glados/shared";
 import type { GladosDatabase } from "../db/database.js";
+import type { ConfigStore } from "../config/store.js";
+import type { SecretsStore } from "../config/secrets.js";
 import type { VaultService } from "../memory/vault.js";
+import { performWebSearch } from "./web-search.js";
 import type { AgentRegistry } from "../agents/loader.js";
 import type { HitlGate } from "../engine/hitl.js";
 import type { SkillsRegistry } from "../skills/loader.js";
@@ -238,6 +241,8 @@ export class ToolCatalog {
   private memoryConsolidator?: MemoryConsolidator;
   private sessionCompactor?: SessionCompactor;
   private database?: GladosDatabase;
+  private configStore?: ConfigStore;
+  private secretsStore?: SecretsStore;
 
   constructor(
     private readonly vault: VaultService,
@@ -263,6 +268,14 @@ export class ToolCatalog {
 
   setDatabase(database: GladosDatabase): void {
     this.database = database;
+  }
+
+  setConfigStore(configStore: ConfigStore): void {
+    this.configStore = configStore;
+  }
+
+  setSecretsStore(secrets: SecretsStore): void {
+    this.secretsStore = secrets;
   }
 
   setSessionCompactor(compactor: SessionCompactor): void {
@@ -673,7 +686,50 @@ export class ToolCatalog {
       },
     });
 
-    // 7. web_fetch
+    // 7. web_search (native zero-API-key web search + optional SearXNG/Tavily/Brave)
+    this.register({
+      descriptor: {
+        name: "web_search",
+        description:
+          "Search the live web for up-to-date facts, documentation, news, or URLs (works out of the box with zero API keys via DuckDuckGo/Bing, or uses SearXNG/Tavily/Brave if configured). Combine with web_fetch to read specific result pages.",
+        category: "web",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        query: z.string().min(1).max(300).describe("Search query string"),
+        maxResults: z
+          .number()
+          .int()
+          .min(1)
+          .max(12)
+          .optional()
+          .describe("Maximum results to return (default 6)"),
+      }),
+      execute: async (args, ctx) => {
+        const cfg = this.configStore?.get();
+        const res = await performWebSearch({
+          query: args.query,
+          maxResults: args.maxResults ?? 6,
+          provider: cfg?.webSearchProvider ?? "auto",
+          searxngUrl: cfg?.webSearchSearxngUrl ?? "",
+          tavilyApiKey: this.secretsStore?.get("websearch:tavily"),
+          braveApiKey: this.secretsStore?.get("websearch:brave"),
+          signal: ctx.signal,
+        });
+        if (res.results.length === 0) {
+          return `No web results found for "${args.query}" (provider: ${res.provider}).`;
+        }
+        const lines = res.results.map(
+          (hit, i) =>
+            `${i + 1}. **${hit.title}**\n   URL: ${hit.url}${hit.snippet ? `\n   ${hit.snippet}` : ""}`
+        );
+        return `Web search results for "${args.query}" (provider: ${res.provider}):\n\n${lines.join("\n\n")}`;
+      },
+    });
+
+    // 7b. web_fetch
     this.register({
       descriptor: {
         name: "web_fetch",

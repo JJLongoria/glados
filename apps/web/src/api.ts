@@ -15,6 +15,9 @@ import type {
   CronRun,
   CronScheduleType,
   FileCheckpoint,
+  FinOpsSummary,
+  ForkFileMode,
+  ForkResult,
   GladosConfig,
   GlobalSearchResponse,
   LocalModelDiscovery,
@@ -47,6 +50,7 @@ import type {
   VaultNote,
   VaultNoteSummary,
   VaultSearchResult,
+  WebSearchProvider,
   WindowsIntegrationStatus,
 } from "@glados/shared";
 
@@ -80,6 +84,9 @@ export const api = {
     autoCompactEnabled?: boolean;
     autoCompactThresholdPercent?: number;
     keepRecentMessages?: number;
+    webSearchProvider?: WebSearchProvider;
+    webSearchSearxngUrl?: string;
+    dailyCostAlertUsd?: number;
   }) =>
     requestJson<{ config: GladosConfig; providers: PublicProviderStatus[] }>("/api/config", {
       method: "PATCH",
@@ -253,6 +260,35 @@ export const api = {
     }>(`/api/sessions/${encodeURIComponent(id)}/rewind`, {
       method: "POST",
       body: JSON.stringify({ targetMessageId, mode }),
+    }),
+
+  forkSession: (
+    id: string,
+    payload: { targetMessageId: string; fileMode: ForkFileMode; title?: string }
+  ) =>
+    requestJson<{ result: ForkResult }>(`/api/sessions/${encodeURIComponent(id)}/fork`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  getFinOpsSummary: (days = 30) =>
+    requestJson<{ summary: FinOpsSummary }>(`/api/finops/summary?days=${days}`),
+
+  getWebSearchStatus: () =>
+    requestJson<{
+      provider: WebSearchProvider;
+      searxngUrl: string;
+      hasTavilyKey: boolean;
+      hasBraveKey: boolean;
+    }>("/api/websearch/status"),
+
+  saveWebSearchKeys: (payload: {
+    tavilyApiKey?: string | null;
+    braveApiKey?: string | null;
+  }) =>
+    requestJson<{ hasTavilyKey: boolean; hasBraveKey: boolean }>("/api/websearch/keys", {
+      method: "PUT",
+      body: JSON.stringify(payload),
     }),
 
   listSessionArtifacts: (sessionId: string) =>

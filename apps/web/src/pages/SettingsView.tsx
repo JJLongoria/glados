@@ -1,10 +1,14 @@
 import { useEffect, useState } from "react";
 import {
+  AlertTriangle,
+  BarChart3,
   CheckCircle2,
   Database,
   Ear,
   FolderOpen,
+  Globe,
   Info,
+  KeyRound,
   Layers,
   LayoutGrid,
   Loader2,
@@ -21,8 +25,10 @@ import {
 } from "lucide-react";
 import {
   computeAcousticCalibration,
+  type FinOpsSummary,
   type GladosConfig,
   type PermissionMode,
+  type WebSearchProvider,
   type WindowsIntegrationStatus,
 } from "@glados/shared";
 import { api } from "../api.js";
@@ -79,6 +85,19 @@ export function SettingsView({
     config.autoCompactThresholdPercent ?? 80
   );
   const [keepRecentMessages, setKeepRecentMessages] = useState(config.keepRecentMessages ?? 8);
+  const [webSearchProvider, setWebSearchProvider] = useState<WebSearchProvider>(
+    config.webSearchProvider ?? "auto"
+  );
+  const [webSearchSearxngUrl, setWebSearchSearxngUrl] = useState(config.webSearchSearxngUrl ?? "");
+  const [dailyCostAlertUsd, setDailyCostAlertUsd] = useState<number>(config.dailyCostAlertUsd ?? 0);
+  const [hasTavilyKey, setHasTavilyKey] = useState(false);
+  const [hasBraveKey, setHasBraveKey] = useState(false);
+  const [tavilyDraft, setTavilyDraft] = useState("");
+  const [braveDraft, setBraveDraft] = useState("");
+  const [savingSearchKeys, setSavingSearchKeys] = useState(false);
+  const [finOps, setFinOps] = useState<FinOpsSummary | null>(null);
+  const [finOpsDays, setFinOpsDays] = useState<7 | 30 | 90>(30);
+  const [loadingFinOps, setLoadingFinOps] = useState(false);
   const [savingGeneral, setSavingGeneral] = useState(false);
   const [generalMsg, setGeneralMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [reindexing, setReindexing] = useState(false);
@@ -112,6 +131,9 @@ export function SettingsView({
     setAutoCompactEnabled(config.autoCompactEnabled ?? true);
     setAutoCompactThresholdPercent(config.autoCompactThresholdPercent ?? 80);
     setKeepRecentMessages(config.keepRecentMessages ?? 8);
+    setWebSearchProvider(config.webSearchProvider ?? "auto");
+    setWebSearchSearxngUrl(config.webSearchSearxngUrl ?? "");
+    setDailyCostAlertUsd(config.dailyCostAlertUsd ?? 0);
   }, [
     config.vaultPath,
     config.workspacePath,
@@ -120,7 +142,22 @@ export function SettingsView({
     config.autoCompactEnabled,
     config.autoCompactThresholdPercent,
     config.keepRecentMessages,
+    config.webSearchProvider,
+    config.webSearchSearxngUrl,
+    config.dailyCostAlertUsd,
   ]);
+
+  const loadFinOps = async (days: 7 | 30 | 90 = finOpsDays) => {
+    setLoadingFinOps(true);
+    try {
+      const res = await api.getFinOpsSummary(days);
+      setFinOps(res.summary);
+    } catch {
+      // ignore transient errors
+    } finally {
+      setLoadingFinOps(false);
+    }
+  };
 
   useEffect(() => {
     void api
@@ -137,6 +174,14 @@ export function SettingsView({
       .getVoiceStatus()
       .then((res) => setWhisperStatus(res))
       .catch(() => {});
+    void api
+      .getWebSearchStatus()
+      .then((res) => {
+        setHasTavilyKey(res.hasTavilyKey);
+        setHasBraveKey(res.hasBraveKey);
+      })
+      .catch(() => {});
+    void loadFinOps(30);
 
     const onVoicePrefsSync = () => setVoicePrefs(loadVoicePrefs());
     window.addEventListener("glados:voice-prefs-changed", onVoicePrefsSync);
@@ -160,8 +205,12 @@ export function SettingsView({
         autoCompactEnabled,
         autoCompactThresholdPercent,
         keepRecentMessages,
+        webSearchProvider,
+        webSearchSearxngUrl: webSearchSearxngUrl.trim(),
+        dailyCostAlertUsd: Math.max(0, Number(dailyCostAlertUsd) || 0),
       });
       await onRefreshConfig();
+      void loadFinOps(finOpsDays);
       setGeneralMsg({ ok: true, text: "Ajustes generales guardados correctamente." });
       setTimeout(() => setGeneralMsg(null), 3000);
     } catch (err) {
@@ -553,6 +602,101 @@ export function SettingsView({
                         className="w-full accent-[#ff8c1a]"
                       />
                     </div>
+                  </div>
+                  <div className="pt-3 border-t border-[#1e2638] grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                      <label className="block text-xs font-semibold text-white mb-1 flex items-center gap-1.5">
+                        <Globe className="w-3.5 h-3.5 text-[#00c8ff]" />
+                        Buscador Web nativo (web_search)
+                      </label>
+                      <select
+                        value={webSearchProvider}
+                        onChange={(e) => setWebSearchProvider(e.target.value as WebSearchProvider)}
+                        className="w-full px-3 py-2 rounded-lg bg-[#151a25] border border-[#252e40] text-xs text-white focus:outline-none focus:border-[#00c8ff]"
+                      >
+                        <option value="auto">Automático (SearXNG / Tavily / Brave → DuckDuckGo gratis)</option>
+                        <option value="duckduckgo">DuckDuckGo / Bing (cero API keys)</option>
+                        <option value="searxng">SearXNG propio</option>
+                        <option value="tavily">Tavily API</option>
+                        <option value="brave">Brave Search API</option>
+                      </select>
+                      {(webSearchProvider === "searxng" || webSearchProvider === "auto") && (
+                        <input
+                          type="text"
+                          value={webSearchSearxngUrl}
+                          onChange={(e) => setWebSearchSearxngUrl(e.target.value)}
+                          placeholder="URL SearXNG opcional (ej. http://localhost:8080)"
+                          className="mt-2 w-full px-3 py-1.5 rounded-lg bg-[#151a25] border border-[#252e40] text-xs font-mono text-white focus:outline-none focus:border-[#00c8ff]"
+                        />
+                      )}
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-white mb-1 flex items-center gap-1.5">
+                        <BarChart3 className="w-3.5 h-3.5 text-[#ff8c1a]" />
+                        Alerta de gasto diario Cloud (USD)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        step={0.5}
+                        value={dailyCostAlertUsd}
+                        onChange={(e) => setDailyCostAlertUsd(Math.max(0, Number(e.target.value) || 0))}
+                        className="w-full px-3 py-2 rounded-lg bg-[#151a25] border border-[#252e40] text-xs font-mono text-white focus:outline-none focus:border-[#ff8c1a]"
+                      />
+                      <p className="text-[10px] text-slate-500 mt-1">
+                        0 = desactivada. Solo aplica a APIs de pago (Ollama y suscripciones CLI/OAuth computan $0).
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Optional encrypted Tavily / Brave API keys */}
+                  <div className="p-3 rounded-xl bg-[#0e121a] border border-[#20293b] space-y-2">
+                    <div className="text-[11px] font-medium text-slate-300 flex items-center gap-1.5">
+                      <KeyRound className="w-3.5 h-3.5 text-amber-300" />
+                      API Keys opcionales de búsqueda web (cifradas AES-256-GCM)
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <input
+                        type="password"
+                        value={tavilyDraft}
+                        onChange={(e) => setTavilyDraft(e.target.value)}
+                        placeholder={hasTavilyKey ? "Tavily: •••••••• (guardada)" : "Tavily API Key (opcional)"}
+                        className="px-2.5 py-1.5 rounded-lg bg-[#151a25] border border-[#252e40] text-xs font-mono text-white focus:outline-none focus:border-[#00c8ff]"
+                      />
+                      <input
+                        type="password"
+                        value={braveDraft}
+                        onChange={(e) => setBraveDraft(e.target.value)}
+                        placeholder={hasBraveKey ? "Brave: •••••••• (guardada)" : "Brave Search Key (opcional)"}
+                        className="px-2.5 py-1.5 rounded-lg bg-[#151a25] border border-[#252e40] text-xs font-mono text-white focus:outline-none focus:border-[#00c8ff]"
+                      />
+                    </div>
+                    {(tavilyDraft.trim() || braveDraft.trim()) && (
+                      <button
+                        type="button"
+                        disabled={savingSearchKeys}
+                        onClick={async () => {
+                          setSavingSearchKeys(true);
+                          try {
+                            const res = await api.saveWebSearchKeys({
+                              ...(tavilyDraft.trim() ? { tavilyApiKey: tavilyDraft.trim() } : {}),
+                              ...(braveDraft.trim() ? { braveApiKey: braveDraft.trim() } : {}),
+                            });
+                            setHasTavilyKey(res.hasTavilyKey);
+                            setHasBraveKey(res.hasBraveKey);
+                            setTavilyDraft("");
+                            setBraveDraft("");
+                            setGeneralMsg({ ok: true, text: "Claves de búsqueda web guardadas cifradas." });
+                          } finally {
+                            setSavingSearchKeys(false);
+                          }
+                        }}
+                        className="px-3 py-1 rounded-lg bg-[#1b2436] hover:bg-[#24324a] border border-cyan-700/50 text-[11px] text-cyan-200 cursor-pointer disabled:opacity-50"
+                      >
+                        Guardar claves de búsqueda
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -1332,6 +1476,7 @@ export function SettingsView({
 
           {/* SECTION: SYSTEM */}
           {section === "system" && (
+            <>
             <section className="p-5 rounded-2xl bg-[#11151e] border border-[#252e40] space-y-4">
               <div>
                 <h2 className="text-base font-semibold text-white flex items-center gap-2">
@@ -1378,8 +1523,14 @@ export function SettingsView({
                   <span className="font-mono text-slate-200 truncate">{config.vaultPath}</span>
                 </div>
                 <div className="flex justify-between gap-4">
-                  <span className="text-slate-400">Workspace activo</span>
+                  <span className="text-slate-400">Workspace global</span>
                   <span className="font-mono text-slate-200 truncate">{config.workspacePath}</span>
+                </div>
+                <div className="flex justify-between gap-4">
+                  <span className="text-slate-400">Workspace de proyectos</span>
+                  <span className="font-mono text-slate-200 truncate">
+                    {config.projectsRootPath || "—"}
+                  </span>
                 </div>
                 {winStatus?.iconPath && (
                   <div className="flex justify-between gap-4">
@@ -1389,6 +1540,180 @@ export function SettingsView({
                 )}
               </div>
             </section>
+
+            {/* FinOps Usage & Cost Telemetry Dashboard */}
+            <section className="p-5 rounded-2xl bg-[#11151e] border border-[#252e40] space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-base font-semibold text-white flex items-center gap-2">
+                    <BarChart3 className="w-4 h-4 text-[#ff8c1a]" />
+                    FinOps — Telemetría de Tokens y Costes
+                  </h2>
+                  <p className="text-xs text-slate-400 mt-1">
+                    Consumo real registrado por turno con precios del catálogo vivo de modelos (local y suscripciones CLI/OAuth marcan $0.00).
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {([7, 30, 90] as const).map((d) => (
+                    <button
+                      key={d}
+                      type="button"
+                      onClick={() => {
+                        setFinOpsDays(d);
+                        void loadFinOps(d);
+                      }}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-mono cursor-pointer border ${
+                        finOpsDays === d
+                          ? "bg-[#1a2232] border-[#ff8c1a]/60 text-amber-200"
+                          : "bg-[#151a25] border-[#252e40] text-slate-400 hover:text-white"
+                      }`}
+                    >
+                      {d}d
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    disabled={loadingFinOps}
+                    onClick={() => void loadFinOps(finOpsDays)}
+                    className="p-1.5 rounded-lg bg-[#151a25] hover:bg-[#1e2636] border border-[#252e40] text-slate-300 cursor-pointer"
+                    title="Actualizar telemetría FinOps"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${loadingFinOps ? "animate-spin" : ""}`} />
+                  </button>
+                </div>
+              </div>
+
+              {finOps?.alertExceeded && (
+                <div className="p-3 rounded-xl bg-red-950/50 border border-red-600/70 text-xs text-red-200 flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+                  <span>
+                    <strong>Alerta diaria superada:</strong> el gasto estimado de hoy (${finOps.today.costUsd.toFixed(4)}) supera tu límite de ${finOps.dailyCostAlertUsd.toFixed(2)}/día.
+                  </span>
+                </div>
+              )}
+
+              {finOps ? (
+                <>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="p-3.5 rounded-xl bg-[#151a25] border border-[#252e40]">
+                      <div className="text-[11px] text-slate-500">Hoy ({finOps.today.requests} turnos)</div>
+                      <div className="text-lg font-mono font-semibold text-white mt-0.5">
+                        {((finOps.today.inputTokens + finOps.today.outputTokens) / 1000).toFixed(1)}k tok
+                      </div>
+                      <div className="text-xs font-mono text-emerald-300 mt-0.5">
+                        ${finOps.today.costUsd.toFixed(4)} USD
+                      </div>
+                    </div>
+                    <div className="p-3.5 rounded-xl bg-[#151a25] border border-[#252e40]">
+                      <div className="text-[11px] text-slate-500">
+                        Últimos {finOps.days} días ({finOps.period.requests} turnos)
+                      </div>
+                      <div className="text-lg font-mono font-semibold text-[#00c8ff] mt-0.5">
+                        {((finOps.period.inputTokens + finOps.period.outputTokens) / 1000).toFixed(1)}k tok
+                      </div>
+                      <div className="text-xs font-mono text-amber-300 mt-0.5">
+                        ${finOps.period.costUsd.toFixed(4)} USD
+                      </div>
+                    </div>
+                    <div className="p-3.5 rounded-xl bg-[#151a25] border border-[#252e40]">
+                      <div className="text-[11px] text-slate-500">Entrada / Salida ({finOps.days}d)</div>
+                      <div className="text-xs font-mono text-slate-200 mt-1.5">
+                        In: {(finOps.period.inputTokens / 1000).toFixed(1)}k
+                      </div>
+                      <div className="text-xs font-mono text-slate-300 mt-0.5">
+                        Out: {(finOps.period.outputTokens / 1000).toFixed(1)}k
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Mini Bar Chart by Day */}
+                  {finOps.byDay.length > 0 && (
+                    <div className="p-3.5 rounded-xl bg-[#0e121a] border border-[#20293b] space-y-2">
+                      <div className="text-[11px] text-slate-400">Actividad diaria (tokens)</div>
+                      <div className="flex items-end gap-1.5 h-20">
+                        {(() => {
+                          const slice = finOps.byDay.slice(-14);
+                          const maxTok = Math.max(
+                            1,
+                            ...slice.map((d) => d.inputTokens + d.outputTokens)
+                          );
+                          return slice.map((d) => {
+                            const total = d.inputTokens + d.outputTokens;
+                            const pct = Math.max(8, Math.round((total / maxTok) * 100));
+                            return (
+                              <div
+                                key={d.date}
+                                className="flex-1 flex flex-col items-center gap-1 h-full justify-end"
+                                title={`${d.date}: ${total.toLocaleString()} tokens · $${d.costUsd.toFixed(4)} (${d.requests} turnos)`}
+                              >
+                                <div
+                                  className="w-full rounded-t bg-gradient-to-t from-[#ff8c1a]/70 to-[#00c8ff] transition-all"
+                                  style={{ height: `${pct}%` }}
+                                />
+                                <span className="text-[9px] font-mono text-slate-500">
+                                  {d.date.slice(5)}
+                                </span>
+                              </div>
+                            );
+                          });
+                        })()}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Breakdown by Model */}
+                  {finOps.byModel.length > 0 ? (
+                    <div className="overflow-x-auto rounded-xl border border-[#252e40]">
+                      <table className="w-full text-left border-collapse text-xs">
+                        <thead className="bg-[#141a26] border-b border-[#252e40] text-[11px] text-slate-400">
+                          <tr>
+                            <th className="px-3 py-2">Modelo</th>
+                            <th className="px-3 py-2">Tipo</th>
+                            <th className="px-3 py-2 text-right">Turnos</th>
+                            <th className="px-3 py-2 text-right">Tokens</th>
+                            <th className="px-3 py-2 text-right">Coste est.</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#1b2333]">
+                          {finOps.byModel.map((m) => (
+                            <tr key={m.modelId} className="hover:bg-[#141925]">
+                              <td className="px-3 py-2 font-mono text-slate-200">{m.modelId}</td>
+                              <td className="px-3 py-2">
+                                <span
+                                  className={`text-[10px] px-1.5 py-0.5 rounded border ${
+                                    m.isSubscriptionOrLocal
+                                      ? "bg-emerald-950/50 border-emerald-700/50 text-emerald-200"
+                                      : "bg-amber-950/50 border-amber-700/50 text-amber-200"
+                                  }`}
+                                >
+                                  {m.isSubscriptionOrLocal ? "Local / Suscripción" : "Cloud API"}
+                                </span>
+                              </td>
+                              <td className="px-3 py-2 text-right font-mono text-slate-300">
+                                {m.requests}
+                              </td>
+                              <td className="px-3 py-2 text-right font-mono text-cyan-200">
+                                {((m.inputTokens + m.outputTokens) / 1000).toFixed(1)}k
+                              </td>
+                              <td className="px-3 py-2 text-right font-mono text-amber-200">
+                                ${m.costUsd.toFixed(4)}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    <div className="p-4 rounded-xl bg-[#0e121a] border border-[#20293b] text-xs text-slate-500 text-center">
+                      Aún no hay consumo registrado en este periodo. Se irá rellenando automáticamente en cada conversación.
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="text-xs text-slate-400">Cargando métricas…</div>
+              )}
+            </section>
+            </>
           )}
         </div>
       </div>

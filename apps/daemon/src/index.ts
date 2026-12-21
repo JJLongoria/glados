@@ -65,6 +65,8 @@ export function startGladosDaemon(options?: {
   const toolResultStore = new ToolResultStore(paths.toolResultsDir);
   const toolCatalog = new ToolCatalog(vault, agentRegistry, hitlGate, skillsRegistry, mcpManager);
   toolCatalog.setDatabase(database);
+  toolCatalog.setConfigStore(configStore);
+  toolCatalog.setSecretsStore(secrets);
   const stt = new LocalWhisperStt(paths.homeDir);
   const tts = new NeuralTtsService();
   const sessionCompactor = new SessionCompactor(
@@ -89,6 +91,7 @@ export function startGladosDaemon(options?: {
   );
   sessionCompactor.setReactEngine(reactEngine);
   reactEngine.setSessionCompactor(sessionCompactor);
+  reactEngine.setModelCatalog(modelCatalog);
   reactEngine.setProjectManager(projectManager);
   reactEngine.setCheckpointManager(checkpointManager);
   toolCatalog.setSessionCompactor(sessionCompactor);

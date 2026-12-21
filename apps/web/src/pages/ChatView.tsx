@@ -10,6 +10,7 @@ import {
   FileText,
   FolderKanban,
   GitBranch,
+  GitFork,
   Image as ImageIcon,
   Loader2,
   Mic,
@@ -40,6 +41,7 @@ import type {
   ChatMessageBlock,
   ChatSession,
   DesktopMode,
+  ForkFileMode,
   GladosConfig,
   HitlDecision,
   PermissionMode,
@@ -290,8 +292,16 @@ export function ChatView({
   const [rewindModal, setRewindModal] = useState<{
     targetMessage: ChatMessage;
     preview: RewindPreview;
+    selectedMode: RewindMode;
   } | null>(null);
   const [rewinding, setRewinding] = useState(false);
+  const [forkModal, setForkModal] = useState<{
+    targetMessage: ChatMessage;
+    preview: RewindPreview;
+    title: string;
+    selectedFileMode: ForkFileMode;
+  } | null>(null);
+  const [forking, setForking] = useState(false);
   const [rewindNotice, setRewindNotice] = useState<string | null>(null);
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(config.permissionMode);
   const [desktopMode, setDesktopMode] = useState<DesktopMode>("off");
@@ -762,7 +772,12 @@ export function ChatView({
     setStreamError(null);
     try {
       const res = await api.previewRewind(activeSessionId, targetMessage.id);
-      setRewindModal({ targetMessage, preview: res.preview });
+      setRewindModal({
+        targetMessage,
+        preview: res.preview,
+        selectedMode:
+          res.preview.filesAffected.length > 0 ? "conversation_and_files" : "conversation_only",
+      });
     } catch (err) {
       setStreamError(err instanceof Error ? err.message : String(err));
     }
@@ -800,6 +815,58 @@ export function ChatView({
       setStreamError(err instanceof Error ? err.message : String(err));
     } finally {
       setRewinding(false);
+    }
+  };
+
+  const handleOpenFork = async (targetMessage: ChatMessage) => {
+    if (!activeSessionId || isStreaming || targetMessage.id.startsWith("local-")) return;
+    setStreamError(null);
+    try {
+      const res = await api.previewRewind(activeSessionId, targetMessage.id);
+      const currentSess = sessions.find((s) => s.id === activeSessionId);
+      const defaultTitle = `${currentSess?.title ?? "Chat"} (Fork)`;
+      setForkModal({
+        targetMessage,
+        preview: res.preview,
+        title: defaultTitle,
+        selectedFileMode: "keep_files",
+      });
+    } catch (err) {
+      setStreamError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleConfirmFork = async (fileMode: ForkFileMode) => {
+    if (!activeSessionId || !forkModal || forking) return;
+    setForking(true);
+    setStreamError(null);
+    try {
+      const res = await api.forkSession(activeSessionId, {
+        targetMessageId: forkModal.targetMessage.id,
+        fileMode,
+        title: forkModal.title.trim() || undefined,
+      });
+      const created = res.result.session;
+      setSessions((prev) => [created, ...prev]);
+      setActiveSessionId(created.id);
+      setForkModal(null);
+      const parts: string[] = [
+        `${res.result.copiedMessages} mensaje(s) copiados`,
+      ];
+      if (res.result.copiedArtifacts > 0) {
+        parts.push(`${res.result.copiedArtifacts} artifact(s)`);
+      }
+      if (res.result.restoredFiles.length > 0) {
+        parts.push(`${res.result.restoredFiles.length} fichero(s) restaurado(s)`);
+      }
+      if (res.result.deletedFiles.length > 0) {
+        parts.push(`${res.result.deletedFiles.length} fichero(s) eliminado(s)`);
+      }
+      setRewindNotice(`Rama "${created.title}" creada (${parts.join(" · ")}).`);
+    } catch (err) {
+      setStreamError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setForking(false);
     }
   };
 
@@ -1636,7 +1703,16 @@ export function ChatView({
                     }`}
                   >
                     {msg.role === "user" && !isStreaming && !msg.id.startsWith("local-") && (
-                      <div className="flex items-center justify-end gap-1.5 mb-1 -mt-0.5">
+                      <div className="flex items-center justify-end gap-2.5 mb-1 -mt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => void handleOpenFork(msg)}
+                          className="opacity-45 group-hover:opacity-100 text-[10px] text-slate-300 hover:text-[#00c8ff] flex items-center gap-1 cursor-pointer transition"
+                          title="Bifurcar conversación en una nueva rama desde este mensaje"
+                        >
+                          <GitFork className="w-3 h-3" />
+                          Fork
+                        </button>
                         <button
                           type="button"
                           onClick={() => void handleOpenRewind(msg)}
@@ -1657,14 +1733,24 @@ export function ChatView({
                         <div className="flex items-center gap-2">
                           {msg.model && <span className="font-mono text-slate-500">{msg.model}</span>}
                           {!isStreaming && !msg.id.startsWith("local-") && (
-                            <button
-                              type="button"
-                              onClick={() => void handleOpenRewind(msg)}
-                              className="text-slate-400 hover:text-[#ff8c1a] cursor-pointer"
-                              title="Rewind estilo Claude Code hasta este punto"
-                            >
-                              <RotateCcw className="w-3.5 h-3.5" />
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => void handleOpenFork(msg)}
+                                className="text-slate-400 hover:text-[#00c8ff] cursor-pointer"
+                                title="Bifurcar conversación desde aquí (Chat Fork)"
+                              >
+                                <GitFork className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleOpenRewind(msg)}
+                                className="text-slate-400 hover:text-[#ff8c1a] cursor-pointer"
+                                title="Rewind estilo Claude Code hasta este punto"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5" />
+                              </button>
+                            </>
                           )}
                           {voice.ttsSupported && (
                             <button
@@ -1881,6 +1967,175 @@ export function ChatView({
           <div ref={bottomRef} />
         </div>
 
+        {/* Claude Code-style Chat Fork Modal */}
+        {forkModal && (
+          <div
+            className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+            onClick={() => !forking && setForkModal(null)}
+          >
+            <div
+              className="w-full max-w-xl rounded-2xl bg-[#11151e] border border-[#00c8ff]/70 shadow-2xl overflow-hidden"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="px-5 py-4 bg-[#0d1722] border-b border-[#00c8ff]/30 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <GitFork className="w-5 h-5 text-[#00c8ff] shrink-0" />
+                  <div className="min-w-0">
+                    <h3 className="text-sm font-semibold text-white">
+                      Bifurcar conversación desde aquí (Fork)
+                    </h3>
+                    <p className="text-[11px] text-cyan-200/80 truncate">
+                      {forkModal.targetMessage.role === "user" ? "Mensaje tuyo" : "Respuesta de GLaDOS"}:{" "}
+                      {forkModal.targetMessage.content.replace(/\s+/g, " ").slice(0, 95)}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={forking}
+                  onClick={() => setForkModal(null)}
+                  className="p-1.5 rounded-lg bg-[#1c2230] text-slate-300 hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-5 space-y-4 text-xs">
+                <div className="space-y-1.5">
+                  <label className="block text-[11px] text-slate-400">
+                    Nombre de la nueva rama
+                  </label>
+                  <input
+                    type="text"
+                    value={forkModal.title}
+                    onChange={(e) =>
+                      setForkModal((prev) => (prev ? { ...prev, title: e.target.value } : null))
+                    }
+                    className="w-full px-3 py-2 rounded-lg bg-[#090b10] border border-[#252e40] focus:border-[#00c8ff] text-xs text-white focus:outline-none"
+                  />
+                </div>
+
+                {forkModal.preview.filesAffected.length > 0 ? (
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] text-slate-400">
+                      Ficheros modificados después de este punto ({forkModal.preview.filesAffected.length}):
+                    </div>
+                    <div className="max-h-32 overflow-y-auto space-y-1 pr-1">
+                      {forkModal.preview.filesAffected.map((f) => (
+                        <div
+                          key={f.filePath}
+                          className="flex items-center justify-between gap-2 px-2.5 py-1 rounded-lg bg-[#090b10] border border-[#1f2839] font-mono text-[11px]"
+                        >
+                          <span className="truncate text-slate-200">{f.filePath}</span>
+                          <span className="text-[10px] text-amber-300 shrink-0">
+                            {f.action === "delete" ? "creado después" : "editado después"}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-slate-400">
+                    La conversación original se conservará intacta. El nuevo hilo heredará el historial y los artifacts hasta este punto.
+                  </p>
+                )}
+
+                <div className="space-y-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={forking}
+                    onClick={() =>
+                      setForkModal((prev) =>
+                        prev ? { ...prev, selectedFileMode: "keep_files" } : null
+                      )
+                    }
+                    className={`w-full p-3 rounded-xl border text-left transition cursor-pointer disabled:opacity-50 ${
+                      forkModal.selectedFileMode === "keep_files"
+                        ? "bg-[#00c8ff]/15 border-[#00c8ff] shadow-[0_0_16px_rgba(0,200,255,0.12)]"
+                        : "bg-[#151b27] hover:bg-[#1a2232] border-[#2c3850]"
+                    }`}
+                  >
+                    <div className="font-semibold text-cyan-200 flex items-center justify-between gap-2">
+                      <span>1. Bifurcar manteniendo los ficheros actuales</span>
+                      <span
+                        className={`w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${
+                          forkModal.selectedFileMode === "keep_files"
+                            ? "border-[#00c8ff]"
+                            : "border-slate-500"
+                        }`}
+                      >
+                        {forkModal.selectedFileMode === "keep_files" && (
+                          <span className="w-2 h-2 rounded-full bg-[#00c8ff]" />
+                        )}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-300 mt-0.5">
+                      Crea una rama paralela de chat sin tocar los archivos que ya tienes en disco.
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={forking || forkModal.preview.filesAffected.length === 0}
+                    onClick={() =>
+                      setForkModal((prev) =>
+                        prev ? { ...prev, selectedFileMode: "restore_files" } : null
+                      )
+                    }
+                    className={`w-full p-3 rounded-xl border text-left transition cursor-pointer disabled:opacity-40 ${
+                      forkModal.selectedFileMode === "restore_files"
+                        ? "bg-amber-950/40 border-[#ff8c1a] shadow-[0_0_16px_rgba(255,140,26,0.12)]"
+                        : "bg-[#151b27] hover:bg-[#1a2232] border-[#2c3850]"
+                    }`}
+                  >
+                    <div className="font-semibold text-amber-200 flex items-center justify-between gap-2">
+                      <span>2. Bifurcar y restaurar ficheros al checkpoint de este punto</span>
+                      <span
+                        className={`w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${
+                          forkModal.selectedFileMode === "restore_files"
+                            ? "border-[#ff8c1a]"
+                            : "border-slate-500"
+                        }`}
+                      >
+                        {forkModal.selectedFileMode === "restore_files" && (
+                          <span className="w-2 h-2 rounded-full bg-[#ff8c1a]" />
+                        )}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      Devuelve los ficheros en disco al estado exacto de este mensaje antes de explorar el nuevo enfoque.
+                    </p>
+                  </button>
+                </div>
+              </div>
+
+              <div className="px-5 py-3.5 bg-[#0e121a] border-t border-[#252e40] flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={forking}
+                  onClick={() => setForkModal(null)}
+                  className="px-3.5 py-2 rounded-lg bg-[#171c28] hover:bg-[#222b3e] text-xs text-slate-300 hover:text-white cursor-pointer disabled:opacity-50"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  disabled={forking}
+                  onClick={() => void handleConfirmFork(forkModal.selectedFileMode)}
+                  className="px-4 py-2 rounded-lg bg-[#00c8ff] hover:bg-cyan-300 text-[#0b0d11] text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  {forking ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <GitFork className="w-3.5 h-3.5" />
+                  )}
+                  Crear Fork
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Claude Code-style 3-Mode Rewind Modal */}
         {rewindModal && (
           <div
@@ -1969,12 +2224,30 @@ export function ChatView({
                   <button
                     type="button"
                     disabled={rewinding}
-                    onClick={() => void handleConfirmRewind("conversation_and_files")}
-                    className="w-full p-3 rounded-xl bg-[#ff8c1a]/15 hover:bg-[#ff8c1a]/25 border border-[#ff8c1a]/70 text-left transition cursor-pointer disabled:opacity-50"
+                    onClick={() =>
+                      setRewindModal((prev) =>
+                        prev ? { ...prev, selectedMode: "conversation_and_files" } : null
+                      )
+                    }
+                    className={`w-full p-3 rounded-xl border text-left transition cursor-pointer disabled:opacity-50 ${
+                      rewindModal.selectedMode === "conversation_and_files"
+                        ? "bg-[#ff8c1a]/15 border-[#ff8c1a] shadow-[0_0_16px_rgba(255,140,26,0.12)]"
+                        : "bg-[#151b27] hover:bg-[#1c2434] border-[#2c3850]"
+                    }`}
                   >
-                    <div className="font-semibold text-amber-200 flex items-center justify-between">
+                    <div className="font-semibold text-amber-200 flex items-center justify-between gap-2">
                       <span>1. Conversación y ficheros</span>
-                      {rewinding && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      <span
+                        className={`w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${
+                          rewindModal.selectedMode === "conversation_and_files"
+                            ? "border-[#ff8c1a]"
+                            : "border-slate-500"
+                        }`}
+                      >
+                        {rewindModal.selectedMode === "conversation_and_files" && (
+                          <span className="w-2 h-2 rounded-full bg-[#ff8c1a]" />
+                        )}
+                      </span>
                     </div>
                     <p className="text-[11px] text-slate-300 mt-0.5">
                       Recorta el chat hasta este mensaje y devuelve los ficheros en disco al estado exacto de ese checkpoint.
@@ -1984,11 +2257,30 @@ export function ChatView({
                   <button
                     type="button"
                     disabled={rewinding}
-                    onClick={() => void handleConfirmRewind("conversation_only")}
-                    className="w-full p-3 rounded-xl bg-[#151b27] hover:bg-[#1c2434] border border-[#2c3850] text-left transition cursor-pointer disabled:opacity-50"
+                    onClick={() =>
+                      setRewindModal((prev) =>
+                        prev ? { ...prev, selectedMode: "conversation_only" } : null
+                      )
+                    }
+                    className={`w-full p-3 rounded-xl border text-left transition cursor-pointer disabled:opacity-50 ${
+                      rewindModal.selectedMode === "conversation_only"
+                        ? "bg-[#1d273b] border-slate-300 shadow-[0_0_16px_rgba(148,163,184,0.12)]"
+                        : "bg-[#151b27] hover:bg-[#1c2434] border-[#2c3850]"
+                    }`}
                   >
-                    <div className="font-semibold text-slate-100">
-                      2. Solo conversación (mantener ficheros)
+                    <div className="font-semibold text-slate-100 flex items-center justify-between gap-2">
+                      <span>2. Solo conversación (mantener ficheros)</span>
+                      <span
+                        className={`w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${
+                          rewindModal.selectedMode === "conversation_only"
+                            ? "border-white"
+                            : "border-slate-500"
+                        }`}
+                      >
+                        {rewindModal.selectedMode === "conversation_only" && (
+                          <span className="w-2 h-2 rounded-full bg-white" />
+                        )}
+                      </span>
                     </div>
                     <p className="text-[11px] text-slate-400 mt-0.5">
                       Limpia el historial posterior para reintentar otro enfoque sin tocar los cambios que ya están en disco.
@@ -1998,17 +2290,60 @@ export function ChatView({
                   <button
                     type="button"
                     disabled={rewinding || rewindModal.preview.filesAffected.length === 0}
-                    onClick={() => void handleConfirmRewind("files_only")}
-                    className="w-full p-3 rounded-xl bg-[#151b27] hover:bg-cyan-950/30 border border-[#2c3850] hover:border-cyan-700/60 text-left transition cursor-pointer disabled:opacity-40"
+                    onClick={() =>
+                      setRewindModal((prev) =>
+                        prev ? { ...prev, selectedMode: "files_only" } : null
+                      )
+                    }
+                    className={`w-full p-3 rounded-xl border text-left transition cursor-pointer disabled:opacity-40 ${
+                      rewindModal.selectedMode === "files_only"
+                        ? "bg-cyan-950/40 border-[#00c8ff] shadow-[0_0_16px_rgba(0,200,255,0.12)]"
+                        : "bg-[#151b27] hover:bg-[#1c2434] border-[#2c3850]"
+                    }`}
                   >
-                    <div className="font-semibold text-cyan-200">
-                      3. Solo ficheros (mantener conversación)
+                    <div className="font-semibold text-cyan-200 flex items-center justify-between gap-2">
+                      <span>3. Solo ficheros (mantener conversación)</span>
+                      <span
+                        className={`w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${
+                          rewindModal.selectedMode === "files_only"
+                            ? "border-[#00c8ff]"
+                            : "border-slate-500"
+                        }`}
+                      >
+                        {rewindModal.selectedMode === "files_only" && (
+                          <span className="w-2 h-2 rounded-full bg-[#00c8ff]" />
+                        )}
+                      </span>
                     </div>
                     <p className="text-[11px] text-slate-400 mt-0.5">
                       Deshace los cambios en disco hasta este punto conservando toda la conversación como referencia.
                     </p>
                   </button>
                 </div>
+              </div>
+
+              <div className="px-5 py-3.5 bg-[#0e121a] border-t border-[#252e40] flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={rewinding}
+                  onClick={() => setRewindModal(null)}
+                  className="px-3.5 py-2 rounded-lg bg-[#171c28] hover:bg-[#222b3e] text-xs text-slate-300 hover:text-white cursor-pointer disabled:opacity-50"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  disabled={rewinding}
+                  onClick={() => void handleConfirmRewind(rewindModal.selectedMode)}
+                  className="px-4 py-2 rounded-lg bg-[#ff8c1a] hover:bg-[#ff9c38] text-[#0b0d11] text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  {rewinding ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <RotateCcw className="w-3.5 h-3.5" />
+                  )}
+                  Confirmar Rewind
+                </button>
               </div>
             </div>
           </div>

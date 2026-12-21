@@ -43,6 +43,7 @@ import { SessionCompactor, isContextOverflowError } from "../engine/compactor.js
 import { ToolResultStore, stripAnsiCodes } from "../engine/tool-result-store.js";
 import { ProjectManager, detectProjectStack, parseGitRepoUrl } from "../projects/manager.js";
 import { CheckpointManager } from "../engine/checkpoints.js";
+import { parseBingRssXml, parseDuckDuckGoHtml, unwrapDuckDuckGoUrl } from "../tools/web-search.js";
 import {
   buildApertureIcoBuffer,
   WindowsIntegrationService,
@@ -1998,6 +1999,190 @@ await server.connect(transport);
     });
     expect(delRes.status).toBe(200);
     expect(db.listArtifacts(session.id)).toHaveLength(0);
+  });
+
+  it("supports native web_search parsers, 2-mode Chat Fork (keep/restore files), and FinOps telemetry + daily alert", async () => {
+    // 1. Offline web_search parsers (DuckDuckGo HTML + redirect unwrapping + Bing RSS)
+    expect(
+      unwrapDuckDuckGoUrl("//duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.aperture.io%2Fglados&rut=123")
+    ).toBe("https://docs.aperture.io/glados");
+
+    const ddgHtml = `
+      <div class="result">
+        <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fguide">Aperture <b>Guide</b></a>
+        <a class="result__snippet">Complete &amp; verified reference.</a>
+      </div>
+    `;
+    const ddgHits = parseDuckDuckGoHtml(ddgHtml, 5);
+    expect(ddgHits).toHaveLength(1);
+    expect(ddgHits[0]?.title).toBe("Aperture Guide");
+    expect(ddgHits[0]?.url).toBe("https://example.com/guide");
+    expect(ddgHits[0]?.snippet).toContain("Complete & verified");
+
+    const bingXml = `
+      <rss><channel>
+        <item><title>GLaDOS News</title><link>https://news.example.com/1</link><description>Testing summary</description></item>
+      </channel></rss>
+    `;
+    const bingHits = parseBingRssXml(bingXml, 5);
+    expect(bingHits).toHaveLength(1);
+    expect(bingHits[0]?.url).toBe("https://news.example.com/1");
+
+    // 2. Setup daemon services for Fork + FinOps + web_search tool check
+    const paths = resolveGladosPaths(tmpDir);
+    const secrets = new SecretsStore(paths.secretsFile);
+    const oauthManager = new OAuthManager(secrets);
+    const configStore = new ConfigStore(paths, secrets, oauthManager);
+    configStore.update({ dailyCostAlertUsd: 1.0 });
+    db = new GladosDatabase(paths.dbFile);
+    vault = new VaultService(configStore.get().vaultPath, db);
+    const registry = new AgentRegistry(paths.agentsDir, vault, configStore);
+    const hitl = new HitlGate();
+    const toolCatalog = new ToolCatalog(vault, registry, hitl);
+    toolCatalog.setDatabase(db);
+    toolCatalog.setConfigStore(configStore);
+    toolCatalog.setSecretsStore(secrets);
+    const modelResolver = new ModelResolver(configStore, secrets, oauthManager);
+    const checkpointManager = new CheckpointManager(db);
+
+    const webSearchDef = toolCatalog.get("web_search");
+    expect(webSearchDef?.descriptor.category).toBe("web");
+    expect(webSearchDef?.descriptor.readOnly).toBe(true);
+    expect(webSearchDef?.descriptor.requiresApproval).toBe(false);
+
+    // 3. Test Chat Fork (keep_files & restore_files)
+    const workDir = path.join(tmpDir, "fork-ws");
+    fs.mkdirSync(workDir, { recursive: true });
+    const fileA = path.join(workDir, "app.ts");
+    fs.writeFileSync(fileA, "export const v = 1;\n", "utf8");
+
+    const origSess = db.createSession({ title: "Experimento Principal" });
+    const m1 = db.appendMessage({ sessionId: origSess.id, role: "user", content: "Inicio" });
+    const m2 = db.appendMessage({ sessionId: origSess.id, role: "assistant", content: "Punto estable" });
+    db.createArtifact({
+      sessionId: origSess.id,
+      title: "Spec inicial",
+      type: "markdown",
+      content: "# Spec v1",
+    });
+
+    const m3 = db.appendMessage({ sessionId: origSess.id, role: "user", content: "Cambia app.ts a v2" });
+    fs.writeFileSync(fileA, "export const v = 2;\n", "utf8");
+    checkpointManager.recordMutation({
+      sessionId: origSess.id,
+      messageId: m3.id,
+      toolName: "fs_edit",
+      filePath: fileA,
+      existedBefore: true,
+      beforeContent: "export const v = 1;\n",
+      afterContent: "export const v = 2;\n",
+    });
+    db.appendMessage({ sessionId: origSess.id, role: "assistant", content: "Actualizado a v2" });
+
+    const app = createHonoApp({
+      configStore,
+      secrets,
+      oauthManager,
+      database: db,
+      vault,
+      modelResolver,
+      agentRegistry: registry,
+      checkpointManager,
+      toolCatalog,
+      hitlGate: hitl,
+    });
+
+    // Fork A: keep_files from m2 -> new session has 2 msgs + 1 artifact, disk stays v=2
+    const keepRes = await app.request(`/api/sessions/${origSess.id}/fork`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        targetMessageId: m2.id,
+        fileMode: "keep_files",
+        title: "Rama Conservando Disk",
+      }),
+    });
+    expect(keepRes.status).toBe(201);
+    const keepJson = (await keepRes.json()) as {
+      result: {
+        session: { id: string; title: string };
+        copiedMessages: number;
+        copiedArtifacts: number;
+        restoredFiles: string[];
+      };
+    };
+    expect(keepJson.result.session.title).toBe("Rama Conservando Disk");
+    expect(keepJson.result.copiedMessages).toBe(2);
+    expect(keepJson.result.copiedArtifacts).toBe(1);
+    expect(keepJson.result.restoredFiles).toHaveLength(0);
+    expect(fs.readFileSync(fileA, "utf8")).toBe("export const v = 2;\n");
+    expect(db.getMessages(origSess.id)).toHaveLength(4); // original untouched!
+
+    // Fork B: restore_files from m2 -> restores app.ts back to v=1 and opens new branch
+    const restoreRes = await app.request(`/api/sessions/${origSess.id}/fork`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        targetMessageId: m2.id,
+        fileMode: "restore_files",
+        title: "Rama Limpia",
+      }),
+    });
+    expect(restoreRes.status).toBe(201);
+    const restoreJson = (await restoreRes.json()) as {
+      result: { restoredFiles: string[]; copiedMessages: number };
+    };
+    expect(restoreJson.result.copiedMessages).toBe(2);
+    expect(restoreJson.result.restoredFiles).toHaveLength(1);
+    expect(fs.readFileSync(fileA, "utf8")).toBe("export const v = 1;\n");
+    expect(m1.id).toBeTruthy();
+
+    // 4. FinOps usage recording, summary aggregation & daily alert threshold
+    db.recordUsageEvent({
+      sessionId: origSess.id,
+      agentName: "glados",
+      providerId: "anthropic",
+      modelId: "anthropic/claude-sonnet-4",
+      inputTokens: 100_000,
+      outputTokens: 60_000,
+      estimatedCostUsd: 1.25,
+      isSubscriptionOrLocal: false,
+    });
+    db.recordUsageEvent({
+      sessionId: origSess.id,
+      agentName: "glados",
+      providerId: "claude-cli",
+      modelId: "claude-cli/sonnet",
+      inputTokens: 20_000,
+      outputTokens: 5_000,
+      estimatedCostUsd: 0,
+      isSubscriptionOrLocal: true,
+    });
+
+    const finRes = await app.request("/api/finops/summary?days=30");
+    expect(finRes.status).toBe(200);
+    const finJson = (await finRes.json()) as {
+      summary: {
+        today: { inputTokens: number; outputTokens: number; costUsd: number; requests: number };
+        alertExceeded: boolean;
+        byModel: Array<{ modelId: string; isSubscriptionOrLocal: boolean }>;
+      };
+    };
+    expect(finJson.summary.today.inputTokens).toBe(120_000);
+    expect(finJson.summary.today.outputTokens).toBe(65_000);
+    expect(finJson.summary.today.costUsd).toBeCloseTo(1.25, 4);
+    expect(finJson.summary.today.requests).toBe(2);
+    expect(finJson.summary.alertExceeded).toBe(true);
+    expect(finJson.summary.byModel.some((m) => m.modelId === "claude-cli/sonnet" && m.isSubscriptionOrLocal)).toBe(true);
+
+    // 5. Encrypted web search keys endpoint
+    const keySave = await app.request("/api/websearch/keys", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tavilyApiKey: "tvly-test-key" }),
+    });
+    expect(keySave.status).toBe(200);
+    expect(secrets.get("websearch:tavily")).toBe("tvly-test-key");
   });
 });
 

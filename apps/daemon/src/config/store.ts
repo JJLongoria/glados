@@ -206,6 +206,7 @@ displayName: Aperture Research Core
 description: Especialista en investigación técnica, análisis documental, síntesis web y organización de conocimiento en el vault.
 temperature: 0.3
 tools:
+  - web_search
   - web_fetch
   - vault_search
   - vault_read

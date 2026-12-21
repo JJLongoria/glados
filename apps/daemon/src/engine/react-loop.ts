@@ -21,6 +21,7 @@ import type { ConfigStore } from "../config/store.js";
 import type { GladosDatabase } from "../db/database.js";
 import type { VaultService } from "../memory/vault.js";
 import type { ModelResolver } from "../models/resolver.js";
+import type { ModelCatalogService } from "../models/catalog.js";
 import type { AgentRegistry } from "../agents/loader.js";
 import type { SkillsRegistry } from "../skills/loader.js";
 import type { McpManager } from "../mcp/manager.js";
@@ -250,6 +251,7 @@ export class ReactEngine {
   private readonly sessionReadFiles = new Map<string, Map<string, ReadFileRecord>>();
   private readonly sessionReadArtifacts = new Map<string, Map<string, number>>();
   private sessionCompactor?: SessionCompactor;
+  private modelCatalog?: ModelCatalogService;
   private projectManager?: ProjectManager;
   private checkpointManager?: CheckpointManager;
 
@@ -267,6 +269,10 @@ export class ReactEngine {
 
   setSessionCompactor(compactor: SessionCompactor): void {
     this.sessionCompactor = compactor;
+  }
+
+  setModelCatalog(catalog: ModelCatalogService): void {
+    this.modelCatalog = catalog;
   }
 
   setProjectManager(manager: ProjectManager): void {
@@ -637,6 +643,43 @@ export class ReactEngine {
       subagents: subagentsLog.length > 0 ? subagentsLog : undefined,
       blocks: blocksLog.length > 0 ? blocksLog : undefined,
     });
+
+    // Record FinOps usage telemetry (tokens + estimated cloud API cost)
+    try {
+      const slashIdx = effectiveModelId.indexOf("/");
+      const providerId = slashIdx > 0 ? effectiveModelId.slice(0, slashIdx) : "unknown";
+      const isSubscriptionOrLocal = [
+        "ollama",
+        "lmstudio",
+        "claude-cli",
+        "gemini-cli",
+        "openai-codex",
+        "github-copilot",
+      ].includes(providerId);
+      const spec = this.modelCatalog?.getSpec(effectiveModelId);
+      const inputTokens = result.usage.inputTokens || 0;
+      const outputTokens = result.usage.outputTokens || 0;
+      const estimatedCostUsd = isSubscriptionOrLocal
+        ? 0
+        : ((inputTokens * (spec?.costInputPerMillion ?? 0)) +
+            (outputTokens * (spec?.costOutputPerMillion ?? 0))) /
+          1_000_000;
+      if (inputTokens > 0 || outputTokens > 0) {
+        this.database.recordUsageEvent({
+          sessionId: params.sessionId,
+          projectId: activeProject?.id ?? session.projectId ?? null,
+          agentName: agent.name,
+          providerId,
+          modelId: effectiveModelId,
+          inputTokens,
+          outputTokens,
+          estimatedCostUsd,
+          isSubscriptionOrLocal,
+        });
+      }
+    } catch {
+      // Non-fatal telemetry failure
+    }
 
     params.emit({
       type: "chat.done",

@@ -54,6 +54,15 @@ export type PermissionMode = z.infer<typeof PermissionModeSchema>;
 export const DesktopModeSchema = z.enum(["off", "observe", "confirm", "drive"]);
 export type DesktopMode = z.infer<typeof DesktopModeSchema>;
 
+export const WebSearchProviderSchema = z.enum([
+  "auto",
+  "duckduckgo",
+  "searxng",
+  "tavily",
+  "brave",
+]);
+export type WebSearchProvider = z.infer<typeof WebSearchProviderSchema>;
+
 export const GladosConfigSchema = z.object({
   setupCompleted: z.boolean().default(false),
   defaultModel: z.string().default("google/gemini-2.5-flash"),
@@ -68,6 +77,9 @@ export const GladosConfigSchema = z.object({
   autoCompactThresholdPercent: z.number().min(40).max(95).default(80),
   keepRecentMessages: z.number().int().min(2).max(30).default(8),
   systemAgentModels: z.record(z.string(), z.string()).default({}),
+  webSearchProvider: WebSearchProviderSchema.default("auto"),
+  webSearchSearxngUrl: z.string().default(""),
+  dailyCostAlertUsd: z.number().min(0).default(0),
 });
 export type GladosConfig = z.infer<typeof GladosConfigSchema>;
 
@@ -855,6 +867,66 @@ export const RewindResultSchema = z.object({
   errors: z.array(z.string()),
 });
 export type RewindResult = z.infer<typeof RewindResultSchema>;
+
+// ============================================================================
+// Chat Fork & FinOps Usage Telemetry (Phase 14)
+// ============================================================================
+
+export const ForkFileModeSchema = z.enum(["keep_files", "restore_files"]);
+export type ForkFileMode = z.infer<typeof ForkFileModeSchema>;
+
+export const ForkResultSchema = z.object({
+  session: ChatSessionSchema,
+  fileMode: ForkFileModeSchema,
+  copiedMessages: z.number().int().nonnegative(),
+  copiedArtifacts: z.number().int().nonnegative(),
+  restoredFiles: z.array(z.string()),
+  deletedFiles: z.array(z.string()),
+  errors: z.array(z.string()),
+});
+export type ForkResult = z.infer<typeof ForkResultSchema>;
+
+export const FinOpsPeriodTotalsSchema = z.object({
+  inputTokens: z.number().int().nonnegative(),
+  outputTokens: z.number().int().nonnegative(),
+  costUsd: z.number().nonnegative(),
+  requests: z.number().int().nonnegative(),
+});
+export type FinOpsPeriodTotals = z.infer<typeof FinOpsPeriodTotalsSchema>;
+
+export const FinOpsDayBucketSchema = FinOpsPeriodTotalsSchema.extend({
+  date: z.string(),
+});
+export type FinOpsDayBucket = z.infer<typeof FinOpsDayBucketSchema>;
+
+export const FinOpsModelBucketSchema = FinOpsPeriodTotalsSchema.extend({
+  modelId: z.string(),
+  providerId: z.string(),
+  isSubscriptionOrLocal: z.boolean(),
+});
+export type FinOpsModelBucket = z.infer<typeof FinOpsModelBucketSchema>;
+
+export const FinOpsSessionBucketSchema = z.object({
+  sessionId: z.string(),
+  title: z.string(),
+  inputTokens: z.number().int().nonnegative(),
+  outputTokens: z.number().int().nonnegative(),
+  costUsd: z.number().nonnegative(),
+  requests: z.number().int().nonnegative(),
+});
+export type FinOpsSessionBucket = z.infer<typeof FinOpsSessionBucketSchema>;
+
+export const FinOpsSummarySchema = z.object({
+  days: z.number().int().positive(),
+  today: FinOpsPeriodTotalsSchema,
+  period: FinOpsPeriodTotalsSchema,
+  dailyCostAlertUsd: z.number().nonnegative(),
+  alertExceeded: z.boolean(),
+  byDay: z.array(FinOpsDayBucketSchema),
+  byModel: z.array(FinOpsModelBucketSchema),
+  bySession: z.array(FinOpsSessionBucketSchema),
+});
+export type FinOpsSummary = z.infer<typeof FinOpsSummarySchema>;
 
 // ============================================================================
 // Windows Desktop Integration (Zero-Terminal Launcher & Autostart)

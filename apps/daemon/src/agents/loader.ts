@@ -14,6 +14,7 @@ export const ALL_GLADOS_TOOLS = [
   "fs_glob",
   "fs_grep",
   "shell_exec",
+  "web_search",
   "web_fetch",
   "vault_search",
   "vault_read",

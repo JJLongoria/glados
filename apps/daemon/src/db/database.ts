@@ -15,6 +15,7 @@ import type {
   CronRun,
   CronScheduleType,
   FileCheckpoint,
+  FinOpsSummary,
   GlobalSearchChatHit,
   SessionCompaction,
   SubagentActivity,
@@ -312,6 +313,26 @@ export class GladosDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_artifact_versions_artifact_ver
         ON artifact_versions(artifact_id, version DESC);
+
+      CREATE TABLE IF NOT EXISTS usage_events (
+        id TEXT PRIMARY KEY,
+        session_id TEXT,
+        project_id TEXT,
+        agent_name TEXT NOT NULL,
+        provider_id TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        estimated_cost_usd REAL NOT NULL DEFAULT 0,
+        is_subscription_or_local INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_usage_events_created
+        ON usage_events(created_at DESC);
+
+      CREATE INDEX IF NOT EXISTS idx_usage_events_session
+        ON usage_events(session_id);
     `);
 
     // Idempotent column migrations for existing SQLite databases
@@ -1294,6 +1315,363 @@ export class GladosDatabase {
   deleteArtifact(id: string): boolean {
     const res = this.db.prepare(`DELETE FROM artifacts WHERE id = ?`).run(id);
     return Number(res.changes) > 0;
+  }
+
+  // ==========================================================================
+  // Session Forking & FinOps Usage Telemetry (Phase 14)
+  // ==========================================================================
+
+  forkSession(
+    sourceSessionId: string,
+    targetMessageId: string,
+    customTitle?: string
+  ): { session: ChatSession; copiedMessages: number; copiedArtifacts: number } {
+    const sourceSession = this.getSession(sourceSessionId);
+    if (!sourceSession) {
+      throw new Error(`Sesión no encontrada: ${sourceSessionId}`);
+    }
+
+    const allMessages = this.getMessages(sourceSessionId);
+    const targetIdx = allMessages.findIndex((m) => m.id === targetMessageId);
+    if (targetIdx === -1) {
+      throw new Error(`Mensaje no encontrado en la sesión: ${targetMessageId}`);
+    }
+
+    const keptMessages = allMessages.slice(0, targetIdx + 1);
+    const targetCreatedAt = allMessages[targetIdx]!.createdAt;
+    const forkTitle = customTitle?.trim() || `${sourceSession.title} (Fork)`;
+
+    const forkedSession = this.createSession({
+      title: forkTitle,
+      agentName: sourceSession.agentName,
+      modelOverride: sourceSession.modelOverride,
+      projectId: sourceSession.projectId ?? null,
+    });
+
+    const idMap = new Map<string, string>();
+    const insertMsg = this.db.prepare(
+      `INSERT INTO messages (id, session_id, role, content, agent_name, model, tool_calls_json, subagents_json, blocks_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    const insertFts = this.db.prepare(
+      `INSERT INTO messages_fts (message_id, session_id, content) VALUES (?, ?, ?)`
+    );
+
+    for (const msg of keptMessages) {
+      const newMsgId = crypto.randomUUID();
+      idMap.set(msg.id, newMsgId);
+      insertMsg.run(
+        newMsgId,
+        forkedSession.id,
+        msg.role,
+        msg.content,
+        msg.agentName ?? null,
+        msg.model ?? null,
+        msg.toolCalls && msg.toolCalls.length > 0 ? JSON.stringify(msg.toolCalls) : null,
+        msg.subagents && msg.subagents.length > 0 ? JSON.stringify(msg.subagents) : null,
+        msg.blocks && msg.blocks.length > 0 ? JSON.stringify(msg.blocks) : null,
+        msg.createdAt
+      );
+      insertFts.run(newMsgId, forkedSession.id, msg.content);
+    }
+
+    // Copy compactions whose cutoff message belongs to the kept prefix
+    const sourceCompactions = this.listCompactions(sourceSessionId);
+    const insertComp = this.db.prepare(
+      `INSERT INTO session_compactions (
+        id, session_id, cutoff_message_id, summary, focus, transcript_path,
+        tokens_before, tokens_after, compacted_count, trigger, model_used, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    for (const comp of sourceCompactions) {
+      const mappedCutoff = idMap.get(comp.cutoffMessageId);
+      if (!mappedCutoff) continue;
+      insertComp.run(
+        crypto.randomUUID(),
+        forkedSession.id,
+        mappedCutoff,
+        comp.summary,
+        comp.focus ?? null,
+        comp.transcriptPath,
+        comp.tokensBefore,
+        comp.tokensAfter,
+        comp.compactedCount,
+        comp.trigger,
+        comp.modelUsed,
+        comp.createdAt
+      );
+    }
+
+    // Copy file checkpoints anchored to kept messages (except target user msg if target is user)
+    const targetMsg = allMessages[targetIdx]!;
+    const sourceCheckpoints = this.listFileCheckpoints(sourceSessionId);
+    const insertCp = this.db.prepare(
+      `INSERT INTO file_checkpoints (
+        id, session_id, message_id, tool_name, file_path, existed_before,
+        before_content, after_content, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    for (const cp of sourceCheckpoints) {
+      if (targetMsg.role === "user" && cp.messageId === targetMsg.id) continue;
+      const mappedMsgId = idMap.get(cp.messageId);
+      if (!mappedMsgId) continue;
+      insertCp.run(
+        crypto.randomUUID(),
+        forkedSession.id,
+        mappedMsgId,
+        cp.toolName,
+        cp.filePath,
+        cp.existedBefore ? 1 : 0,
+        cp.beforeContent,
+        cp.afterContent,
+        cp.createdAt
+      );
+    }
+
+    // Copy session artifacts created before the next turn after the fork point (or all if forking from the latest message)
+    const nextMessageCreatedAt = allMessages[targetIdx + 1]?.createdAt ?? null;
+    const sourceArtifacts = this.listArtifacts(sourceSessionId).filter((a) =>
+      nextMessageCreatedAt ? a.createdAt < nextMessageCreatedAt : true
+    );
+    let copiedArtifacts = 0;
+    const insertArt = this.db.prepare(
+      `INSERT INTO artifacts (
+        id, session_id, project_id, title, type, language, content, version, last_edited_by, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    const insertArtVer = this.db.prepare(
+      `INSERT INTO artifact_versions (
+        id, artifact_id, version, title, content, language, summary, author, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+
+    for (const art of sourceArtifacts) {
+      const newArtId = crypto.randomUUID();
+      insertArt.run(
+        newArtId,
+        forkedSession.id,
+        art.projectId ?? null,
+        art.title,
+        art.type,
+        art.language ?? null,
+        art.content,
+        art.version,
+        art.lastEditedBy,
+        art.createdAt,
+        art.updatedAt
+      );
+      for (const ver of this.listArtifactVersions(art.id)) {
+        insertArtVer.run(
+          crypto.randomUUID(),
+          newArtId,
+          ver.version,
+          ver.title,
+          ver.content,
+          ver.language ?? null,
+          ver.summary ?? null,
+          ver.author,
+          ver.createdAt
+        );
+      }
+      copiedArtifacts++;
+    }
+
+    return {
+      session: this.getSession(forkedSession.id) ?? forkedSession,
+      copiedMessages: keptMessages.length,
+      copiedArtifacts,
+    };
+  }
+
+  recordUsageEvent(input: {
+    sessionId?: string | null;
+    projectId?: string | null;
+    agentName: string;
+    providerId: string;
+    modelId: string;
+    inputTokens: number;
+    outputTokens: number;
+    estimatedCostUsd: number;
+    isSubscriptionOrLocal: boolean;
+    createdAt?: string;
+  }): void {
+    const id = crypto.randomUUID();
+    const now = input.createdAt ?? new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO usage_events (
+          id, session_id, project_id, agent_name, provider_id, model_id,
+          input_tokens, output_tokens, estimated_cost_usd, is_subscription_or_local, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.sessionId ?? null,
+        input.projectId ?? null,
+        input.agentName,
+        input.providerId,
+        input.modelId,
+        Math.max(0, Math.round(input.inputTokens)),
+        Math.max(0, Math.round(input.outputTokens)),
+        Math.max(0, Number(input.estimatedCostUsd) || 0),
+        input.isSubscriptionOrLocal ? 1 : 0,
+        now
+      );
+  }
+
+  getFinOpsSummary(days = 30, dailyCostAlertUsd = 0): FinOpsSummary {
+    const cleanDays = Math.max(1, Math.min(365, Math.round(days)));
+    const cutoffIso = new Date(Date.now() - cleanDays * 86_400_000).toISOString();
+    const todayPrefix = new Date().toISOString().slice(0, 10);
+
+    const todayRow = this.db
+      .prepare(
+        `SELECT
+           COALESCE(SUM(input_tokens), 0) AS input_tokens,
+           COALESCE(SUM(output_tokens), 0) AS output_tokens,
+           COALESCE(SUM(estimated_cost_usd), 0) AS cost_usd,
+           COUNT(*) AS requests
+         FROM usage_events
+         WHERE substr(created_at, 1, 10) = ?`
+      )
+      .get(todayPrefix) as unknown as {
+      input_tokens: number;
+      output_tokens: number;
+      cost_usd: number;
+      requests: number;
+    };
+
+    const periodRow = this.db
+      .prepare(
+        `SELECT
+           COALESCE(SUM(input_tokens), 0) AS input_tokens,
+           COALESCE(SUM(output_tokens), 0) AS output_tokens,
+           COALESCE(SUM(estimated_cost_usd), 0) AS cost_usd,
+           COUNT(*) AS requests
+         FROM usage_events
+         WHERE created_at >= ?`
+      )
+      .get(cutoffIso) as unknown as {
+      input_tokens: number;
+      output_tokens: number;
+      cost_usd: number;
+      requests: number;
+    };
+
+    const dayRows = this.db
+      .prepare(
+        `SELECT
+           substr(created_at, 1, 10) AS day,
+           COALESCE(SUM(input_tokens), 0) AS input_tokens,
+           COALESCE(SUM(output_tokens), 0) AS output_tokens,
+           COALESCE(SUM(estimated_cost_usd), 0) AS cost_usd,
+           COUNT(*) AS requests
+         FROM usage_events
+         WHERE created_at >= ?
+         GROUP BY day
+         ORDER BY day ASC`
+      )
+      .all(cutoffIso) as unknown as Array<{
+      day: string;
+      input_tokens: number;
+      output_tokens: number;
+      cost_usd: number;
+      requests: number;
+    }>;
+
+    const modelRows = this.db
+      .prepare(
+        `SELECT
+           model_id,
+           provider_id,
+           MAX(is_subscription_or_local) AS is_sub_local,
+           COALESCE(SUM(input_tokens), 0) AS input_tokens,
+           COALESCE(SUM(output_tokens), 0) AS output_tokens,
+           COALESCE(SUM(estimated_cost_usd), 0) AS cost_usd,
+           COUNT(*) AS requests
+         FROM usage_events
+         WHERE created_at >= ?
+         GROUP BY model_id, provider_id
+         ORDER BY (SUM(input_tokens) + SUM(output_tokens)) DESC
+         LIMIT 20`
+      )
+      .all(cutoffIso) as unknown as Array<{
+      model_id: string;
+      provider_id: string;
+      is_sub_local: number;
+      input_tokens: number;
+      output_tokens: number;
+      cost_usd: number;
+      requests: number;
+    }>;
+
+    const sessionRows = this.db
+      .prepare(
+        `SELECT
+           u.session_id AS session_id,
+           COALESCE(s.title, 'Sesión eliminada / interna') AS title,
+           COALESCE(SUM(u.input_tokens), 0) AS input_tokens,
+           COALESCE(SUM(u.output_tokens), 0) AS output_tokens,
+           COALESCE(SUM(u.estimated_cost_usd), 0) AS cost_usd,
+           COUNT(*) AS requests
+         FROM usage_events u
+         LEFT JOIN sessions s ON s.id = u.session_id
+         WHERE u.created_at >= ? AND u.session_id IS NOT NULL
+         GROUP BY u.session_id
+         ORDER BY (SUM(u.input_tokens) + SUM(u.output_tokens)) DESC
+         LIMIT 10`
+      )
+      .all(cutoffIso) as unknown as Array<{
+      session_id: string;
+      title: string;
+      input_tokens: number;
+      output_tokens: number;
+      cost_usd: number;
+      requests: number;
+    }>;
+
+    const todayCost = Number(todayRow.cost_usd ?? 0);
+    return {
+      days: cleanDays,
+      today: {
+        inputTokens: Number(todayRow.input_tokens ?? 0),
+        outputTokens: Number(todayRow.output_tokens ?? 0),
+        costUsd: todayCost,
+        requests: Number(todayRow.requests ?? 0),
+      },
+      period: {
+        inputTokens: Number(periodRow.input_tokens ?? 0),
+        outputTokens: Number(periodRow.output_tokens ?? 0),
+        costUsd: Number(periodRow.cost_usd ?? 0),
+        requests: Number(periodRow.requests ?? 0),
+      },
+      dailyCostAlertUsd,
+      alertExceeded: dailyCostAlertUsd > 0 && todayCost >= dailyCostAlertUsd,
+      byDay: dayRows.map((r) => ({
+        date: r.day,
+        inputTokens: Number(r.input_tokens),
+        outputTokens: Number(r.output_tokens),
+        costUsd: Number(r.cost_usd),
+        requests: Number(r.requests),
+      })),
+      byModel: modelRows.map((r) => ({
+        modelId: r.model_id,
+        providerId: r.provider_id,
+        isSubscriptionOrLocal: r.is_sub_local === 1,
+        inputTokens: Number(r.input_tokens),
+        outputTokens: Number(r.output_tokens),
+        costUsd: Number(r.cost_usd),
+        requests: Number(r.requests),
+      })),
+      bySession: sessionRows.map((r) => ({
+        sessionId: r.session_id,
+        title: r.title,
+        inputTokens: Number(r.input_tokens),
+        outputTokens: Number(r.output_tokens),
+        costUsd: Number(r.cost_usd),
+        requests: Number(r.requests),
+      })),
+    };
   }
 }
 

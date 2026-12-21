@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import type {
   FileCheckpoint,
+  ForkFileMode,
+  ForkResult,
   RewindFileAction,
   RewindMode,
   RewindPreview,
@@ -168,6 +170,53 @@ export class CheckpointManager {
     return {
       mode,
       removedMessages,
+      restoredFiles,
+      deletedFiles,
+      errors,
+    };
+  }
+
+  /**
+   * Claude Code–style Chat Fork: creates a parallel branch session starting from `targetMessageId`,
+   * letting the user choose whether to keep current disk files (`keep_files`) or restore disk
+   * files to the exact checkpoint at that message (`restore_files`).
+   */
+  forkSession(
+    sourceSessionId: string,
+    targetMessageId: string,
+    fileMode: ForkFileMode,
+    customTitle?: string
+  ): ForkResult {
+    const restoredFiles: string[] = [];
+    const deletedFiles: string[] = [];
+    const errors: string[] = [];
+
+    if (fileMode === "restore_files") {
+      const plan = this.computeRewindPlan(sourceSessionId, targetMessageId);
+      for (const [filePath, cp] of plan.earliestCheckpointByFile.entries()) {
+        try {
+          if (cp.existedBefore) {
+            fs.mkdirSync(path.dirname(filePath), { recursive: true });
+            fs.writeFileSync(filePath, cp.beforeContent ?? "", "utf8");
+            restoredFiles.push(filePath);
+          } else {
+            if (fs.existsSync(filePath)) {
+              fs.unlinkSync(filePath);
+            }
+            deletedFiles.push(filePath);
+          }
+        } catch (err) {
+          errors.push(`${filePath}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    }
+
+    const forked = this.database.forkSession(sourceSessionId, targetMessageId, customTitle);
+    return {
+      session: forked.session,
+      fileMode,
+      copiedMessages: forked.copiedMessages,
+      copiedArtifacts: forked.copiedArtifacts,
       restoredFiles,
       deletedFiles,
       errors,

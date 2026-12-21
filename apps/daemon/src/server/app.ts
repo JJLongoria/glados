@@ -9,6 +9,7 @@ import {
   ChannelIdSchema,
   type ChatAttachment,
   CronScheduleTypeSchema,
+  ForkFileModeSchema,
   type GlobalSearchResponse,
   McpServerConfigSchema,
   OAuthFlowMethodSchema,
@@ -18,6 +19,7 @@ import {
   ProviderEntrySchema,
   RewindModeSchema,
   type SystemTelemetry,
+  WebSearchProviderSchema,
 } from "@glados/shared";
 import type { ConfigStore } from "../config/store.js";
 import type { SecretsStore } from "../config/secrets.js";
@@ -97,6 +99,9 @@ const ConfigPatchSchema = z.object({
   autoCompactEnabled: z.boolean().optional(),
   autoCompactThresholdPercent: z.number().min(40).max(95).optional(),
   keepRecentMessages: z.number().int().min(2).max(30).optional(),
+  webSearchProvider: WebSearchProviderSchema.optional(),
+  webSearchSearxngUrl: z.string().optional(),
+  dailyCostAlertUsd: z.number().min(0).max(10_000).optional(),
 });
 
 const SystemAgentModelPatchSchema = z.object({
@@ -145,6 +150,12 @@ const ProjectPatchSchema = ProjectCreateSchema.partial();
 const RewindExecuteSchema = z.object({
   targetMessageId: z.string().min(1),
   mode: RewindModeSchema,
+});
+
+const ForkExecuteSchema = z.object({
+  targetMessageId: z.string().min(1),
+  fileMode: ForkFileModeSchema.default("keep_files"),
+  title: z.string().max(120).optional(),
 });
 
 const VaultWriteSchema = z.object({
@@ -594,6 +605,89 @@ export function createHonoApp(deps: AppDependencies): Hono {
       messages: deps.database.getMessages(id),
       compactions: deps.database.listCompactions(id),
       checkpoints: deps.checkpointManager.listSessionCheckpoints(id),
+    });
+  });
+
+  app.post("/api/sessions/:id/fork", async (c) => {
+    const id = c.req.param("id");
+    const session = deps.database.getSession(id);
+    if (!session) return c.json({ error: "Session not found" }, 404);
+    const body = ForkExecuteSchema.parse(await c.req.json());
+
+    if (deps.checkpointManager) {
+      const result = deps.checkpointManager.forkSession(
+        id,
+        body.targetMessageId,
+        body.fileMode,
+        body.title
+      );
+      return c.json({ result }, 201);
+    }
+
+    const forked = deps.database.forkSession(id, body.targetMessageId, body.title);
+    return c.json(
+      {
+        result: {
+          session: forked.session,
+          fileMode: "keep_files",
+          copiedMessages: forked.copiedMessages,
+          copiedArtifacts: forked.copiedArtifacts,
+          restoredFiles: [],
+          deletedFiles: [],
+          errors: [],
+        },
+      },
+      201
+    );
+  });
+
+  // --------------------------------------------------------------------------
+  // FinOps Usage Telemetry & Web Search Keys (Phase 14)
+  // --------------------------------------------------------------------------
+
+  app.get("/api/finops/summary", (c) => {
+    const days = Number(c.req.query("days") ?? 30) || 30;
+    const alertUsd = deps.configStore.get().dailyCostAlertUsd ?? 0;
+    return c.json({
+      summary: deps.database.getFinOpsSummary(days, alertUsd),
+    });
+  });
+
+  app.get("/api/websearch/status", (c) => {
+    const cfg = deps.configStore.get();
+    return c.json({
+      provider: cfg.webSearchProvider ?? "auto",
+      searxngUrl: cfg.webSearchSearxngUrl ?? "",
+      hasTavilyKey: deps.secrets.has("websearch:tavily"),
+      hasBraveKey: deps.secrets.has("websearch:brave"),
+    });
+  });
+
+  app.put("/api/websearch/keys", async (c) => {
+    const body = z
+      .object({
+        tavilyApiKey: z.string().nullable().optional(),
+        braveApiKey: z.string().nullable().optional(),
+      })
+      .parse(await c.req.json());
+
+    if (body.tavilyApiKey !== undefined) {
+      if (body.tavilyApiKey === null || body.tavilyApiKey.trim() === "") {
+        deps.secrets.delete("websearch:tavily");
+      } else {
+        deps.secrets.set("websearch:tavily", body.tavilyApiKey.trim());
+      }
+    }
+    if (body.braveApiKey !== undefined) {
+      if (body.braveApiKey === null || body.braveApiKey.trim() === "") {
+        deps.secrets.delete("websearch:brave");
+      } else {
+        deps.secrets.set("websearch:brave", body.braveApiKey.trim());
+      }
+    }
+    return c.json({
+      hasTavilyKey: deps.secrets.has("websearch:tavily"),
+      hasBraveKey: deps.secrets.has("websearch:brave"),
     });
   });
 
