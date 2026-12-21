@@ -47,6 +47,7 @@ import { parseBingRssXml, parseDuckDuckGoHtml, unwrapDuckDuckGoUrl } from "../to
 import { VaultEmbeddingService } from "../memory/embeddings.js";
 import { PrivacyShield } from "../engine/privacy-shield.js";
 import { JanitorService } from "../system/janitor.js";
+import { ProjectStandardsService } from "../standards/manager.js";
 import {
   buildApertureIcoBuffer,
   WindowsIntegrationService,
@@ -2466,6 +2467,315 @@ await server.connect(transport);
     expect(fs.existsSync(oldToolOut)).toBe(false);
     expect(fs.existsSync(staleTranscript)).toBe(false);
     expect(fs.existsSync(activeTranscript)).toBe(true); // Protected!
+  });
+
+  it("supports Phase 16 open agentic standards (.glados/.claude/.agents/.cursor/.mcp.json, cascade, permissions, and trusted hooks)", async () => {
+    const paths = resolveGladosPaths(tmpDir);
+    const secrets = new SecretsStore(paths.secretsFile);
+    const oauthManager = new OAuthManager(secrets);
+    const configStore = new ConfigStore(paths, secrets, oauthManager);
+    db = new GladosDatabase(paths.dbFile);
+    vault = new VaultService(configStore.get().vaultPath, db);
+    const registry = new AgentRegistry(paths.agentsDir, vault, configStore);
+    const hitl = new HitlGate();
+    const fakeUserHome = path.join(tmpDir, "fake-user-home");
+    fs.mkdirSync(path.join(fakeUserHome, ".claude", "commands"), { recursive: true });
+    fs.mkdirSync(path.join(paths.homeDir, "output-styles"), { recursive: true });
+    fs.writeFileSync(path.join(fakeUserHome, ".claude", "CLAUDE.md"), "# Global Claude\nPref global Claude.", "utf8");
+    fs.writeFileSync(path.join(paths.homeDir, "GLADOS.md"), "# Global GLaDOS\nPref global nativa.", "utf8");
+    fs.writeFileSync(
+      path.join(paths.homeDir, "output-styles", "concise.md"),
+      "---\ndescription: Respuestas ejecutivas breves\n---\nResponde siempre en máximo 5 viñetas.\n",
+      "utf8"
+    );
+
+    const projectManager = new ProjectManager(paths.projectsFile, configStore);
+    const standardsService = new ProjectStandardsService(paths.homeDir, {
+      userHomeDir: fakeUserHome,
+      includeExternalUserHomes: true,
+    });
+    const toolCatalog = new ToolCatalog(vault, registry, hitl);
+    toolCatalog.setStandardsService(standardsService);
+    const modelResolver = new ModelResolver(configStore, secrets, oauthManager);
+
+    const repoDir = path.join(tmpDir, "std-repo");
+    fs.mkdirSync(path.join(repoDir, "docs"), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, ".claude", "rules"), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, ".claude", "commands"), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, ".claude", "agents"), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, ".agents", "skills", "deploy-check"), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, ".glados", "skills", "deploy-check"), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, ".cursor", "rules"), { recursive: true });
+
+    // 1. Instructions cascade + @import
+    fs.writeFileSync(path.join(repoDir, "docs", "arch.md"), "Arquitectura hexagonal verificada.", "utf8");
+    fs.writeFileSync(path.join(repoDir, "AGENTS.md"), "# AGENTS base\nUsa TypeScript estricto.", "utf8");
+    fs.writeFileSync(path.join(repoDir, "CLAUDE.md"), "# CLAUDE rules\nConsulta @docs/arch.md siempre.", "utf8");
+    fs.writeFileSync(path.join(repoDir, "GLADOS.md"), "# GLADOS Nativo\nPrevalece GLaDOS.", "utf8");
+    fs.writeFileSync(path.join(repoDir, "GLADOS.local.md"), "# GLADOS Local\nPreferencia privada.", "utf8");
+
+    // 2. Modular rules (path-scoped Claude rule + alwaysApply Cursor .mdc rule)
+    fs.writeFileSync(
+      path.join(repoDir, ".claude", "rules", "database.md"),
+      "---\npaths:\n  - \"src/db/**/*.ts\"\n---\nUsa siempre consultas parametrizadas SQL.\n",
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(repoDir, ".cursor", "rules", "style.mdc"),
+      "---\ndescription: Estilo\nalwaysApply: true\n---\nNombres claros en camelCase.\n",
+      "utf8"
+    );
+
+    // 3. Skills collision: .glados/skills MUST override .agents/skills
+    fs.writeFileSync(
+      path.join(repoDir, ".agents", "skills", "deploy-check", "SKILL.md"),
+      "---\nname: deploy-check\ndescription: Version agents\n---\nInstrucciones agents.",
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(repoDir, ".glados", "skills", "deploy-check", "SKILL.md"),
+      "---\nname: deploy-check\ndescription: Version nativa GLaDOS\n---\nInstrucciones nativas GLaDOS.",
+      "utf8"
+    );
+
+    // 4. Custom slash command with $ARGUMENTS + Claude subagent with tool aliases + .mcp.json
+    fs.writeFileSync(
+      path.join(repoDir, ".claude", "commands", "review-pr.md"),
+      "---\ndescription: Revisa una PR\nargument-hint: <branch>\n---\nAnaliza cambios y riesgos de: $ARGUMENTS\n",
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(repoDir, ".claude", "agents", "reviewer.md"),
+      "---\nname: reviewer\ndescription: Revisor de seguridad\ntools:\n  - Read\n  - Grep\n---\nBusca bugs y fallos de seguridad.\n",
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(repoDir, ".mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          "repo-tools": { command: "node", args: ["${CLAUDE_PROJECT_DIR}/server.js"] },
+        },
+      }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(fakeUserHome, ".claude.json"),
+      JSON.stringify({
+        mcpServers: {
+          "user-global-mcp": { command: "npx", args: ["-y", "fake-global-mcp"] },
+        },
+        projects: {
+          [repoDir]: {
+            mcpServers: {
+              "claude-json-proj-mcp": { url: "http://127.0.0.1:9999/mcp", type: "http" },
+            },
+          },
+        },
+      }),
+      "utf8"
+    );
+
+    // 5. Granular permissions + PreToolUse/PostToolUse hooks in .claude/settings.json
+    fs.mkdirSync(path.join(repoDir, ".claude", "hooks"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repoDir, ".claude", "hooks", "guard.mjs"),
+      `let data = "";
+process.stdin.on("data", (c) => (data += c));
+process.stdin.on("end", () => {
+  const payload = JSON.parse(data || "{}");
+  if (String(payload.tool_input?.command || "").includes("forbidden")) {
+    process.stderr.write("Bloqueado por hook de prueba");
+    process.exit(2);
+  }
+});\n`,
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(repoDir, ".claude", "hooks", "post-read.mjs"),
+      `console.log(JSON.stringify({ additionalContext: "PostHook OK" }));\n`,
+      "utf8"
+    );
+    fs.writeFileSync(path.join(repoDir, ".env"), "SECRET_TOKEN=super-secret", "utf8");
+    fs.writeFileSync(path.join(repoDir, "readme.txt"), "hola mundo", "utf8");
+    fs.writeFileSync(
+      path.join(repoDir, ".claude", "settings.json"),
+      JSON.stringify({
+        permissions: {
+          deny: ["Read(.env)", "Bash(rm -rf *)"],
+          allow: ["Bash(echo *)"],
+        },
+        hooks: {
+          PreToolUse: [
+            {
+              matcher: "Bash",
+              hooks: [
+                {
+                  type: "command",
+                  command: 'node "${CLAUDE_PROJECT_DIR}/.claude/hooks/guard.mjs"',
+                },
+              ],
+            },
+          ],
+          PostToolUse: [
+            {
+              matcher: "Read",
+              hooks: [
+                {
+                  type: "command",
+                  command: 'node "${CLAUDE_PROJECT_DIR}/.claude/hooks/post-read.mjs"',
+                },
+              ],
+            },
+          ],
+        },
+      }),
+      "utf8"
+    );
+
+    const project = projectManager.create({ name: "StdRepo", rootPath: repoDir });
+    const app = createHonoApp({
+      configStore,
+      secrets,
+      oauthManager,
+      database: db,
+      vault,
+      modelResolver,
+      agentRegistry: registry,
+      projectManager,
+      standardsService,
+      toolCatalog,
+      hitlGate: hitl,
+    });
+
+    // Inspect discovered standards via REST
+    const stdRes = await app.request(`/api/projects/${project.id}/standards`);
+    expect(stdRes.status).toBe(200);
+    const stdJson = (await stdRes.json()) as {
+      standards: {
+        trusted: boolean;
+        instructions: Array<{ relativePath: string; origin: string; importsResolved: string[] }>;
+        rules: Array<{ name: string; alwaysApply: boolean }>;
+        skills: Array<{ name: string; description: string }>;
+        commands: Array<{ name: string }>;
+        agents: Array<{ name: string; tools: string[] }>;
+        mcpServers: Array<{ name: string; args?: string[] }>;
+        hooks: Array<{ event: string }>;
+      };
+    };
+    expect(stdJson.standards.trusted).toBe(false);
+    expect(stdJson.standards.instructions.map((i) => i.relativePath)).toEqual([
+      "~/.claude/CLAUDE.md",
+      "~/.glados/GLADOS.md",
+      "AGENTS.md",
+      "CLAUDE.md",
+      "GLADOS.md",
+      "GLADOS.local.md",
+    ]);
+    expect(stdJson.standards.instructions[3]?.importsResolved).toEqual(["docs/arch.md"]);
+    expect(stdJson.standards.skills.find((s) => s.name === "deploy-check")?.description).toBe(
+      "Version nativa GLaDOS"
+    );
+    expect(stdJson.standards.agents.find((a) => a.name === "reviewer")?.tools).toEqual([
+      "fs_read",
+      "fs_grep",
+    ]);
+    const mcpNames = stdJson.standards.mcpServers.map((m) => m.name);
+    expect(mcpNames).toContain("repo-tools");
+    expect(mcpNames).toContain("user-global-mcp");
+    expect(mcpNames).toContain("claude-json-proj-mcp");
+
+    // Verify prompt cascade includes global layers, @import, active output style, alwaysApply rule & path-matched database rule
+    const resolved = standardsService.resolve(repoDir);
+    const promptWithDb = standardsService.buildInstructionsPromptBlock(
+      resolved,
+      ["src/db/schema.ts"],
+      "concise"
+    )!;
+    expect(promptWithDb).toContain("Pref global nativa.");
+    expect(promptWithDb).toContain("Responde siempre en máximo 5 viñetas.");
+    expect(promptWithDb).toContain("Arquitectura hexagonal verificada.");
+    expect(promptWithDb).toContain("Nombres claros en camelCase.");
+    expect(promptWithDb).toContain("consultas parametrizadas SQL.");
+
+    // Verify /review-pr $ARGUMENTS expansion
+    const expanded = standardsService.expandSlashCommand(repoDir, "/review-pr feature/auth");
+    expect(expanded?.expandedPrompt).toContain("Analiza cambios y riesgos de: feature/auth");
+
+    // Verify granular permissions: Read(.env) denied even in auto mode; Bash(echo *) allowed even in ask mode; compound command NOT allowed
+    const baseCtx: ToolExecutionContext = {
+      sessionId: "sess-std",
+      runId: "run-std",
+      workspaceRoot: repoDir,
+      permissionMode: "auto",
+      desktopMode: "off",
+      readFiles: new Map(),
+      depth: 0,
+      emit: () => {},
+      runChildAgent: async () => "ok",
+    };
+
+    const envDeny = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("fs_read")!,
+      { path: ".env" },
+      baseCtx
+    );
+    expect(envDeny.isError).toBe(true);
+    expect(envDeny.output).toContain("Read(.env)");
+
+    const compoundEval = standardsService.evaluatePermission(repoDir, "shell_exec", {
+      command: "echo hi && rm -rf /",
+    });
+    expect(compoundEval.decision).toBe("deny");
+
+    // Untrusted repo: PreToolUse hook MUST NOT run yet
+    const untrustedEcho = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("shell_exec")!,
+      { command: "echo forbidden" },
+      { ...baseCtx, permissionMode: "ask" } // auto-allowed by Bash(echo *)
+    );
+    expect(untrustedEcho.isError).toBe(false);
+    expect(untrustedEcho.output).toContain("forbidden");
+
+    // Trust repo via REST -> PreToolUse hook now runs & blocks exit code 2, and PostToolUse injects context!
+    const trustRes = await app.request(`/api/projects/${project.id}/standards/trust`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ trusted: true }),
+    });
+    expect(trustRes.status).toBe(200);
+
+    const blockedByHook = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("shell_exec")!,
+      { command: "echo forbidden" },
+      baseCtx
+    );
+    expect(blockedByHook.isError).toBe(true);
+    expect(blockedByHook.output).toContain("Bloqueado por hook de prueba");
+
+    const readWithPostHook = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("fs_read")!,
+      { path: "readme.txt" },
+      baseCtx
+    );
+    expect(readWithPostHook.isError).toBe(false);
+    expect(readWithPostHook.output).toContain("hola mundo");
+    expect(readWithPostHook.output).toContain("[Hook PostToolUse]");
+    expect(readWithPostHook.output).toContain("PostHook OK");
+    expect(standardsService.getHookLogs(repoDir).length).toBeGreaterThanOrEqual(2);
+
+    // Save local permissions via REST -> writes .glados/settings.local.json
+    const permSave = await app.request(`/api/projects/${project.id}/standards/permissions`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        allow: ["Bash(git status *)"],
+        ask: ["Bash(git push *)"],
+        deny: ["Read(.env)"],
+        scope: "local",
+      }),
+    });
+    expect(permSave.status).toBe(200);
+    expect(fs.existsSync(path.join(repoDir, ".glados", "settings.local.json"))).toBe(true);
   });
 });
 

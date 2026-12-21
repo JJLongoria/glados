@@ -21,7 +21,14 @@ interface PersistedProjectsFile {
   projects: ProjectDefinition[];
 }
 
-const INSTRUCTION_CANDIDATES = ["GLADOS.md", "CLAUDE.md", "AGENTS.md"];
+const INSTRUCTION_CANDIDATES = [
+  "GLADOS.md",
+  "GLADOS.local.md",
+  "CLAUDE.md",
+  "CLAUDE.local.md",
+  "AGENTS.md",
+  "GEMINI.md",
+];
 const IGNORED_TREE_DIRS = new Set([
   ".git",
   "node_modules",

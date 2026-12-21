@@ -37,6 +37,7 @@ import type {
   ProjectDefinition,
   ProjectFilePreview,
   ProjectGitSummary,
+  ProjectStandardsSnapshot,
   ProjectTreeEntry,
   ProjectType,
   ProviderEntry,
@@ -101,6 +102,7 @@ export const api = {
     janitorScreenshotsDays?: number;
     janitorToolResultsDays?: number;
     janitorTranscriptsDays?: number;
+    activeOutputStyle?: string | null;
   }) =>
     requestJson<{ config: GladosConfig; providers: PublicProviderStatus[] }>("/api/config", {
       method: "PATCH",
@@ -479,6 +481,45 @@ export const api = {
   getProjectGit: (id: string) =>
     requestJson<{ git: ProjectGitSummary }>(
       `/api/projects/${encodeURIComponent(id)}/git`
+    ),
+
+  getWorkspaceStandards: (projectId?: string) =>
+    requestJson<{ standards: ProjectStandardsSnapshot }>(
+      projectId
+        ? `/api/standards/workspace?projectId=${encodeURIComponent(projectId)}`
+        : "/api/standards/workspace"
+    ),
+
+  getProjectStandards: (id: string) =>
+    requestJson<{ standards: ProjectStandardsSnapshot }>(
+      `/api/projects/${encodeURIComponent(id)}/standards`
+    ),
+
+  setProjectTrust: (id: string, trusted: boolean) =>
+    requestJson<{ standards: ProjectStandardsSnapshot }>(
+      `/api/projects/${encodeURIComponent(id)}/standards/trust`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ trusted }),
+      }
+    ),
+
+  saveProjectPermissions: (
+    id: string,
+    payload: { allow: string[]; ask: string[]; deny: string[]; scope?: "local" | "shared" }
+  ) =>
+    requestJson<{ filePath: string; standards: ProjectStandardsSnapshot }>(
+      `/api/projects/${encodeURIComponent(id)}/standards/permissions`,
+      {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  importProjectMcpServers: (id: string) =>
+    requestJson<{ imported: string[]; count: number }>(
+      `/api/projects/${encodeURIComponent(id)}/standards/mcp/import`,
+      { method: "POST" }
     ),
 
   listVaultNotes: () =>

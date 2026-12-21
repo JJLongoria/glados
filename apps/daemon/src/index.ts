@@ -32,6 +32,7 @@ import { ChannelManager } from "./channels/manager.js";
 import { MemoryConsolidator } from "./memory/consolidator.js";
 import { WindowsIntegrationService } from "./system/windows-integration.js";
 import { JanitorService } from "./system/janitor.js";
+import { ProjectStandardsService } from "./standards/manager.js";
 import { createHonoApp } from "./server/app.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -86,6 +87,7 @@ export function startGladosDaemon(options?: {
   const projectManager = new ProjectManager(paths.projectsFile, configStore);
   const checkpointManager = new CheckpointManager(database);
   const privacyShield = new PrivacyShield(configStore);
+  const standardsService = new ProjectStandardsService(paths.homeDir);
   const janitor = new JanitorService(paths, configStore, database, projectManager);
   janitor.startAutoSchedule();
   const reactEngine = new ReactEngine(
@@ -100,12 +102,15 @@ export function startGladosDaemon(options?: {
     mcpManager
   );
   sessionCompactor.setReactEngine(reactEngine);
+  sessionCompactor.setStandardsService(standardsService);
   reactEngine.setSessionCompactor(sessionCompactor);
   reactEngine.setModelCatalog(modelCatalog);
   reactEngine.setProjectManager(projectManager);
   reactEngine.setCheckpointManager(checkpointManager);
   reactEngine.setPrivacyShield(privacyShield);
+  reactEngine.setStandardsService(standardsService);
   toolCatalog.setSessionCompactor(sessionCompactor);
+  toolCatalog.setStandardsService(standardsService);
 
   // Locate compiled web SPA (works in both src/ and dist/ execution)
   const webDistCandidates = [
@@ -196,6 +201,7 @@ export function startGladosDaemon(options?: {
     windowsIntegration,
     privacyShield,
     janitor,
+    standardsService,
     toolCatalog,
     hitlGate,
     stt,

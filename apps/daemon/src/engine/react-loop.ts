@@ -36,6 +36,7 @@ import { isContextOverflowError, type SessionCompactor } from "./compactor.js";
 import type { ProjectManager } from "../projects/manager.js";
 import type { CheckpointManager } from "./checkpoints.js";
 import type { PrivacyShield } from "./privacy-shield.js";
+import type { ProjectStandardsService } from "../standards/manager.js";
 
 const MAX_MAIN_TURNS = 14;
 const MAX_CHILD_TURNS = 8;
@@ -108,6 +109,7 @@ function buildSystemPrompt(params: {
   preloadedSkill?: SkillDefinition;
   activeProject?: ProjectDefinition;
   projectInstructions?: { fileName: string; content: string } | null;
+  standardsInstructionsBlock?: string | null;
   sessionArtifacts?: Artifact[];
   workspaceRoot: string;
   vaultRoot: string;
@@ -200,13 +202,25 @@ function buildSystemPrompt(params: {
       ...(params.activeProject.description ? [`Descripción: ${params.activeProject.description}`] : []),
       ...(stackSummary ? [`Stack detectado: ${stackSummary}`] : [])
     );
-    if (params.projectInstructions) {
+    if (params.standardsInstructionsBlock) {
+      dynamicParts.push(
+        "",
+        "### Instrucciones y reglas del proyecto (cascada de estándares — GLADOS.md tiene prioridad nativa)",
+        params.standardsInstructionsBlock
+      );
+    } else if (params.projectInstructions) {
       dynamicParts.push(
         "",
         `### Instrucciones locales del proyecto (${params.projectInstructions.fileName})`,
         params.projectInstructions.content
       );
     }
+  } else if (params.standardsInstructionsBlock) {
+    dynamicParts.push(
+      "",
+      "### Instrucciones y reglas del workspace (cascada de estándares)",
+      params.standardsInstructionsBlock
+    );
   }
 
   if (params.sessionArtifacts && params.sessionArtifacts.length > 0) {
@@ -256,6 +270,7 @@ export class ReactEngine {
   private projectManager?: ProjectManager;
   private checkpointManager?: CheckpointManager;
   private privacyShield?: PrivacyShield;
+  private standardsService?: ProjectStandardsService;
 
   constructor(
     private readonly configStore: ConfigStore,
@@ -289,6 +304,10 @@ export class ReactEngine {
     this.privacyShield = shield;
   }
 
+  setStandardsService(standards: ProjectStandardsService): void {
+    this.standardsService = standards;
+  }
+
   private getSessionReadMap(sessionId: string): Map<string, ReadFileRecord> {
     let map = this.sessionReadFiles.get(sessionId);
     if (!map) {
@@ -309,10 +328,19 @@ export class ReactEngine {
 
   private resolveTargetAgent(
     userContent: string,
-    agentOverride?: string
+    agentOverride?: string,
+    projectAgents: AgentDefinition[] = []
   ): { agent: AgentDefinition; cleanedMessage: string } {
+    const findAgent = (name: string): AgentDefinition | undefined => {
+      const lower = name.toLowerCase();
+      return (
+        projectAgents.find((a) => a.name.toLowerCase() === lower) ??
+        this.agentRegistry.get(name)
+      );
+    };
+
     if (agentOverride) {
-      const explicit = this.agentRegistry.get(agentOverride);
+      const explicit = findAgent(agentOverride);
       if (explicit) {
         return { agent: explicit, cleanedMessage: userContent };
       }
@@ -320,7 +348,7 @@ export class ReactEngine {
 
     const mentionMatch = userContent.match(/^@([a-z0-9_-]+)\s+([\s\S]+)$/i);
     if (mentionMatch?.[1] && mentionMatch[2]) {
-      const candidate = this.agentRegistry.get(mentionMatch[1]);
+      const candidate = findAgent(mentionMatch[1]);
       if (candidate) {
         return { agent: candidate, cleanedMessage: mentionMatch[2].trim() };
       }
@@ -405,21 +433,64 @@ export class ReactEngine {
       return assistantMessage;
     }
 
+    const activeProject =
+      session.projectId && this.projectManager
+        ? this.projectManager.get(session.projectId)
+        : undefined;
+    const activeWorkspaceRoot = activeProject?.rootPath ?? config.workspacePath;
+    const resolvedStandards = this.standardsService?.resolve(activeWorkspaceRoot);
+
     const { agent, cleanedMessage: agentCleaned } = this.resolveTargetAgent(
       effectiveUserText,
-      params.agentOverride ?? (session.agentName !== "glados" ? session.agentName : undefined)
+      params.agentOverride ?? (session.agentName !== "glados" ? session.agentName : undefined),
+      resolvedStandards?.agents ?? []
     );
 
-    // Support explicit /skill-name slash invocation (e.g. "/whatsapp-desktop escribe hola")
+    // Phase 16: Support project custom slash commands (/cmd args with $ARGUMENTS) AND project/global /skill-name
     let cleanedMessage = agentCleaned;
     let preloadedSkill: SkillDefinition | undefined;
-    const slashMatch = agentCleaned.match(/^\/([a-z0-9][a-z0-9_-]*)(?:\s+([\s\S]*))?$/i);
-    if (slashMatch?.[1] && this.skillsRegistry) {
-      const matchedSkill = this.skillsRegistry.get(slashMatch[1]);
-      if (matchedSkill) {
-        preloadedSkill = matchedSkill;
-        const remainder = slashMatch[2]?.trim();
-        cleanedMessage = remainder || `Ejecuta la skill "${matchedSkill.name}".`;
+    let commandModelOverride: string | undefined;
+
+    const expandedCmd = this.standardsService?.expandSlashCommand(
+      activeWorkspaceRoot,
+      agentCleaned
+    );
+    if (expandedCmd) {
+      cleanedMessage = expandedCmd.expandedPrompt;
+      if (expandedCmd.command.model) {
+        commandModelOverride = expandedCmd.command.model;
+      }
+    } else {
+      const slashMatch = agentCleaned.match(/^\/([a-z0-9][a-z0-9_-]*)(?:\s+([\s\S]*))?$/i);
+      if (slashMatch?.[1]) {
+        const matchedProjectSkill = resolvedStandards?.skills.find(
+          (s) => s.name.toLowerCase() === slashMatch[1]!.toLowerCase()
+        );
+        const matchedSkill = matchedProjectSkill ?? this.skillsRegistry?.get(slashMatch[1]);
+        if (matchedSkill) {
+          preloadedSkill = matchedSkill;
+          const remainder = slashMatch[2]?.trim();
+          cleanedMessage = remainder || `Ejecuta la skill "${matchedSkill.name}".`;
+        }
+      }
+    }
+
+    // Phase 16: UserPromptSubmit Hook (can block prompt or inject extra context)
+    if (this.standardsService) {
+      const promptHook = await this.standardsService.runHooks({
+        projectRoot: activeWorkspaceRoot,
+        sessionId: params.sessionId,
+        event: "UserPromptSubmit",
+        prompt: cleanedMessage,
+        signal: params.signal,
+      });
+      if (promptHook.blocked) {
+        throw new Error(
+          `Bloqueado por hook UserPromptSubmit: ${promptHook.blockReason ?? "solicitud rechazada"}`
+        );
+      }
+      if (promptHook.additionalContext.length > 0) {
+        cleanedMessage = `${cleanedMessage}\n\n[Contexto inyectado por Hook UserPromptSubmit]\n${promptHook.additionalContext.join("\n")}`;
       }
     }
 
@@ -438,23 +509,32 @@ export class ReactEngine {
     // Moving forward with a new turn invalidates any pending Rewind Undo snapshot for this session
     this.checkpointManager?.clearSessionUndo(params.sessionId);
 
-    const activeProject =
-      session.projectId && this.projectManager
-        ? this.projectManager.get(session.projectId)
-        : undefined;
-    const activeWorkspaceRoot = activeProject?.rootPath ?? config.workspacePath;
-
-    // Auto-title brand new sessions from the first user prompt
+    // Auto-title brand new sessions from the first user prompt & trigger SessionStart hook
     const history = this.database.getMessages(params.sessionId);
-    if (history.length === 1 && session.title === "Nueva prueba") {
-      const autoTitle = persistedContent.replace(/\s+/g, " ").trim().slice(0, 56);
-      if (autoTitle) {
-        this.database.updateSession(params.sessionId, { title: autoTitle });
+    if (history.length === 1) {
+      if (session.title === "Nueva prueba") {
+        const autoTitle = persistedContent.replace(/\s+/g, " ").trim().slice(0, 56);
+        if (autoTitle) {
+          this.database.updateSession(params.sessionId, { title: autoTitle });
+        }
+      }
+      if (this.standardsService) {
+        const startHook = await this.standardsService.runHooks({
+          projectRoot: activeWorkspaceRoot,
+          sessionId: params.sessionId,
+          event: "SessionStart",
+          prompt: cleanedMessage,
+          signal: params.signal,
+        });
+        if (startHook.additionalContext.length > 0) {
+          cleanedMessage = `${cleanedMessage}\n\n[Hook SessionStart]\n${startHook.additionalContext.join("\n")}`;
+        }
       }
     }
 
     const effectiveModelId =
       params.modelOverride?.trim() ||
+      commandModelOverride?.trim() ||
       session.modelOverride?.trim() ||
       activeProject?.defaultModel?.trim() ||
       agent.model?.trim() ||
@@ -689,6 +769,19 @@ export class ReactEngine {
       // Non-fatal telemetry failure
     }
 
+    // Phase 16: Stop lifecycle Hook (best-effort notification after assistant reply)
+    if (this.standardsService) {
+      await this.standardsService
+        .runHooks({
+          projectRoot: activeWorkspaceRoot,
+          sessionId: params.sessionId,
+          event: "Stop",
+          toolOutput: assistantMessage.content,
+          signal: params.signal,
+        })
+        .catch(() => {});
+    }
+
     params.emit({
       type: "chat.done",
       sessionId: params.sessionId,
@@ -791,15 +884,59 @@ export class ReactEngine {
 
     const sessionArtifacts = !isChild ? this.database.listArtifacts(params.sessionId) : [];
 
+    // Phase 16: Resolve full open agentic standards (cascade + modular rules + project skills/agents)
+    const resolvedStandards = this.standardsService?.resolve(effectiveWorkspaceRoot);
+    const readFiles = this.getSessionReadMap(params.sessionId);
+    const referencedPaths: string[] = [...readFiles.keys()];
+    for (const msg of params.messages.slice(-6)) {
+      if (typeof msg.content === "string") {
+        for (const m of msg.content.matchAll(/(?:^|[\s(`'"@])([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8})\b/g)) {
+          if (m[1]) referencedPaths.push(m[1]);
+        }
+      }
+    }
+    const standardsInstructionsBlock =
+      resolvedStandards && this.standardsService
+        ? this.standardsService.buildInstructionsPromptBlock(
+            resolvedStandards,
+            referencedPaths,
+            config.activeOutputStyle
+          )
+        : null;
+
+    // Merge global + project-scoped custom agents & skills (project overrides on name collision)
+    const mergedCustomAgents = isChild
+      ? []
+      : [
+          ...new Map(
+            [
+              ...this.agentRegistry.listCustomAgents(),
+              ...(resolvedStandards?.agents ?? []),
+            ].map((a) => [a.name, a])
+          ).values(),
+        ];
+
+    const mergedSkills = isChild
+      ? []
+      : [
+          ...new Map(
+            [
+              ...(this.skillsRegistry ? this.skillsRegistry.listEnabledSummaries() : []),
+              ...(resolvedStandards?.snapshot.skills ?? []),
+            ].map((s) => [s.name, s])
+          ).values(),
+        ];
+
     const systemPrompt = buildSystemPrompt({
       agent: params.agent,
       userProfile,
-      customAgents: isChild ? [] : this.agentRegistry.listCustomAgents(),
-      enabledSkills: isChild || !this.skillsRegistry ? [] : this.skillsRegistry.listEnabledSummaries(),
+      customAgents: mergedCustomAgents,
+      enabledSkills: mergedSkills,
       connectedMcpServers,
       preloadedSkill: isChild ? undefined : params.preloadedSkill,
       activeProject: params.activeProject,
       projectInstructions,
+      standardsInstructionsBlock,
       sessionArtifacts,
       workspaceRoot: effectiveWorkspaceRoot,
       vaultRoot: this.vault.getRoot(),
@@ -835,7 +972,6 @@ export class ReactEngine {
     }
 
     const messages: CoreMessage[] = [...params.messages];
-    const readFiles = this.getSessionReadMap(params.sessionId);
     const readArtifactVersions = this.getSessionReadArtifactsMap(params.sessionId);
     let finalText = "";
     let totalInputTokens = 0;

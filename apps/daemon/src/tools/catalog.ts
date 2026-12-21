@@ -19,6 +19,7 @@ import type { CronScheduler } from "../cron/scheduler.js";
 import type { ChannelManager } from "../channels/manager.js";
 import type { MemoryConsolidator } from "../memory/consolidator.js";
 import type { SessionCompactor } from "../engine/compactor.js";
+import type { ProjectStandardsService } from "../standards/manager.js";
 import { searchSkillsSh } from "../skills/skills-sh.js";
 import {
   clickAt,
@@ -243,6 +244,7 @@ export class ToolCatalog {
   private database?: GladosDatabase;
   private configStore?: ConfigStore;
   private secretsStore?: SecretsStore;
+  private standardsService?: ProjectStandardsService;
 
   constructor(
     private readonly vault: VaultService,
@@ -282,6 +284,10 @@ export class ToolCatalog {
     this.sessionCompactor = compactor;
   }
 
+  setStandardsService(standards: ProjectStandardsService): void {
+    this.standardsService = standards;
+  }
+
   private register<T>(def: GladosToolDefinition<T>): void {
     this.tools.set(def.descriptor.name, def as GladosToolDefinition<unknown>);
   }
@@ -318,14 +324,34 @@ export class ToolCatalog {
         ? (rawArgs as Record<string, unknown>)
         : {};
 
-    if (mcpTool.requireApproval) {
+    // Phase 16: Granular allow/ask/deny permissions (deny > ask > allow)
+    const permEval = this.standardsService?.evaluatePermission(
+      ctx.workspaceRoot,
+      mcpTool.fullName,
+      argsObj
+    );
+    if (permEval?.decision === "deny") {
+      return {
+        output: `Blocked by project permission rule (${permEval.matchedRule}): ${mcpTool.fullName} is denied.`,
+        isError: true,
+      };
+    }
+
+    const needsApproval =
+      permEval?.decision === "allow"
+        ? false
+        : permEval?.decision === "ask"
+          ? true
+          : mcpTool.requireApproval;
+
+    if (needsApproval) {
       const decision = await this.hitlGate.requestApproval({
         sessionId: ctx.sessionId,
         toolName: mcpTool.fullName,
         summary: `MCP [${mcpTool.serverName}] → ${mcpTool.originalName}`,
         args: argsObj,
         risk: "medium",
-        permissionMode: ctx.permissionMode,
+        permissionMode: permEval?.decision === "ask" ? "ask" : ctx.permissionMode,
         emit: ctx.emit,
         signal: ctx.signal,
       });
@@ -337,7 +363,45 @@ export class ToolCatalog {
       }
     }
 
-    return this.mcpManager.callTool(fullName, argsObj);
+    // Phase 16: PreToolUse Hooks
+    if (this.standardsService) {
+      const preHook = await this.standardsService.runHooks({
+        projectRoot: ctx.workspaceRoot,
+        sessionId: ctx.sessionId,
+        event: "PreToolUse",
+        toolName: mcpTool.fullName,
+        toolInput: argsObj,
+        signal: ctx.signal,
+      });
+      if (preHook.blocked) {
+        return {
+          output: `Blocked by PreToolUse hook: ${preHook.blockReason ?? "action rejected"}`,
+          isError: true,
+        };
+      }
+    }
+
+    const res = await this.mcpManager.callTool(fullName, argsObj);
+
+    if (this.standardsService && !res.isError) {
+      const postHook = await this.standardsService.runHooks({
+        projectRoot: ctx.workspaceRoot,
+        sessionId: ctx.sessionId,
+        event: "PostToolUse",
+        toolName: mcpTool.fullName,
+        toolInput: argsObj,
+        toolOutput: res.output,
+        signal: ctx.signal,
+      });
+      if (postHook.additionalContext.length > 0) {
+        return {
+          output: `${res.output}\n\n[Hook PostToolUse]\n${postHook.additionalContext.join("\n")}`,
+          isError: false,
+        };
+      }
+    }
+
+    return res;
   }
 
   async invokeWithGuards(
@@ -369,14 +433,41 @@ export class ToolCatalog {
       }
     }
 
-    const effectivePermissionMode: PermissionMode =
+    // Phase 16: Granular allow/ask/deny permission rules from .glados/.claude/.gemini settings.json
+    // Evaluation order (Claude Code spec): deny (blocks even read-only & auto) -> ask -> allow -> default
+    const permEval = this.standardsService?.evaluatePermission(
+      ctx.workspaceRoot,
+      tool.descriptor.name,
+      parsed.data
+    );
+    if (permEval?.decision === "deny") {
+      return {
+        output: `Blocked by permission rule (${permEval.matchedRule}): execution of ${tool.descriptor.name} is denied.`,
+        isError: true,
+      };
+    }
+
+    let effectivePermissionMode: PermissionMode =
       tool.descriptor.category === "desktop"
         ? ctx.desktopMode === "drive"
           ? "auto"
           : "ask"
         : ctx.permissionMode;
 
-    if (tool.descriptor.requiresApproval) {
+    if (permEval?.decision === "ask") {
+      effectivePermissionMode = "ask";
+    } else if (permEval?.decision === "allow") {
+      effectivePermissionMode = "auto";
+    }
+
+    const shouldGateApproval =
+      permEval?.decision === "ask"
+        ? true
+        : permEval?.decision === "allow"
+          ? false
+          : tool.descriptor.requiresApproval;
+
+    if (shouldGateApproval) {
       const summary = tool.summarizeApproval
         ? tool.summarizeApproval(parsed.data)
         : `Execute ${tool.descriptor.name}`;
@@ -399,8 +490,43 @@ export class ToolCatalog {
       }
     }
 
+    // Phase 16: Deterministic PreToolUse lifecycle Hooks (exit code 2 or JSON block halts execution)
+    if (this.standardsService) {
+      const preHook = await this.standardsService.runHooks({
+        projectRoot: ctx.workspaceRoot,
+        sessionId: ctx.sessionId,
+        event: "PreToolUse",
+        toolName: tool.descriptor.name,
+        toolInput: parsed.data,
+        signal: ctx.signal,
+      });
+      if (preHook.blocked) {
+        return {
+          output: `Blocked by PreToolUse hook: ${preHook.blockReason ?? "action rejected by project hook."}`,
+          isError: true,
+        };
+      }
+    }
+
     try {
       const output = await tool.execute(parsed.data, ctx);
+      if (this.standardsService) {
+        const postHook = await this.standardsService.runHooks({
+          projectRoot: ctx.workspaceRoot,
+          sessionId: ctx.sessionId,
+          event: "PostToolUse",
+          toolName: tool.descriptor.name,
+          toolInput: parsed.data,
+          toolOutput: output,
+          signal: ctx.signal,
+        });
+        if (postHook.additionalContext.length > 0) {
+          return {
+            output: `${output}\n\n[Hook PostToolUse]\n${postHook.additionalContext.join("\n")}`,
+            isError: false,
+          };
+        }
+      }
       return { output, isError: false };
     } catch (error) {
       return {
@@ -1048,10 +1174,16 @@ export class ToolCatalog {
         if (ctx.depth >= 2) {
           throw new Error("Maximum agent delegation depth (2) reached.");
         }
-        const target = this.agentRegistry.get(args.agentName);
+        const projectAgent = this.standardsService
+          ?.resolve(ctx.workspaceRoot)
+          .agents.find((a) => a.name.toLowerCase() === args.agentName.toLowerCase());
+        const target = projectAgent ?? this.agentRegistry.get(args.agentName);
         if (!target || target.name === "glados") {
-          const available = this.agentRegistry
-            .listCustomAgents()
+          const allCustom = [
+            ...this.agentRegistry.listCustomAgents(),
+            ...(this.standardsService?.resolve(ctx.workspaceRoot).agents ?? []),
+          ];
+          const available = allCustom
             .map((a) => `${a.name} (${a.description})`)
             .join("; ");
           throw new Error(`Unknown system agent "${args.agentName}". Available agents: ${available || "none"}`);
@@ -1483,12 +1615,16 @@ export class ToolCatalog {
       parameters: z.object({
         name: z.string().min(1).describe("Skill slug name (e.g. 'whatsapp-desktop')"),
       }),
-      execute: async (args) => {
-        if (!this.skillsRegistry) return "Skills registry is not configured.";
-        const skill = this.skillsRegistry.get(args.name);
+      execute: async (args, ctx) => {
+        const projectSkill = this.standardsService
+          ?.resolve(ctx.workspaceRoot)
+          .skills.find((s) => s.name.toLowerCase() === args.name.toLowerCase());
+        const skill = projectSkill ?? this.skillsRegistry?.get(args.name);
         if (!skill) {
-          const available = this.skillsRegistry
-            .listSummaries()
+          const available = [
+            ...(this.skillsRegistry?.listSummaries() ?? []),
+            ...(this.standardsService?.resolve(ctx.workspaceRoot).snapshot.skills ?? []),
+          ]
             .map((s) => s.name)
             .join(", ");
           throw new Error(`Skill "${args.name}" not found. Available: ${available || "none"}`);

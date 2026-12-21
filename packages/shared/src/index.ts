@@ -87,6 +87,7 @@ export const GladosConfigSchema = z.object({
   janitorScreenshotsDays: z.number().int().min(1).max(365).default(7),
   janitorToolResultsDays: z.number().int().min(1).max(365).default(14),
   janitorTranscriptsDays: z.number().int().min(7).max(3650).default(90),
+  activeOutputStyle: z.string().nullable().default(null),
 });
 export type GladosConfig = z.infer<typeof GladosConfigSchema>;
 
@@ -1035,6 +1036,139 @@ export const JanitorStatusSchema = z.object({
   lastReport: JanitorRunReportSchema.nullable(),
 });
 export type JanitorStatus = z.infer<typeof JanitorStatusSchema>;
+
+// ============================================================================
+// Open Agentic Standards Interoperability (Phase 16)
+// ============================================================================
+
+export const StandardOriginSchema = z.enum([
+  "glados",
+  "claude",
+  "agents",
+  "gemini",
+  "cursor",
+  "github",
+  "user",
+]);
+export type StandardOrigin = z.infer<typeof StandardOriginSchema>;
+
+export const ProjectInstructionLayerSchema = z.object({
+  relativePath: z.string(),
+  origin: StandardOriginSchema,
+  scope: z.enum(["global", "project"]).default("project"),
+  isLocal: z.boolean(),
+  chars: z.number().int().nonnegative(),
+  importsResolved: z.array(z.string()),
+});
+export type ProjectInstructionLayer = z.infer<typeof ProjectInstructionLayerSchema>;
+
+export const ProjectModularRuleSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  relativePath: z.string(),
+  origin: StandardOriginSchema,
+  scope: z.enum(["global", "project"]).default("project"),
+  description: z.string(),
+  globs: z.array(z.string()),
+  alwaysApply: z.boolean(),
+});
+export type ProjectModularRule = z.infer<typeof ProjectModularRuleSchema>;
+
+export const ProjectSlashCommandSchema = z.object({
+  name: z.string(),
+  description: z.string(),
+  argumentHint: z.string().nullable(),
+  relativePath: z.string(),
+  origin: StandardOriginSchema,
+  scope: z.enum(["global", "project"]).default("project"),
+  allowedTools: z.array(z.string()),
+  model: z.string().nullable(),
+});
+export type ProjectSlashCommand = z.infer<typeof ProjectSlashCommandSchema>;
+
+export const ProjectOutputStyleSchema = z.object({
+  name: z.string(),
+  description: z.string(),
+  relativePath: z.string(),
+  origin: StandardOriginSchema,
+  scope: z.enum(["global", "project"]).default("project"),
+});
+export type ProjectOutputStyle = z.infer<typeof ProjectOutputStyleSchema>;
+
+export const ProjectMcpDiscoveredServerSchema = z.object({
+  name: z.string(),
+  sourceFile: z.string(),
+  origin: StandardOriginSchema,
+  transport: McpTransportSchema,
+  command: z.string().optional(),
+  args: z.array(z.string()).optional(),
+  url: z.string().optional(),
+  envKeys: z.array(z.string()),
+});
+export type ProjectMcpDiscoveredServer = z.infer<typeof ProjectMcpDiscoveredServerSchema>;
+
+export const ProjectPermissionRulesSchema = z.object({
+  allow: z.array(z.string()),
+  ask: z.array(z.string()),
+  deny: z.array(z.string()),
+  sources: z.array(z.string()),
+});
+export type ProjectPermissionRules = z.infer<typeof ProjectPermissionRulesSchema>;
+
+export const HookEventNameSchema = z.enum([
+  "SessionStart",
+  "UserPromptSubmit",
+  "PreToolUse",
+  "PostToolUse",
+  "PreCompact",
+  "Stop",
+]);
+export type HookEventName = z.infer<typeof HookEventNameSchema>;
+
+export const HookConfigEntrySchema = z.object({
+  event: HookEventNameSchema,
+  matcher: z.string(),
+  command: z.string(),
+  timeoutMs: z.number().int().positive(),
+  origin: StandardOriginSchema,
+  sourceFile: z.string(),
+});
+export type HookConfigEntry = z.infer<typeof HookConfigEntrySchema>;
+
+export const HookExecutionLogSchema = z.object({
+  id: z.string(),
+  timestamp: z.string(),
+  projectRoot: z.string(),
+  sessionId: z.string(),
+  event: HookEventNameSchema,
+  toolName: z.string().nullable(),
+  matcher: z.string(),
+  command: z.string(),
+  exitCode: z.number().int().nullable(),
+  blocked: z.boolean(),
+  blockReason: z.string().nullable(),
+  stdout: z.string(),
+  stderr: z.string(),
+  durationMs: z.number().int().nonnegative(),
+});
+export type HookExecutionLog = z.infer<typeof HookExecutionLogSchema>;
+
+export const ProjectStandardsSnapshotSchema = z.object({
+  projectRoot: z.string(),
+  trusted: z.boolean(),
+  detectedStandards: z.array(z.string()),
+  instructions: z.array(ProjectInstructionLayerSchema),
+  rules: z.array(ProjectModularRuleSchema),
+  skills: z.array(SkillSummarySchema),
+  commands: z.array(ProjectSlashCommandSchema),
+  outputStyles: z.array(ProjectOutputStyleSchema).default([]),
+  agents: z.array(AgentDefinitionSchema),
+  mcpServers: z.array(ProjectMcpDiscoveredServerSchema),
+  permissions: ProjectPermissionRulesSchema,
+  hooks: z.array(HookConfigEntrySchema),
+  hookLogs: z.array(HookExecutionLogSchema),
+});
+export type ProjectStandardsSnapshot = z.infer<typeof ProjectStandardsSnapshotSchema>;
 
 // ============================================================================
 // Windows Desktop Integration (Zero-Terminal Launcher & Autostart)

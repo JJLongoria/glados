@@ -12,6 +12,7 @@ import type { GladosDatabase } from "../db/database.js";
 import type { ModelCatalogService } from "../models/catalog.js";
 import type { AgentRegistry } from "../agents/loader.js";
 import type { ReactEngine } from "./react-loop.js";
+import type { ProjectStandardsService } from "../standards/manager.js";
 
 const SYSTEM_PROMPT_OVERHEAD_TOKENS = 1800;
 
@@ -72,6 +73,7 @@ export interface CompactSessionResult {
  */
 export class SessionCompactor {
   private reactEngine?: ReactEngine;
+  private standardsService?: ProjectStandardsService;
 
   constructor(
     private readonly transcriptsDir: string,
@@ -86,6 +88,10 @@ export class SessionCompactor {
 
   setReactEngine(engine: ReactEngine): void {
     this.reactEngine = engine;
+  }
+
+  setStandardsService(standards: ProjectStandardsService): void {
+    this.standardsService = standards;
   }
 
   getModelContextWindow(modelId: string): number {
@@ -237,6 +243,20 @@ export class SessionCompactor {
     }
 
     const config = this.configStore.get();
+    if (this.standardsService) {
+      const preCompactHook = await this.standardsService.runHooks({
+        projectRoot: config.workspacePath,
+        sessionId: params.sessionId,
+        event: "PreCompact",
+        prompt: params.focus ?? "",
+        signal: params.signal,
+      });
+      if (preCompactHook.blocked) {
+        throw new Error(
+          `Compactación cancelada por hook PreCompact: ${preCompactHook.blockReason ?? "bloqueada"}`
+        );
+      }
+    }
     const { allMessages, latestCompaction, activeMessages } = this.getActiveHistorySlice(
       params.sessionId
     );

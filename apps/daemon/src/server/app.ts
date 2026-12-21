@@ -48,6 +48,7 @@ import type { MemoryConsolidator } from "../memory/consolidator.js";
 import type { WindowsIntegrationService } from "../system/windows-integration.js";
 import type { PrivacyShield } from "../engine/privacy-shield.js";
 import type { JanitorService } from "../system/janitor.js";
+import type { ProjectStandardsService } from "../standards/manager.js";
 
 export interface AppDependencies {
   configStore: ConfigStore;
@@ -71,6 +72,7 @@ export interface AppDependencies {
   windowsIntegration?: WindowsIntegrationService;
   privacyShield?: PrivacyShield;
   janitor?: JanitorService;
+  standardsService?: ProjectStandardsService;
   toolCatalog: ToolCatalog;
   hitlGate: HitlGate;
   stt?: LocalWhisperStt;
@@ -113,6 +115,7 @@ const ConfigPatchSchema = z.object({
   janitorScreenshotsDays: z.number().int().min(1).max(365).optional(),
   janitorToolResultsDays: z.number().int().min(1).max(365).optional(),
   janitorTranscriptsDays: z.number().int().min(7).max(3650).optional(),
+  activeOutputStyle: z.string().nullable().optional(),
 });
 
 const SystemAgentModelPatchSchema = z.object({
@@ -1017,6 +1020,83 @@ export function createHonoApp(deps: AppDependencies): Hono {
     const id = c.req.param("id");
     const git = await deps.projectManager.getGitSummary(id);
     return c.json({ git });
+  });
+
+  // --------------------------------------------------------------------------
+  // Open Agentic Standards Interoperability (Phase 16)
+  // --------------------------------------------------------------------------
+
+  app.get("/api/standards/workspace", (c) => {
+    if (!deps.standardsService) {
+      return c.json({ error: "Standards service not initialized" }, 503);
+    }
+    const projectId = c.req.query("projectId");
+    const project = projectId && deps.projectManager ? deps.projectManager.get(projectId) : undefined;
+    const rootPath = project?.rootPath ?? deps.configStore.get().workspacePath;
+    return c.json({ standards: deps.standardsService.resolve(rootPath).snapshot });
+  });
+
+  app.get("/api/projects/:id/standards", (c) => {
+    if (!deps.projectManager || !deps.standardsService) {
+      return c.json({ error: "Standards service not initialized" }, 503);
+    }
+    const project = deps.projectManager.get(c.req.param("id"));
+    if (!project) return c.json({ error: "Project not found" }, 404);
+    return c.json({ standards: deps.standardsService.resolve(project.rootPath).snapshot });
+  });
+
+  app.put("/api/projects/:id/standards/trust", async (c) => {
+    if (!deps.projectManager || !deps.standardsService) {
+      return c.json({ error: "Standards service not initialized" }, 503);
+    }
+    const project = deps.projectManager.get(c.req.param("id"));
+    if (!project) return c.json({ error: "Project not found" }, 404);
+    const body = z.object({ trusted: z.boolean() }).parse(await c.req.json());
+    deps.standardsService.setTrusted(project.rootPath, body.trusted);
+    return c.json({ standards: deps.standardsService.resolve(project.rootPath).snapshot });
+  });
+
+  app.put("/api/projects/:id/standards/permissions", async (c) => {
+    if (!deps.projectManager || !deps.standardsService) {
+      return c.json({ error: "Standards service not initialized" }, 503);
+    }
+    const project = deps.projectManager.get(c.req.param("id"));
+    if (!project) return c.json({ error: "Project not found" }, 404);
+    const body = z
+      .object({
+        allow: z.array(z.string()).default([]),
+        ask: z.array(z.string()).default([]),
+        deny: z.array(z.string()).default([]),
+        scope: z.enum(["local", "shared"]).default("local"),
+      })
+      .parse(await c.req.json());
+    const res = deps.standardsService.savePermissions(
+      project.rootPath,
+      { allow: body.allow, ask: body.ask, deny: body.deny },
+      body.scope
+    );
+    return c.json({ filePath: res.filePath, standards: res.snapshot });
+  });
+
+  app.post("/api/projects/:id/standards/mcp/import", async (c) => {
+    if (!deps.projectManager || !deps.standardsService || !deps.mcpManager) {
+      return c.json({ error: "Standards or MCP manager not initialized" }, 503);
+    }
+    const project = deps.projectManager.get(c.req.param("id"));
+    if (!project) return c.json({ error: "Project not found" }, 404);
+    if (!deps.standardsService.isTrusted(project.rootPath)) {
+      return c.json(
+        { error: "Confía primero en este proyecto antes de activar sus servidores .mcp.json." },
+        403
+      );
+    }
+    const configs = deps.standardsService.getDiscoveredMcpConfigs(project.rootPath);
+    const imported: string[] = [];
+    for (const srv of configs) {
+      await deps.mcpManager.upsertServer(srv);
+      imported.push(srv.name);
+    }
+    return c.json({ imported, count: imported.length });
   });
 
   // --------------------------------------------------------------------------

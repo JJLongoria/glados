@@ -27,7 +27,11 @@ import {
   RefreshCw,
   Save,
   Search,
+  ShieldAlert,
+  ShieldCheck,
+  Terminal,
   Trash2,
+  Webhook,
   X,
 } from "lucide-react";
 import type {
@@ -37,6 +41,7 @@ import type {
   ProjectDefinition,
   ProjectFilePreview,
   ProjectGitSummary,
+  ProjectStandardsSnapshot,
   ProjectTreeEntry,
   ProjectType,
   PublicProviderStatus,
@@ -141,7 +146,7 @@ export function ProjectsView({
 
   // Active Project Workspace Explorer state
   const [explorerOpen, setExplorerOpen] = useState(true);
-  const [explorerTab, setExplorerTab] = useState<"files" | "instructions" | "git">("files");
+  const [explorerTab, setExplorerTab] = useState<"files" | "instructions" | "git" | "standards">("files");
   const [treeCache, setTreeCache] = useState<Record<string, ProjectTreeEntry[]>>({});
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
   const [loadingDirs, setLoadingDirs] = useState<Record<string, boolean>>({});
@@ -162,6 +167,17 @@ export function ProjectsView({
   // Git panel state
   const [gitSummary, setGitSummary] = useState<ProjectGitSummary | null>(null);
   const [gitLoading, setGitLoading] = useState(false);
+
+  // Phase 16: Open Agentic Standards panel state
+  const [standards, setStandards] = useState<ProjectStandardsSnapshot | null>(null);
+  const [standardsLoading, setStandardsLoading] = useState(false);
+  const [togglingTrust, setTogglingTrust] = useState(false);
+  const [importingMcp, setImportingMcp] = useState(false);
+  const [permAllowDraft, setPermAllowDraft] = useState("");
+  const [permAskDraft, setPermAskDraft] = useState("");
+  const [permDenyDraft, setPermDenyDraft] = useState("");
+  const [savingPerms, setSavingPerms] = useState(false);
+  const [standardsMsg, setStandardsMsg] = useState<string | null>(null);
 
   // Inject file mentions / prompts into the embedded project ChatView
   const [injectTextReq, setInjectTextReq] = useState<{ text: string; nonce: number } | null>(null);
@@ -253,6 +269,81 @@ export function ProjectsView({
     }
   }, []);
 
+  const loadStandards = useCallback(async (projectId: string) => {
+    setStandardsLoading(true);
+    try {
+      const res = await api.getProjectStandards(projectId);
+      setStandards(res.standards);
+      setPermAllowDraft(res.standards.permissions.allow.join("\n"));
+      setPermAskDraft(res.standards.permissions.ask.join("\n"));
+      setPermDenyDraft(res.standards.permissions.deny.join("\n"));
+    } catch {
+      setStandards(null);
+    } finally {
+      setStandardsLoading(false);
+    }
+  }, []);
+
+  const handleToggleTrust = async () => {
+    if (!activeProject || !standards || togglingTrust) return;
+    setTogglingTrust(true);
+    setStandardsMsg(null);
+    try {
+      const res = await api.setProjectTrust(activeProject.id, !standards.trusted);
+      setStandards(res.standards);
+      setStandardsMsg(
+        res.standards.trusted
+          ? "Proyecto marcado como confiable: los Hooks y .mcp.json quedan habilitados."
+          : "Confianza revocada: los Hooks y .mcp.json de este repositorio quedan bloqueados."
+      );
+    } finally {
+      setTogglingTrust(false);
+    }
+  };
+
+  const handleSavePermissions = async () => {
+    if (!activeProject || savingPerms) return;
+    setSavingPerms(true);
+    setStandardsMsg(null);
+    try {
+      const toLines = (s: string) =>
+        s
+          .split(/\r?\n/)
+          .map((x) => x.trim())
+          .filter(Boolean);
+      const res = await api.saveProjectPermissions(activeProject.id, {
+        allow: toLines(permAllowDraft),
+        ask: toLines(permAskDraft),
+        deny: toLines(permDenyDraft),
+        scope: "local",
+      });
+      setStandards(res.standards);
+      setStandardsMsg(`Permisos guardados en ${res.filePath}.`);
+    } catch (err) {
+      setStandardsMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingPerms(false);
+    }
+  };
+
+  const handleImportProjectMcp = async () => {
+    if (!activeProject || importingMcp) return;
+    setImportingMcp(true);
+    setStandardsMsg(null);
+    try {
+      const res = await api.importProjectMcpServers(activeProject.id);
+      setStandardsMsg(
+        res.count > 0
+          ? `Importados ${res.count} servidor(es) MCP: ${res.imported.join(", ")}.`
+          : "No había servidores MCP nuevos para importar."
+      );
+    } catch (err) {
+      setStandardsMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setImportingMcp(false);
+    }
+  };
+
   // Reset & hydrate explorer whenever entering a project
   useEffect(() => {
     if (!activeProject) return;
@@ -261,10 +352,12 @@ export function ProjectsView({
     setPreviewFile(null);
     setFileFilter("");
     setInstrSavedMsg(null);
+    setStandardsMsg(null);
     void loadDir(activeProject.id, "");
     void loadInstructions(activeProject.id);
     void loadGit(activeProject.id);
-  }, [activeProject?.id, loadDir, loadInstructions, loadGit]);
+    void loadStandards(activeProject.id);
+  }, [activeProject?.id, loadDir, loadInstructions, loadGit, loadStandards]);
 
   const toggleDir = async (dirPath: string) => {
     if (!activeProject) return;
@@ -1010,12 +1103,13 @@ export function ProjectsView({
           {explorerOpen && (
             <aside className="w-72 shrink-0 border-r border-[#252e40] bg-[#0c1017] flex flex-col min-h-0">
               {/* Explorer Mode Tabs */}
-              <div className="p-2 border-b border-[#252e40] grid grid-cols-3 gap-1 bg-[#0a0d14]">
+              <div className="p-2 border-b border-[#252e40] grid grid-cols-4 gap-1 bg-[#0a0d14]">
                 {(
                   [
                     { id: "files", label: "Archivos", icon: Folder },
                     { id: "instructions", label: "Contexto", icon: FileCode2 },
                     { id: "git", label: "Git", icon: GitBranch },
+                    { id: "standards", label: "Estándar", icon: ShieldCheck },
                   ] as const
                 ).map((t) => {
                   const Icon = t.icon;
@@ -1024,15 +1118,20 @@ export function ProjectsView({
                     <button
                       key={t.id}
                       type="button"
-                      onClick={() => setExplorerTab(t.id)}
-                      className={`py-1.5 px-2 rounded-lg text-[11px] font-medium flex items-center justify-center gap-1 transition cursor-pointer ${
+                      onClick={() => {
+                        setExplorerTab(t.id);
+                        if (t.id === "standards" && activeProject) {
+                          void loadStandards(activeProject.id);
+                        }
+                      }}
+                      className={`py-1.5 px-1.5 rounded-lg text-[10px] font-medium flex items-center justify-center gap-1 transition cursor-pointer ${
                         active
                           ? "bg-[#1a2232] text-[#ff8c1a] border border-[#ff8c1a]/40"
                           : "text-slate-400 hover:text-slate-200 hover:bg-[#131823] border border-transparent"
                       }`}
                     >
                       <Icon className="w-3 h-3 shrink-0" />
-                      {t.label}
+                      <span className="truncate">{t.label}</span>
                     </button>
                   );
                 })}
@@ -1205,6 +1304,426 @@ export function ProjectsView({
                             </div>
                           ))}
                         </div>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+
+              {/* Tab 4: Open Agentic Standards (.glados, .claude, .agents, .gemini, .cursor, .mcp.json, Permissions & Hooks) */}
+              {explorerTab === "standards" && (
+                <div className="flex-1 overflow-y-auto p-3 space-y-4 text-xs">
+                  {standardsLoading && !standards ? (
+                    <div className="py-8 flex items-center justify-center text-slate-400">
+                      <Loader2 className="w-4 h-4 animate-spin mr-2" /> Escaneando estándares…
+                    </div>
+                  ) : !standards ? (
+                    <div className="text-slate-500 text-center py-6">
+                      No se pudieron cargar los estándares del proyecto.
+                    </div>
+                  ) : (
+                    <>
+                      {/* Workspace Trust Gate */}
+                      <div
+                        className={`p-3 rounded-xl border space-y-2 ${
+                          standards.trusted
+                            ? "bg-emerald-950/30 border-emerald-700/50"
+                            : "bg-amber-950/30 border-amber-700/60"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-white flex items-center gap-1.5 text-[11px]">
+                            {standards.trusted ? (
+                              <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                            ) : (
+                              <ShieldAlert className="w-3.5 h-3.5 text-amber-400" />
+                            )}
+                            {standards.trusted ? "Proyecto confiable" : "Modo seguro (sin confiar)"}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={togglingTrust}
+                            onClick={() => void handleToggleTrust()}
+                            className={`px-2 py-1 rounded-md text-[10px] font-semibold cursor-pointer disabled:opacity-50 ${
+                              standards.trusted
+                                ? "bg-[#1a2232] hover:bg-red-950/60 text-slate-200"
+                                : "bg-[#ff8c1a] hover:bg-[#ff9c38] text-[#0b0d11]"
+                            }`}
+                          >
+                            {standards.trusted ? "Revocar" : "Confiar"}
+                          </button>
+                        </div>
+                        <p className="text-[10px] text-slate-300/80 leading-relaxed">
+                          {standards.trusted
+                            ? "Los Hooks de ciclo de vida y servidores .mcp.json de este repositorio están autorizados."
+                            : "Por seguridad, los Hooks y .mcp.json de repositorios externos no se ejecutan hasta que confíes en esta carpeta."}
+                        </p>
+                      </div>
+
+                      {standardsMsg && (
+                        <div className="p-2 rounded-lg bg-cyan-950/40 border border-cyan-700/50 text-[11px] text-cyan-200">
+                          {standardsMsg}
+                        </div>
+                      )}
+
+                      {/* Detected Standards Badges */}
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[10px] uppercase tracking-wider text-slate-500">
+                            Estándares detectados
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void loadStandards(activeProject.id)}
+                            className="text-[10px] text-cyan-300 hover:text-cyan-200 cursor-pointer flex items-center gap-1"
+                          >
+                            <RefreshCw className={`w-3 h-3 ${standardsLoading ? "animate-spin" : ""}`} />
+                            Reescanear
+                          </button>
+                        </div>
+                        {standards.detectedStandards.length > 0 ? (
+                          <div className="flex flex-wrap gap-1">
+                            {standards.detectedStandards.map((tag) => (
+                              <span
+                                key={tag}
+                                className={`px-1.5 py-0.5 rounded font-mono text-[10px] border ${
+                                  tag.toLowerCase().includes("glados")
+                                    ? "bg-amber-950/50 border-[#ff8c1a]/60 text-amber-200"
+                                    : "bg-[#141a26] border-[#252e40] text-cyan-200"
+                                }`}
+                              >
+                                {tag}
+                              </span>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="text-[11px] text-slate-500 italic">
+                            Sin archivos de estándares aún (soporta GLADOS.md, CLAUDE.md, AGENTS.md, GEMINI.md, .glados/, .claude/, .agents/, .cursor/, .mcp.json).
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Instructions Cascade */}
+                      {standards.instructions.length > 0 && (
+                        <div className="space-y-1.5">
+                          <div className="text-[10px] uppercase tracking-wider text-slate-500">
+                            Cascada de instrucciones ({standards.instructions.length})
+                          </div>
+                          <div className="space-y-1">
+                            {standards.instructions.map((layer) => (
+                              <button
+                                key={layer.relativePath}
+                                type="button"
+                                disabled={layer.scope === "global"}
+                                onClick={() => {
+                                  if (layer.scope !== "global") {
+                                    void handleOpenFile(layer.relativePath);
+                                  }
+                                }}
+                                className="w-full p-2 rounded-lg bg-[#11151e] hover:bg-[#171e2d] border border-[#1f283a] text-left flex items-center justify-between gap-2 cursor-pointer disabled:cursor-default"
+                              >
+                                <div className="min-w-0">
+                                  <div className="font-mono text-[11px] text-slate-200 truncate">
+                                    {layer.relativePath}
+                                  </div>
+                                  {layer.importsResolved.length > 0 && (
+                                    <div className="text-[9px] text-cyan-300/80">
+                                      +{layer.importsResolved.length} @import(s)
+                                    </div>
+                                  )}
+                                </div>
+                                <span
+                                  className={`text-[9px] px-1.5 py-0.5 rounded font-mono shrink-0 ${
+                                    layer.origin === "glados"
+                                      ? "bg-amber-950/60 text-amber-200"
+                                      : "bg-slate-800 text-slate-300"
+                                  }`}
+                                >
+                                  {layer.scope === "global" ? `global:${layer.origin}` : layer.origin}
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Modular Rules */}
+                      {standards.rules.length > 0 && (
+                        <div className="space-y-1.5">
+                          <div className="text-[10px] uppercase tracking-wider text-slate-500">
+                            Reglas modulares ({standards.rules.length})
+                          </div>
+                          <div className="space-y-1">
+                            {standards.rules.map((r) => (
+                              <button
+                                key={r.id}
+                                type="button"
+                                onClick={() => void handleOpenFile(r.relativePath)}
+                                className="w-full p-2 rounded-lg bg-[#11151e] hover:bg-[#171e2d] border border-[#1f283a] text-left space-y-0.5 cursor-pointer"
+                              >
+                                <div className="flex items-center justify-between gap-1">
+                                  <span className="font-mono text-[11px] text-slate-200 truncate">
+                                    {r.name}
+                                  </span>
+                                  <span className="text-[9px] text-cyan-300 shrink-0">
+                                    {r.alwaysApply ? "siempre" : `${r.globs.length} glob(s)`}
+                                  </span>
+                                </div>
+                                {r.globs.length > 0 && (
+                                  <div className="text-[9px] font-mono text-slate-500 truncate">
+                                    {r.globs.join(", ")}
+                                  </div>
+                                )}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Custom Slash Commands */}
+                      {standards.commands.length > 0 && (
+                        <div className="space-y-1.5">
+                          <div className="text-[10px] uppercase tracking-wider text-slate-500 flex items-center gap-1">
+                            <Terminal className="w-3 h-3" />
+                            Comandos slash ({standards.commands.length})
+                          </div>
+                          <div className="space-y-1">
+                            {standards.commands.map((cmd) => (
+                              <button
+                                key={cmd.name}
+                                type="button"
+                                onClick={() => injectIntoChat(`/${cmd.name} `)}
+                                className="w-full p-2 rounded-lg bg-[#11151e] hover:bg-[#182235] border border-[#1f283a] text-left space-y-0.5 cursor-pointer"
+                                title="Insertar comando en el chat"
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-mono text-[11px] text-[#00c8ff] font-semibold">
+                                    /{cmd.name}
+                                  </span>
+                                  <span className="text-[9px] text-slate-500 font-mono">
+                                    {cmd.origin}
+                                  </span>
+                                </div>
+                                <div className="text-[10px] text-slate-400 line-clamp-2">
+                                  {cmd.description}
+                                </div>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Project Skills & Agents */}
+                      {(standards.skills.length > 0 || standards.agents.length > 0) && (
+                        <div className="space-y-1.5">
+                          <div className="text-[10px] uppercase tracking-wider text-slate-500">
+                            Skills ({standards.skills.length}) y Subagentes ({standards.agents.length})
+                          </div>
+                          <div className="flex flex-wrap gap-1">
+                            {standards.skills.map((s) => (
+                              <button
+                                key={s.name}
+                                type="button"
+                                onClick={() => injectIntoChat(`/${s.name} `)}
+                                className="px-2 py-0.5 rounded-md bg-purple-950/50 border border-purple-700/50 text-[10px] font-mono text-purple-200 cursor-pointer hover:border-purple-400"
+                                title={s.description}
+                              >
+                                /{s.name}
+                              </button>
+                            ))}
+                            {standards.agents.map((a) => (
+                              <button
+                                key={a.name}
+                                type="button"
+                                onClick={() => injectIntoChat(`@${a.name} `)}
+                                className="px-2 py-0.5 rounded-md bg-amber-950/50 border border-amber-700/50 text-[10px] font-mono text-amber-200 cursor-pointer hover:border-amber-400"
+                                title={a.description}
+                              >
+                                @{a.name}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Output Styles (.glados/output-styles & .claude/output-styles) */}
+                      {standards.outputStyles && standards.outputStyles.length > 0 && (
+                        <div className="space-y-1.5">
+                          <div className="text-[10px] uppercase tracking-wider text-slate-500">
+                            Estilos de salida ({standards.outputStyles.length})
+                          </div>
+                          <select
+                            value={config.activeOutputStyle ?? ""}
+                            onChange={async (e) => {
+                              await api.updateConfig({
+                                activeOutputStyle: e.target.value || null,
+                              });
+                              await onRefreshConfig();
+                            }}
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-[#090b10] border border-[#252e40] text-[11px] text-slate-200 focus:outline-none focus:border-[#00c8ff]"
+                          >
+                            <option value="">Por defecto (GLaDOS estándar)</option>
+                            {standards.outputStyles.map((st) => (
+                              <option key={st.name} value={st.name}>
+                                {st.name} ({st.scope === "global" ? "global" : st.origin}) — {st.description.slice(0, 48)}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+
+                      {/* Project .mcp.json Servers */}
+                      {standards.mcpServers.length > 0 && (
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between">
+                            <span className="text-[10px] uppercase tracking-wider text-slate-500">
+                              MCP detectados ({standards.mcpServers.length})
+                            </span>
+                            <button
+                              type="button"
+                              disabled={!standards.trusted || importingMcp}
+                              onClick={() => void handleImportProjectMcp()}
+                              className="px-2 py-0.5 rounded bg-[#162336] hover:bg-[#1f314a] border border-cyan-700/60 text-[10px] text-cyan-200 cursor-pointer disabled:opacity-40"
+                            >
+                              {importingMcp ? "Importando…" : "Importar y conectar"}
+                            </button>
+                          </div>
+                          <div className="space-y-1">
+                            {standards.mcpServers.map((m) => (
+                              <div
+                                key={m.name}
+                                className="p-2 rounded-lg bg-[#11151e] border border-[#1f283a] text-[10px] font-mono"
+                              >
+                                <div className="flex items-center justify-between gap-1">
+                                  <span className="text-white font-semibold">{m.name}</span>
+                                  <span className="text-[9px] text-slate-500">{m.sourceFile}</span>
+                                </div>
+                                <div className="text-slate-400 truncate">
+                                  {m.transport}: {m.command ?? m.url}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Granular Permissions Editor (.glados/settings.local.json) */}
+                      <div className="space-y-2 pt-2 border-t border-[#1e2638]">
+                        <div className="text-[10px] uppercase tracking-wider text-slate-500">
+                          Permisos granulares (deny &gt; ask &gt; allow)
+                        </div>
+                        <div className="space-y-1.5">
+                          <div>
+                            <label className="block text-[10px] text-emerald-300 mb-0.5">
+                              Allow (auto-aprobar, 1 por línea)
+                            </label>
+                            <textarea
+                              rows={2}
+                              value={permAllowDraft}
+                              onChange={(e) => setPermAllowDraft(e.target.value)}
+                              placeholder={"Bash(npm test *)\nBash(git status *)"}
+                              className="w-full p-2 rounded-lg bg-[#090b10] border border-[#252e40] text-[10px] font-mono text-slate-200 resize-none focus:outline-none focus:border-emerald-500"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-amber-300 mb-0.5">
+                              Ask (pedir HITL siempre)
+                            </label>
+                            <textarea
+                              rows={2}
+                              value={permAskDraft}
+                              onChange={(e) => setPermAskDraft(e.target.value)}
+                              placeholder="Bash(git push *)"
+                              className="w-full p-2 rounded-lg bg-[#090b10] border border-[#252e40] text-[10px] font-mono text-slate-200 resize-none focus:outline-none focus:border-amber-500"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-red-300 mb-0.5">
+                              Deny (bloquear siempre)
+                            </label>
+                            <textarea
+                              rows={2}
+                              value={permDenyDraft}
+                              onChange={(e) => setPermDenyDraft(e.target.value)}
+                              placeholder={"Read(.env)\nBash(rm -rf *)"}
+                              className="w-full p-2 rounded-lg bg-[#090b10] border border-[#252e40] text-[10px] font-mono text-slate-200 resize-none focus:outline-none focus:border-red-500"
+                            />
+                          </div>
+                          <button
+                            type="button"
+                            disabled={savingPerms}
+                            onClick={() => void handleSavePermissions()}
+                            className="w-full py-1.5 rounded-lg bg-[#171c28] hover:bg-[#222b3e] border border-[#2e3a52] text-[11px] font-medium text-white flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                          >
+                            {savingPerms ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <Save className="w-3 h-3 text-[#ff8c1a]" />
+                            )}
+                            Guardar en .glados/settings.local.json
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Lifecycle Hooks & Execution Logs */}
+                      <div className="space-y-2 pt-2 border-t border-[#1e2638]">
+                        <div className="text-[10px] uppercase tracking-wider text-slate-500 flex items-center gap-1">
+                          <Webhook className="w-3 h-3" />
+                          Hooks ({standards.hooks.length}) · Log ({standards.hookLogs.length})
+                        </div>
+                        {standards.hooks.length === 0 ? (
+                          <div className="text-[10px] text-slate-500 italic">
+                            Sin hooks declarados en .glados/settings.json ni .claude/settings.json.
+                          </div>
+                        ) : (
+                          <div className="space-y-1">
+                            {standards.hooks.map((h, i) => (
+                              <div
+                                key={`${h.event}-${h.matcher}-${i}`}
+                                className="p-2 rounded-lg bg-[#11151e] border border-[#1f283a] text-[10px] font-mono space-y-0.5"
+                              >
+                                <div className="flex items-center justify-between gap-1">
+                                  <span className="text-[#ff8c1a] font-semibold">{h.event}</span>
+                                  <span className="text-cyan-300">{h.matcher}</span>
+                                </div>
+                                <div className="text-slate-400 truncate" title={h.command}>
+                                  {h.command}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {standards.hookLogs.length > 0 && (
+                          <div className="space-y-1">
+                            {standards.hookLogs.slice(0, 8).map((log) => (
+                              <div
+                                key={log.id}
+                                className={`p-2 rounded-lg border text-[10px] font-mono space-y-0.5 ${
+                                  log.blocked
+                                    ? "bg-red-950/35 border-red-700/60 text-red-200"
+                                    : "bg-[#0e131d] border-[#1f283a] text-slate-300"
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-1">
+                                  <span>
+                                    {log.event}
+                                    {log.toolName ? ` (${log.toolName})` : ""}
+                                  </span>
+                                  <span>
+                                    {log.blocked ? "BLOCK" : `exit ${log.exitCode ?? "?"}`} ·{" "}
+                                    {log.durationMs}ms
+                                  </span>
+                                </div>
+                                {(log.blockReason || log.stdout || log.stderr) && (
+                                  <div className="text-[9px] text-slate-400 truncate">
+                                    {log.blockReason || log.stderr || log.stdout}
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     </>
                   )}

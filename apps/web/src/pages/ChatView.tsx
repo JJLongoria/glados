@@ -49,12 +49,14 @@ import type {
   PendingRewindUndo,
   PermissionMode,
   ProjectDefinition,
+  ProjectSlashCommand,
   PublicProviderStatus,
   RewindMode,
   RewindPreview,
   ServerWsMessage,
   SessionCompaction,
   SessionContextStatus,
+  SkillSummary,
   SubagentActivity,
   ToolCallRecord,
 } from "@glados/shared";
@@ -291,6 +293,8 @@ export function ChatView({
   const [selectedAgent, setSelectedAgent] = useState<string>(projectScope?.defaultAgent || "glados");
   const [modelOverride, setModelOverride] = useState<string>(projectScope?.defaultModel || "");
   const [selectedProjectId, setSelectedProjectId] = useState<string>(projectScope?.id || "");
+  const [slashCommands, setSlashCommands] = useState<ProjectSlashCommand[]>([]);
+  const [slashSkills, setSlashSkills] = useState<SkillSummary[]>([]);
   const [sessionFilter, setSessionFilter] = useState<"all" | "global" | "projects">("all");
   const [rewindModal, setRewindModal] = useState<{
     targetMessage: ChatMessage;
@@ -425,6 +429,53 @@ export function ChatView({
     () => projectScope ?? projects.find((p) => p.id === selectedProjectId) ?? null,
     [projectScope, projects, selectedProjectId]
   );
+
+  // Hydrate available `/` slash commands & skills for composer autocomplete (Phase 16)
+  useEffect(() => {
+    const targetProjId = projectScope?.id || selectedProjectId || undefined;
+    void Promise.all([
+      api.getWorkspaceStandards(targetProjId).catch(() => null),
+      api.listSkills().catch(() => null),
+    ]).then(([stdRes, skillsRes]) => {
+      setSlashCommands(stdRes?.standards.commands ?? []);
+      const merged = new Map<string, SkillSummary>();
+      for (const s of skillsRes?.skills ?? []) {
+        if (s.enabled) merged.set(s.name, s);
+      }
+      for (const s of stdRes?.standards.skills ?? []) {
+        merged.set(s.name, s);
+      }
+      setSlashSkills([...merged.values()]);
+    });
+  }, [projectScope?.id, selectedProjectId]);
+
+  const slashSuggestions = useMemo(() => {
+    const trimmed = input.trimStart();
+    if (!trimmed.startsWith("/") || /\s/.test(trimmed)) return [];
+    const needle = trimmed.slice(1).toLowerCase();
+    const items: Array<{ name: string; kind: "builtin" | "command" | "skill"; desc: string; hint?: string | null }> = [
+      {
+        name: "compact",
+        kind: "builtin",
+        desc: "Compacta el historial antiguo guardando transcripción íntegra en disco",
+        hint: "[enfoque opcional]",
+      },
+      ...slashCommands.map((c) => ({
+        name: c.name,
+        kind: "command" as const,
+        desc: c.description,
+        hint: c.argumentHint,
+      })),
+      ...slashSkills.map((s) => ({
+        name: s.name,
+        kind: "skill" as const,
+        desc: s.description,
+      })),
+    ];
+    return items
+      .filter((it) => !needle || it.name.toLowerCase().includes(needle))
+      .slice(0, 7);
+  }, [input, slashCommands, slashSkills]);
 
   const visibleSessions = useMemo(() => {
     if (projectScope) return sessions;
@@ -2614,6 +2665,52 @@ export function ChatView({
             }}
           />
 
+          {slashSuggestions.length > 0 && !isStreaming && (
+            <div className="max-w-4xl mx-auto rounded-xl bg-[#111622] border border-[#2a364d] shadow-2xl overflow-hidden">
+              <div className="px-3 py-1.5 border-b border-[#1f293b] text-[10px] text-slate-400 flex items-center justify-between">
+                <span>Comandos y Skills disponibles (clic o Tab para insertar)</span>
+                <span className="font-mono text-slate-500">{slashSuggestions.length}</span>
+              </div>
+              <div className="max-h-48 overflow-y-auto divide-y divide-[#1a2232]">
+                {slashSuggestions.map((item) => (
+                  <button
+                    key={`${item.kind}-${item.name}`}
+                    type="button"
+                    onClick={() => setInput(`/${item.name} `)}
+                    className="w-full px-3 py-2 text-left hover:bg-[#192235] flex items-center justify-between gap-3 cursor-pointer"
+                  >
+                    <div className="min-w-0">
+                      <span className="font-mono text-xs text-[#00c8ff] font-semibold">
+                        /{item.name}
+                      </span>
+                      {item.hint && (
+                        <span className="font-mono text-[11px] text-slate-500 ml-1.5">
+                          {item.hint}
+                        </span>
+                      )}
+                      <div className="text-[11px] text-slate-400 truncate">{item.desc}</div>
+                    </div>
+                    <span
+                      className={`text-[9px] px-1.5 py-0.5 rounded font-mono shrink-0 ${
+                        item.kind === "command"
+                          ? "bg-amber-950/60 text-amber-200"
+                          : item.kind === "skill"
+                            ? "bg-purple-950/60 text-purple-200"
+                            : "bg-cyan-950/60 text-cyan-200"
+                      }`}
+                    >
+                      {item.kind === "command"
+                        ? "comando"
+                        : item.kind === "skill"
+                          ? "skill"
+                          : "nativo"}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div className="max-w-4xl mx-auto flex items-end gap-2">
             <button
               type="button"
@@ -2677,6 +2774,11 @@ export function ChatView({
                 }
               }}
               onKeyDown={(e) => {
+                if (e.key === "Tab" && slashSuggestions.length > 0) {
+                  e.preventDefault();
+                  setInput(`/${slashSuggestions[0]!.name} `);
+                  return;
+                }
                 if (e.key === "Enter" && !e.shiftKey) {
                   e.preventDefault();
                   handleSend();
