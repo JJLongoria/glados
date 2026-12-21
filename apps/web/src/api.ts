@@ -17,11 +17,15 @@ import type {
   McpServerConfig,
   McpServerStatus,
   MemoryConsolidationStatus,
+  ModelCatalogStatus,
+  ModelSpec,
   OAuthFlowMethod,
   OAuthFlowState,
   PermissionMode,
   ProviderEntry,
   PublicProviderStatus,
+  SessionCompaction,
+  SessionContextStatus,
   SkillDefinition,
   SkillsShListing,
   SkillSummary,
@@ -60,6 +64,9 @@ export const api = {
     vaultPath?: string;
     workspacePath?: string;
     permissionMode?: PermissionMode;
+    autoCompactEnabled?: boolean;
+    autoCompactThresholdPercent?: number;
+    keepRecentMessages?: number;
   }) =>
     requestJson<{ config: GladosConfig; providers: PublicProviderStatus[] }>("/api/config", {
       method: "PATCH",
@@ -92,6 +99,16 @@ export const api = {
       }
     ),
 
+  getModelCatalog: (model?: string) =>
+    requestJson<{ status: ModelCatalogStatus; spec: ModelSpec | null }>(
+      model ? `/api/models/catalog?model=${encodeURIComponent(model)}` : "/api/models/catalog"
+    ),
+
+  refreshModelCatalog: () =>
+    requestJson<{ status: ModelCatalogStatus }>("/api/models/catalog/refresh", {
+      method: "POST",
+    }),
+
   startOAuthFlow: (method: OAuthFlowMethod) =>
     requestJson<{ flow: OAuthFlowState }>("/api/auth/oauth/start", {
       method: "POST",
@@ -121,11 +138,20 @@ export const api = {
 
   listAgents: () => requestJson<{ agents: AgentDefinition[] }>("/api/agents"),
 
-  saveAgent: (agent: Omit<AgentDefinition, "isSystem" | "filePath">) =>
+  saveAgent: (agent: Omit<AgentDefinition, "isSystem" | "filePath" | "kind">) =>
     requestJson<{ agent: AgentDefinition }>(`/api/agents/${encodeURIComponent(agent.name)}`, {
       method: "PUT",
       body: JSON.stringify(agent),
     }),
+
+  setSystemAgentModel: (name: string, model: string | null) =>
+    requestJson<{ agent: AgentDefinition }>(
+      `/api/agents/system/${encodeURIComponent(name)}/model`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ model }),
+      }
+    ),
 
   deleteAgent: (name: string) =>
     requestJson<{ ok: boolean }>(`/api/agents/${encodeURIComponent(name)}`, {
@@ -155,8 +181,34 @@ export const api = {
     }),
 
   getSessionMessages: (id: string) =>
-    requestJson<{ session: ChatSession; messages: ChatMessage[] }>(
-      `/api/sessions/${encodeURIComponent(id)}/messages`
+    requestJson<{
+      session: ChatSession;
+      messages: ChatMessage[];
+      compactions?: SessionCompaction[];
+    }>(`/api/sessions/${encodeURIComponent(id)}/messages`),
+
+  getSessionContext: (id: string, model?: string) =>
+    requestJson<{ status: SessionContextStatus; compactions: SessionCompaction[] }>(
+      `/api/sessions/${encodeURIComponent(id)}/context${
+        model ? `?model=${encodeURIComponent(model)}` : ""
+      }`
+    ),
+
+  compactSession: (id: string, payload?: { focus?: string; modelOverride?: string }) =>
+    requestJson<{
+      compaction: SessionCompaction;
+      status: SessionContextStatus;
+      compactions: SessionCompaction[];
+    }>(`/api/sessions/${encodeURIComponent(id)}/compact`, {
+      method: "POST",
+      body: JSON.stringify(payload ?? {}),
+    }),
+
+  readSessionTranscript: (id: string, transcriptPath?: string, offset = 1, limit = 400) =>
+    requestJson<{ filePath: string; totalLines: number; content: string }>(
+      `/api/sessions/${encodeURIComponent(id)}/transcript?offset=${offset}&limit=${limit}${
+        transcriptPath ? `&path=${encodeURIComponent(transcriptPath)}` : ""
+      }`
     ),
 
   listVaultNotes: () =>

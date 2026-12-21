@@ -63,6 +63,10 @@ export const GladosConfigSchema = z.object({
   permissionMode: PermissionModeSchema.default("ask"),
   port: z.number().int().min(1024).max(65535).default(4242),
   providers: z.record(z.string(), ProviderEntrySchema).default({}),
+  autoCompactEnabled: z.boolean().default(true),
+  autoCompactThresholdPercent: z.number().min(40).max(95).default(80),
+  keepRecentMessages: z.number().int().min(2).max(30).default(8),
+  systemAgentModels: z.record(z.string(), z.string()).default({}),
 });
 export type GladosConfig = z.infer<typeof GladosConfigSchema>;
 
@@ -107,6 +111,9 @@ export type LocalModelDiscovery = z.infer<typeof LocalModelDiscoverySchema>;
 // Agents
 // ============================================================================
 
+export const AgentKindSchema = z.enum(["core", "system_worker", "custom"]);
+export type AgentKind = z.infer<typeof AgentKindSchema>;
+
 export const AgentDefinitionSchema = z.object({
   name: z
     .string()
@@ -118,6 +125,7 @@ export const AgentDefinitionSchema = z.object({
   tools: z.array(z.string()).default([]),
   instructions: z.string().min(1),
   isSystem: z.boolean().default(false),
+  kind: AgentKindSchema.default("custom"),
   filePath: z.string().optional(),
 });
 export type AgentDefinition = z.infer<typeof AgentDefinitionSchema>;
@@ -546,6 +554,16 @@ export const ServerWsMessageSchema = z.discriminatedUnion("type", [
     prefs: z.record(z.string(), z.unknown()),
   }),
   z.object({
+    type: z.literal("chat.compacted"),
+    sessionId: z.string(),
+    compactionId: z.string(),
+    tokensBefore: z.number(),
+    tokensAfter: z.number(),
+    compactedCount: z.number(),
+    trigger: z.enum(["manual", "auto", "overflow"]),
+    transcriptPath: z.string(),
+  }),
+  z.object({
     type: z.literal("cron.notification"),
     jobId: z.string(),
     runId: z.string(),
@@ -584,11 +602,75 @@ export const ToolDescriptorSchema = z.object({
     "channels",
     "desktop",
     "orchestration",
+    "session",
   ]),
   readOnly: z.boolean(),
   requiresApproval: z.boolean(),
 });
 export type ToolDescriptor = z.infer<typeof ToolDescriptorSchema>;
+
+// ============================================================================
+// Dynamic Model Catalog & Session Context Compaction (Phase 11)
+// ============================================================================
+
+export const ModelSpecSchema = z.object({
+  id: z.string(),
+  providerId: z.string(),
+  modelKey: z.string(),
+  name: z.string(),
+  contextWindow: z.number().int().positive(),
+  maxOutputTokens: z.number().int().positive().default(8192),
+  costInputPerMillion: z.number().nonnegative().optional(),
+  costOutputPerMillion: z.number().nonnegative().optional(),
+  vision: z.boolean().default(false),
+  toolCall: z.boolean().default(true),
+  reasoning: z.boolean().default(false),
+  source: z.enum(["models.dev", "ollama", "lmstudio", "builtin"]),
+});
+export type ModelSpec = z.infer<typeof ModelSpecSchema>;
+
+export const ModelCatalogStatusSchema = z.object({
+  count: z.number().int().nonnegative(),
+  updatedAt: z.string().nullable(),
+  source: z.enum(["models.dev", "builtin"]),
+  lastError: z.string().nullable().default(null),
+});
+export type ModelCatalogStatus = z.infer<typeof ModelCatalogStatusSchema>;
+
+export const CompactionTriggerSchema = z.enum(["manual", "auto", "overflow"]);
+export type CompactionTrigger = z.infer<typeof CompactionTriggerSchema>;
+
+export const SessionCompactionSchema = z.object({
+  id: z.string(),
+  sessionId: z.string(),
+  cutoffMessageId: z.string(),
+  summary: z.string(),
+  focus: z.string().nullable().default(null),
+  transcriptPath: z.string(),
+  tokensBefore: z.number().int().nonnegative(),
+  tokensAfter: z.number().int().nonnegative(),
+  compactedCount: z.number().int().nonnegative(),
+  trigger: CompactionTriggerSchema,
+  modelUsed: z.string(),
+  createdAt: z.string(),
+});
+export type SessionCompaction = z.infer<typeof SessionCompactionSchema>;
+
+export const SessionContextStatusSchema = z.object({
+  sessionId: z.string(),
+  modelId: z.string(),
+  contextWindow: z.number().int().positive(),
+  maxOutputTokens: z.number().int().positive(),
+  specSource: z.enum(["models.dev", "ollama", "lmstudio", "builtin"]),
+  estimatedTokens: z.number().int().nonnegative(),
+  percentUsed: z.number().min(0),
+  totalMessages: z.number().int().nonnegative(),
+  activeMessages: z.number().int().nonnegative(),
+  autoCompactEnabled: z.boolean(),
+  autoCompactThresholdPercent: z.number(),
+  latestCompaction: SessionCompactionSchema.nullable(),
+});
+export type SessionContextStatus = z.infer<typeof SessionContextStatusSchema>;
 
 // ============================================================================
 // Windows Desktop Integration (Zero-Terminal Launcher & Autostart)

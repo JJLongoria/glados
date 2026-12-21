@@ -28,6 +28,7 @@ import type {
   ToolExecutionContext,
 } from "../tools/catalog.js";
 import type { ToolResultStore } from "./tool-result-store.js";
+import { isContextOverflowError, type SessionCompactor } from "./compactor.js";
 
 const MAX_MAIN_TURNS = 14;
 const MAX_CHILD_TURNS = 8;
@@ -47,8 +48,12 @@ export interface RunChatParams {
 
 /**
  * Micro-compacts older tool outputs in long ReAct loops without paying for an extra LLM call.
+ * Preserves any pruned large output on disk via ToolResultStore so the agent can still read it later.
  */
-export function microcompactMessages(messages: CoreMessage[]): CoreMessage[] {
+export function microcompactMessages(
+  messages: CoreMessage[],
+  offload?: (toolCallId: string, toolName: string, content: string) => string
+): CoreMessage[] {
   if (messages.length <= MICROCOMPACT_TRIGGER_MESSAGES) {
     return messages;
   }
@@ -63,10 +68,22 @@ export function microcompactMessages(messages: CoreMessage[]): CoreMessage[] {
     return {
       ...msg,
       content: msg.content.map((part) => {
-        if (part.type === "tool-result" && typeof part.result === "string" && part.result.length > 400) {
+        if (part.type === "tool-result" && typeof part.result === "string" && part.result.length > 500) {
+          // If already offloaded, keep only the concise header/path line
+          if (part.result.startsWith("[Tool output too large (")) {
+            const firstTwoLines = part.result.split("\n").slice(0, 2).join("\n");
+            return {
+              ...part,
+              result: `${firstTwoLines}\n[Preview cleared from older turn to save context — full file remains on disk]`,
+            };
+          }
+          const kb = (Buffer.byteLength(part.result, "utf8") / 1024).toFixed(1);
+          const savedPath = offload?.(part.toolCallId, part.toolName, part.result);
           return {
             ...part,
-            result: `[Cleared older ${part.toolName} output (${part.result.length} chars) to preserve context]`,
+            result: savedPath
+              ? `[Cleared older ${part.toolName} output (${kb} KB) to save context — full output preserved at ${savedPath}]`
+              : `[Cleared older ${part.toolName} output (${kb} KB) to preserve context]`,
           };
         }
         return part;
@@ -175,6 +192,7 @@ function buildSystemPrompt(params: {
 
 export class ReactEngine {
   private readonly sessionReadFiles = new Map<string, Map<string, ReadFileRecord>>();
+  private sessionCompactor?: SessionCompactor;
 
   constructor(
     private readonly configStore: ConfigStore,
@@ -187,6 +205,10 @@ export class ReactEngine {
     private readonly skillsRegistry?: SkillsRegistry,
     private readonly mcpManager?: McpManager
   ) {}
+
+  setSessionCompactor(compactor: SessionCompactor): void {
+    this.sessionCompactor = compactor;
+  }
 
   private getSessionReadMap(sessionId: string): Map<string, ReadFileRecord> {
     let map = this.sessionReadFiles.get(sessionId);
@@ -233,6 +255,67 @@ export class ReactEngine {
     const effectiveUserText =
       params.userContent.trim() ||
       (attachments.length > 0 ? "Analiza los archivos adjuntos." : "");
+
+    // Handle explicit `/compact [optional focus]` slash command (Claude Code / OpenClaw style)
+    const compactCmdMatch = effectiveUserText.match(/^\/compact(?:\s+([\s\S]*))?$/i);
+    if (compactCmdMatch && this.sessionCompactor) {
+      const focus = compactCmdMatch[1]?.trim() || undefined;
+      const runId = crypto.randomUUID();
+      const effectiveModelId =
+        params.modelOverride?.trim() || session.modelOverride?.trim() || config.defaultModel;
+
+      params.emit({
+        type: "chat.started",
+        sessionId: params.sessionId,
+        runId,
+        agentName: "system-compactor",
+        model: effectiveModelId,
+      });
+
+      const { compaction, contextStatus } = await this.sessionCompactor.compactSession({
+        sessionId: params.sessionId,
+        modelId: effectiveModelId,
+        focus,
+        trigger: "manual",
+        force: true,
+        signal: params.signal,
+      });
+
+      params.emit({
+        type: "chat.compacted",
+        sessionId: params.sessionId,
+        compactionId: compaction.id,
+        tokensBefore: compaction.tokensBefore,
+        tokensAfter: compaction.tokensAfter,
+        compactedCount: compaction.compactedCount,
+        trigger: compaction.trigger,
+        transcriptPath: compaction.transcriptPath,
+      });
+
+      const replyContent = [
+        `✅ **Historial compactado por \`system-compactor\`** (${compaction.compactedCount} mensajes resumidos · ~${compaction.tokensBefore.toLocaleString()} → ~${compaction.tokensAfter.toLocaleString()} tokens · ${contextStatus.percentUsed}% de ${(contextStatus.contextWindow / 1000).toFixed(0)}k).`,
+        `📁 Transcripción original íntegra archivada en \`${compaction.transcriptPath}\`.`,
+        "",
+        compaction.summary,
+      ].join("\n");
+
+      const assistantMessage = this.database.appendMessage({
+        sessionId: params.sessionId,
+        role: "assistant",
+        content: replyContent,
+        agentName: "system-compactor",
+        model: compaction.modelUsed,
+      });
+
+      params.emit({
+        type: "chat.done",
+        sessionId: params.sessionId,
+        runId,
+        message: assistantMessage,
+      });
+
+      return assistantMessage;
+    }
 
     const { agent, cleanedMessage: agentCleaned } = this.resolveTargetAgent(
       effectiveUserText,
@@ -313,38 +396,144 @@ export class ReactEngine {
         ? `${cleanedMessage}\n\n${docSections.join("\n\n")}`
         : cleanedMessage;
 
-    const coreMessages: CoreMessage[] = history.slice(-24).map((m, idx, arr) => {
-      if (idx === arr.length - 1 && m.role === "user") {
-        if (imageParts.length > 0) {
-          return {
-            role: "user",
-            content: [{ type: "text", text: finalUserText }, ...imageParts],
-          };
+    // Auto-compact proactively if active context crossed the configured % of the active model's window
+    if (this.sessionCompactor && config.autoCompactEnabled) {
+      const ctxStatus = await this.sessionCompactor.getContextStatus(
+        params.sessionId,
+        effectiveModelId
+      );
+      if (
+        ctxStatus.percentUsed >= config.autoCompactThresholdPercent &&
+        ctxStatus.activeMessages >= config.keepRecentMessages + 4
+      ) {
+        try {
+          const { compaction } = await this.sessionCompactor.compactSession({
+            sessionId: params.sessionId,
+            modelId: effectiveModelId,
+            trigger: "auto",
+            signal: params.signal,
+          });
+          params.emit({
+            type: "chat.compacted",
+            sessionId: params.sessionId,
+            compactionId: compaction.id,
+            tokensBefore: compaction.tokensBefore,
+            tokensAfter: compaction.tokensAfter,
+            compactedCount: compaction.compactedCount,
+            trigger: compaction.trigger,
+            transcriptPath: compaction.transcriptPath,
+          });
+        } catch {
+          // Non-fatal: proceed with current history if auto-compaction fails
         }
-        return { role: "user", content: finalUserText };
       }
-      return { role: m.role, content: m.content };
-    });
+    }
+
+    const buildCoreMessages = (): CoreMessage[] => {
+      if (this.sessionCompactor) {
+        const slice = this.sessionCompactor.getActiveHistorySlice(params.sessionId);
+        const built: CoreMessage[] = [];
+        if (slice.latestCompaction) {
+          built.push({
+            role: "system",
+            content: this.sessionCompactor.formatCompactionContextMessage(slice.latestCompaction),
+          });
+        }
+        const activeTail = slice.activeMessages.slice(-36);
+        for (let idx = 0; idx < activeTail.length; idx++) {
+          const m = activeTail[idx]!;
+          if (idx === activeTail.length - 1 && m.role === "user") {
+            if (imageParts.length > 0) {
+              built.push({
+                role: "user",
+                content: [{ type: "text", text: finalUserText }, ...imageParts],
+              });
+            } else {
+              built.push({ role: "user", content: finalUserText });
+            }
+          } else {
+            built.push({ role: m.role, content: m.content });
+          }
+        }
+        return built;
+      }
+
+      return history.slice(-24).map((m, idx, arr) => {
+        if (idx === arr.length - 1 && m.role === "user") {
+          if (imageParts.length > 0) {
+            return {
+              role: "user",
+              content: [{ type: "text", text: finalUserText }, ...imageParts],
+            };
+          }
+          return { role: "user", content: finalUserText };
+        }
+        return { role: m.role, content: m.content };
+      });
+    };
 
     const toolCallsLog: ToolCallRecord[] = [];
     const subagentsLog: SubagentActivity[] = [];
 
-    const result = await this.executeLoop({
-      sessionId: params.sessionId,
-      runId,
-      agent,
-      preloadedSkill,
-      modelId: effectiveModelId,
-      messages: coreMessages,
-      permissionMode,
-      desktopMode,
-      emit: params.emit,
-      signal: params.signal,
-      depth: 0,
-      maxTurns: MAX_MAIN_TURNS,
-      toolCallsLog,
-      subagentsLog,
-    });
+    let result: { text: string; usage: { inputTokens: number; outputTokens: number } };
+    try {
+      result = await this.executeLoop({
+        sessionId: params.sessionId,
+        runId,
+        agent,
+        preloadedSkill,
+        modelId: effectiveModelId,
+        messages: buildCoreMessages(),
+        permissionMode,
+        desktopMode,
+        emit: params.emit,
+        signal: params.signal,
+        depth: 0,
+        maxTurns: MAX_MAIN_TURNS,
+        toolCallsLog,
+        subagentsLog,
+      });
+    } catch (err) {
+      // Overflow auto-recovery: if the upstream model rejected due to context window overflow, compact & retry once
+      if (this.sessionCompactor && isContextOverflowError(err)) {
+        const { compaction } = await this.sessionCompactor.compactSession({
+          sessionId: params.sessionId,
+          modelId: effectiveModelId,
+          trigger: "overflow",
+          force: true,
+          signal: params.signal,
+        });
+        params.emit({
+          type: "chat.compacted",
+          sessionId: params.sessionId,
+          compactionId: compaction.id,
+          tokensBefore: compaction.tokensBefore,
+          tokensAfter: compaction.tokensAfter,
+          compactedCount: compaction.compactedCount,
+          trigger: compaction.trigger,
+          transcriptPath: compaction.transcriptPath,
+        });
+
+        result = await this.executeLoop({
+          sessionId: params.sessionId,
+          runId,
+          agent,
+          preloadedSkill,
+          modelId: effectiveModelId,
+          messages: buildCoreMessages(),
+          permissionMode,
+          desktopMode,
+          emit: params.emit,
+          signal: params.signal,
+          depth: 0,
+          maxTurns: MAX_MAIN_TURNS,
+          toolCallsLog,
+          subagentsLog,
+        });
+      } else {
+        throw err;
+      }
+    }
 
     const assistantMessage = this.database.appendMessage({
       sessionId: params.sessionId,
@@ -395,6 +584,7 @@ export class ReactEngine {
       tools: params.tools,
       instructions: params.instructions,
       isSystem: true,
+      kind: "system_worker",
     };
 
     const result = await this.executeLoop({
@@ -531,6 +721,7 @@ export class ReactEngine {
             childParams.instructions ??
             "You are a focused Aperture Science subagent. Accomplish the task and return a concise summary.",
           isSystem: false,
+          kind: "custom",
         };
 
         const childResult = await this.executeLoop({
@@ -587,7 +778,15 @@ export class ReactEngine {
         throw new Error("Execution aborted by user.");
       }
 
-      const compacted = microcompactMessages(messages);
+      const compacted = microcompactMessages(messages, (toolCallId, toolName, content) => {
+        const saved = this.toolResultStore.saveToDisk(
+          params.sessionId,
+          `pruned-${toolCallId}`,
+          content,
+          toolName
+        );
+        return saved.filePath;
+      });
       const stream = streamText({
         model: resolved.languageModel,
         system: systemPrompt,
@@ -691,10 +890,12 @@ export class ReactEngine {
           outcome = { output: `Unknown tool: ${tc.toolName}`, isError: true };
         }
 
+        const activeWindow = this.sessionCompactor?.getModelContextWindow(params.modelId);
         const safeOutput = this.toolResultStore.maybeOffload(
           params.sessionId,
           tc.toolCallId,
-          outcome.output
+          outcome.output,
+          { toolName: tc.toolName, contextWindow: activeWindow }
         );
         const durationMs = Date.now() - startedAt;
 

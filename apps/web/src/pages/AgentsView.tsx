@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Bot, Cpu, Plus, Save, Sparkles, Trash2 } from "lucide-react";
+import { Bot, Cpu, Lock, Plus, Save, Sparkles, Trash2 } from "lucide-react";
 import type {
   AgentDefinition,
   GladosConfig,
@@ -122,11 +122,84 @@ export function AgentsView({
   };
 
   const isEditingGlados = !creating && selected?.name === "glados";
+  const isEditingSystemWorker = !creating && selected?.kind === "system_worker";
+
+  const [systemModelDraft, setSystemModelDraft] = useState("");
+  const [savingSystemModel, setSavingSystemModel] = useState(false);
+
+  const coreAgents = useMemo(() => agents.filter((a) => a.kind === "core" || a.name === "glados"), [agents]);
+  const systemWorkers = useMemo(() => agents.filter((a) => a.kind === "system_worker"), [agents]);
+  const customAgents = useMemo(
+    () => agents.filter((a) => a.kind !== "core" && a.kind !== "system_worker" && a.name !== "glados"),
+    [agents]
+  );
+
+  const selectAgentCard = (agent: AgentDefinition) => {
+    loadIntoForm(agent);
+    setSystemModelDraft(agent.model ?? "");
+  };
+
+  const handleSaveSystemWorkerModel = async () => {
+    if (!selected || selected.kind !== "system_worker") return;
+    setSavingSystemModel(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      await api.setSystemAgentModel(selected.name, systemModelDraft.trim() || null);
+      await onRefreshAgents();
+      setFeedback(`Modelo del agente de sistema "${selected.displayName}" actualizado.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingSystemModel(false);
+    }
+  };
+
+  const renderAgentCard = (agent: AgentDefinition) => {
+    const active = !creating && selected?.name === agent.name;
+    const isWorker = agent.kind === "system_worker";
+    return (
+      <button
+        key={agent.name}
+        type="button"
+        onClick={() => selectAgentCard(agent)}
+        className={`w-full text-left p-3 rounded-xl border transition cursor-pointer ${
+          active
+            ? "bg-[#1a2232] border-[#ff8c1a]/60 text-white"
+            : "bg-[#121620] border-[#252e40] text-slate-300 hover:border-slate-500"
+        }`}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            {isWorker ? (
+              <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            ) : (
+              <Bot
+                className={`w-4 h-4 shrink-0 ${
+                  agent.isSystem ? "text-[#ff8c1a]" : "text-[#00c8ff]"
+                }`}
+              />
+            )}
+            <span className="text-xs font-semibold truncate">
+              {agent.isSystem ? agent.displayName : `@${agent.name}`}
+            </span>
+          </div>
+          <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#0b0d11] text-slate-400 shrink-0">
+            {isWorker ? "SISTEMA" : `${agent.tools.length} tools`}
+          </span>
+        </div>
+        <p className="text-[11px] text-slate-400 mt-1 line-clamp-2">{agent.description}</p>
+        <div className="text-[10px] font-mono text-cyan-300/80 mt-1.5 truncate">
+          {agent.model ? agent.model : `Hereda (${config.defaultModel})`}
+        </div>
+      </button>
+    );
+  };
 
   return (
     <div className="flex h-full min-h-0">
       {/* Left Agent Fleet List */}
-      <aside className="w-72 shrink-0 border-r border-[#252e40] bg-[#0e121a] flex flex-col">
+      <aside className="w-76 shrink-0 border-r border-[#252e40] bg-[#0e121a] flex flex-col">
         <div className="p-3 border-b border-[#252e40]">
           <button
             type="button"
@@ -138,42 +211,29 @@ export function AgentsView({
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
-          {agents.map((agent) => {
-            const active = !creating && selected?.name === agent.name;
-            return (
-              <button
-                key={agent.name}
-                type="button"
-                onClick={() => loadIntoForm(agent)}
-                className={`w-full text-left p-3 rounded-xl border transition cursor-pointer ${
-                  active
-                    ? "bg-[#1a2232] border-[#ff8c1a]/60 text-white"
-                    : "bg-[#121620] border-[#252e40] text-slate-300 hover:border-slate-500"
-                }`}
-              >
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <Bot
-                      className={`w-4 h-4 ${
-                        agent.isSystem ? "text-[#ff8c1a]" : "text-[#00c8ff]"
-                      }`}
-                    />
-                    <span className="text-xs font-semibold">
-                      {agent.isSystem ? agent.displayName : `@${agent.name}`}
-                    </span>
-                  </div>
-                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#0b0d11] text-slate-400">
-                    {agent.tools.length} tools
-                  </span>
-                </div>
-                <p className="text-[11px] text-slate-400 mt-1 line-clamp-2">{agent.description}</p>
-                <div className="text-[10px] font-mono text-cyan-300/80 mt-1.5 truncate">
-                  {agent.model ? agent.model : `Hereda (${config.defaultModel})`}
-                </div>
-              </button>
-            );
-          })}
+        <div className="flex-1 overflow-y-auto p-2 space-y-3">
+          <div className="space-y-1.5">
+            <div className="px-2 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+              Núcleo Principal
+            </div>
+            {coreAgents.map(renderAgentCard)}
+          </div>
+
+          {systemWorkers.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="px-2 text-[10px] font-semibold uppercase tracking-wider text-amber-400/80">
+                Agentes de Sistema (Internos)
+              </div>
+              {systemWorkers.map(renderAgentCard)}
+            </div>
+          )}
+
+          <div className="space-y-1.5">
+            <div className="px-2 text-[10px] font-semibold uppercase tracking-wider text-cyan-400/80">
+              Agentes Personalizados ({customAgents.length})
+            </div>
+            {customAgents.map(renderAgentCard)}
+          </div>
         </div>
       </aside>
 
@@ -212,6 +272,93 @@ export function AgentsView({
             <div className="p-5 rounded-xl bg-[#0e121a] border border-[#252e40]">
               <div className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-2">
                 Vista previa de SOUL.md
+              </div>
+              <pre className="text-xs text-slate-300 whitespace-pre-wrap font-mono leading-relaxed">
+                {selected.instructions}
+              </pre>
+            </div>
+          </div>
+        ) : isEditingSystemWorker && selected ? (
+          <div className="max-w-3xl space-y-5">
+            <div className="p-6 rounded-2xl bg-[#11151e] border border-amber-500/40 space-y-4">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-amber-950/50 border border-amber-500/50 flex items-center justify-center">
+                    <Lock className="w-4 h-4 text-amber-300" />
+                  </div>
+                  <div>
+                    <h2 className="text-lg font-semibold text-white">{selected.displayName}</h2>
+                    <p className="text-xs text-slate-400">{selected.description}</p>
+                  </div>
+                </div>
+                <span className="text-[10px] font-mono px-2 py-1 rounded-full bg-amber-950/60 border border-amber-600/50 text-amber-300 shrink-0">
+                  AGENTE DE SISTEMA · PROTEGIDO
+                </span>
+              </div>
+
+              {error && (
+                <div className="p-2.5 rounded-lg bg-red-950/50 border border-red-700/60 text-red-200 text-xs">
+                  {error}
+                </div>
+              )}
+              {feedback && (
+                <div className="p-2.5 rounded-lg bg-emerald-950/50 border border-emerald-700/60 text-emerald-200 text-xs">
+                  {feedback}
+                </div>
+              )}
+
+              <div className="space-y-2 pt-1">
+                <label className="block text-xs font-medium text-slate-300">
+                  Modelo asignado a este agente interno (déjalo vacío para heredar modelo rápido/principal)
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    list="system-model-suggestions"
+                    value={systemModelDraft}
+                    onChange={(e) => setSystemModelDraft(e.target.value)}
+                    placeholder={`Hereda (${config.fastModel || config.defaultModel})`}
+                    className="flex-1 px-3 py-2 rounded-lg bg-[#151a25] border border-[#252e40] text-xs font-mono text-white focus:outline-none focus:border-[#00c8ff]"
+                  />
+                  <datalist id="system-model-suggestions">
+                    {modelSuggestions.map((m) => (
+                      <option key={m} value={m} />
+                    ))}
+                  </datalist>
+                  <button
+                    type="button"
+                    disabled={savingSystemModel}
+                    onClick={() => void handleSaveSystemWorkerModel()}
+                    className="px-4 py-2 rounded-lg bg-[#ff8c1a] hover:bg-[#ff9c38] text-[#0b0d11] text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    Guardar modelo
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                <span className="text-[11px] text-slate-500 mr-1">Herramientas autorizadas:</span>
+                {selected.tools.length === 0 ? (
+                  <span className="text-[11px] font-mono text-slate-400">
+                    Ninguna (solo generación de resumen puro)
+                  </span>
+                ) : (
+                  selected.tools.map((t) => (
+                    <span
+                      key={t}
+                      className="text-[10px] font-mono px-2 py-0.5 rounded bg-[#0b0d11] border border-[#252e40] text-cyan-200"
+                    >
+                      {t}
+                    </span>
+                  ))
+                )}
+              </div>
+            </div>
+
+            <div className="p-5 rounded-xl bg-[#0e121a] border border-[#252e40]">
+              <div className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-2">
+                Directrices internas (solo lectura)
               </div>
               <pre className="text-xs text-slate-300 whitespace-pre-wrap font-mono leading-relaxed">
                 {selected.instructions}

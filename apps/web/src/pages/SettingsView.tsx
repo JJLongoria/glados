@@ -72,6 +72,11 @@ export function SettingsView({
   const [vaultPath, setVaultPath] = useState(config.vaultPath);
   const [workspacePath, setWorkspacePath] = useState(config.workspacePath);
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(config.permissionMode);
+  const [autoCompactEnabled, setAutoCompactEnabled] = useState(config.autoCompactEnabled ?? true);
+  const [autoCompactThresholdPercent, setAutoCompactThresholdPercent] = useState(
+    config.autoCompactThresholdPercent ?? 80
+  );
+  const [keepRecentMessages, setKeepRecentMessages] = useState(config.keepRecentMessages ?? 8);
   const [savingGeneral, setSavingGeneral] = useState(false);
   const [generalMsg, setGeneralMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [reindexing, setReindexing] = useState(false);
@@ -101,7 +106,17 @@ export function SettingsView({
     setVaultPath(config.vaultPath);
     setWorkspacePath(config.workspacePath);
     setPermissionMode(config.permissionMode);
-  }, [config.vaultPath, config.workspacePath, config.permissionMode]);
+    setAutoCompactEnabled(config.autoCompactEnabled ?? true);
+    setAutoCompactThresholdPercent(config.autoCompactThresholdPercent ?? 80);
+    setKeepRecentMessages(config.keepRecentMessages ?? 8);
+  }, [
+    config.vaultPath,
+    config.workspacePath,
+    config.permissionMode,
+    config.autoCompactEnabled,
+    config.autoCompactThresholdPercent,
+    config.keepRecentMessages,
+  ]);
 
   useEffect(() => {
     void api
@@ -137,6 +152,9 @@ export function SettingsView({
         vaultPath: vaultPath.trim(),
         workspacePath: workspacePath.trim(),
         permissionMode,
+        autoCompactEnabled,
+        autoCompactThresholdPercent,
+        keepRecentMessages,
       });
       await onRefreshConfig();
       setGeneralMsg({ ok: true, text: "Ajustes generales guardados correctamente." });
@@ -435,6 +453,61 @@ export function SettingsView({
                       Ejecuta herramientas sin preguntar en la consola local. Las rutinas Cron siguen aisladas salvo que lo actives por rutina.
                     </p>
                   </button>
+                </div>
+
+                <div className="pt-3 border-t border-[#252e40] space-y-3">
+                  <label className="flex items-center justify-between gap-3 cursor-pointer">
+                    <div>
+                      <div className="text-xs font-semibold text-white">
+                        Auto-compactación inteligente de contexto (system-compactor)
+                      </div>
+                      <div className="text-[11px] text-slate-400">
+                        Compacta automáticamente cuando la sesión supera el % de la ventana real del modelo activo, archivando siempre la transcripción íntegra en disco.
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={autoCompactEnabled}
+                      onChange={(e) => setAutoCompactEnabled(e.target.checked)}
+                      className="accent-[#00c8ff] w-4 h-4"
+                    />
+                  </label>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <div className="flex justify-between text-[11px] text-slate-300 mb-1">
+                        <span>Umbral de auto-compactación</span>
+                        <span className="font-mono text-cyan-300">
+                          {autoCompactThresholdPercent}% de ventana
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={50}
+                        max={92}
+                        step={2}
+                        disabled={!autoCompactEnabled}
+                        value={autoCompactThresholdPercent}
+                        onChange={(e) => setAutoCompactThresholdPercent(Number(e.target.value))}
+                        className="w-full accent-[#00c8ff] disabled:opacity-40"
+                      />
+                    </div>
+                    <div>
+                      <div className="flex justify-between text-[11px] text-slate-300 mb-1">
+                        <span>Mensajes recientes intactos</span>
+                        <span className="font-mono text-[#ff8c1a]">{keepRecentMessages} msgs</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={2}
+                        max={20}
+                        step={2}
+                        value={keepRecentMessages}
+                        onChange={(e) => setKeepRecentMessages(Number(e.target.value))}
+                        className="w-full accent-[#ff8c1a]"
+                      />
+                    </div>
+                  </div>
                 </div>
 
                 <div className="flex items-center justify-between pt-2">

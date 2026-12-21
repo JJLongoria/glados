@@ -14,6 +14,8 @@ export interface GladosPaths {
   agentsDir: string;
   skillsDir: string;
   toolResultsDir: string;
+  transcriptsDir: string;
+  modelsCatalogFile: string;
 }
 
 export function resolveGladosPaths(customHomeDir?: string): GladosPaths {
@@ -32,6 +34,8 @@ export function resolveGladosPaths(customHomeDir?: string): GladosPaths {
     agentsDir: path.join(homeDir, "agents"),
     skillsDir: path.join(homeDir, "skills"),
     toolResultsDir: path.join(homeDir, "tool-results"),
+    transcriptsDir: path.join(homeDir, "transcripts"),
+    modelsCatalogFile: path.join(homeDir, "models-catalog.json"),
   };
 }
 
@@ -45,6 +49,7 @@ export function ensureGladosDirs(paths: GladosPaths, vaultPath?: string): void {
     paths.agentsDir,
     paths.skillsDir,
     paths.toolResultsDir,
+    paths.transcriptsDir,
   ];
   for (const dir of dirs) {
     fs.mkdirSync(dir, { recursive: true });

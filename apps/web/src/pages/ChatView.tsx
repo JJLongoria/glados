@@ -7,12 +7,14 @@ import {
   ChevronDown,
   ChevronRight,
   Cpu,
+  FileArchive,
   FileText,
   GitBranch,
   Image as ImageIcon,
   Loader2,
   Mic,
   MicOff,
+  Minimize2,
   Monitor,
   Paperclip,
   Plus,
@@ -38,6 +40,8 @@ import type {
   PermissionMode,
   PublicProviderStatus,
   ServerWsMessage,
+  SessionCompaction,
+  SessionContextStatus,
   SubagentActivity,
   ToolCallRecord,
 } from "@glados/shared";
@@ -170,6 +174,17 @@ export function ChatView({
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [compactions, setCompactions] = useState<SessionCompaction[]>([]);
+  const [contextStatus, setContextStatus] = useState<SessionContextStatus | null>(null);
+  const [compacting, setCompacting] = useState(false);
+  const [compactDialogOpen, setCompactDialogOpen] = useState(false);
+  const [compactFocus, setCompactFocus] = useState("");
+  const [expandedCompactions, setExpandedCompactions] = useState<Record<string, boolean>>({});
+  const [transcriptModal, setTranscriptModal] = useState<{
+    filePath: string;
+    totalLines: number;
+    content: string;
+  } | null>(null);
   const [input, setInput] = useState("");
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
   const [uploadingAttachment, setUploadingAttachment] = useState(false);
@@ -271,15 +286,33 @@ export function ChatView({
     }
   }, [externalNewSessionNonce]);
 
+  const refreshContext = async (sessionId: string, model?: string) => {
+    try {
+      const res = await api.getSessionContext(sessionId, model || undefined);
+      setContextStatus(res.status);
+      setCompactions(res.compactions);
+    } catch {
+      // ignore transient errors
+    }
+  };
+
   useEffect(() => {
     if (!activeSessionId) return;
     void api.getSessionMessages(activeSessionId).then((res) => {
       setMessages(res.messages);
-      setModelOverride(res.session.modelOverride ?? "");
+      setCompactions(res.compactions ?? []);
+      const nextModel = res.session.modelOverride ?? "";
+      setModelOverride(nextModel);
       setSelectedAgent(res.session.agentName || "glados");
       setStreamError(null);
+      void refreshContext(activeSessionId, nextModel || config.defaultModel);
     });
-  }, [activeSessionId]);
+  }, [activeSessionId, config.defaultModel]);
+
+  useEffect(() => {
+    if (!activeSessionId) return;
+    void refreshContext(activeSessionId, modelOverride || config.defaultModel);
+  }, [activeSessionId, modelOverride, config.defaultModel]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -305,6 +338,13 @@ export function ChatView({
         msg.type === "cron.notification" ||
         msg.type === "voice.prefs_updated"
       ) {
+        return;
+      }
+
+      if (msg.type === "chat.compacted") {
+        if (msg.sessionId === activeSessionId) {
+          void refreshContext(activeSessionId, modelOverride || config.defaultModel);
+        }
         return;
       }
 
@@ -393,6 +433,9 @@ export function ChatView({
             voice.speak(msg.message.content);
           }
           void api.listSessions().then((r) => setSessions(r.sessions));
+          if (activeSessionId) {
+            void refreshContext(activeSessionId, modelOverride || config.defaultModel);
+          }
           break;
 
         case "chat.error":
@@ -435,6 +478,53 @@ export function ChatView({
     await api.updateConfig({ defaultModel: modelOverride });
     await onRefreshConfig();
   };
+
+  const handleManualCompact = async () => {
+    if (!activeSessionId || compacting || isStreaming) return;
+    setCompacting(true);
+    setStreamError(null);
+    try {
+      const res = await api.compactSession(activeSessionId, {
+        focus: compactFocus.trim() || undefined,
+        modelOverride: modelOverride || undefined,
+      });
+      setContextStatus(res.status);
+      setCompactions(res.compactions);
+      setExpandedCompactions((prev) => ({ ...prev, [res.compaction.id]: true }));
+      setCompactFocus("");
+      setCompactDialogOpen(false);
+    } catch (err) {
+      setStreamError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCompacting(false);
+    }
+  };
+
+  const handleOpenTranscript = async (transcriptPath: string) => {
+    if (!activeSessionId) return;
+    try {
+      const res = await api.readSessionTranscript(activeSessionId, transcriptPath, 1, 450);
+      setTranscriptModal(res);
+    } catch (err) {
+      setStreamError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const formatTokenCompact = (n: number): string => {
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+    if (n >= 1000) return `${(n / 1000).toFixed(n >= 100_000 ? 0 : 1)}k`;
+    return String(n);
+  };
+
+  const compactionsByCutoff = useMemo(() => {
+    const map = new Map<string, SessionCompaction[]>();
+    for (const c of compactions) {
+      const arr = map.get(c.cutoffMessageId) ?? [];
+      arr.push(c);
+      map.set(c.cutoffMessageId, arr);
+    }
+    return map;
+  }, [compactions]);
 
   const handleDeleteSession = async (id: string) => {
     await api.deleteSession(id);
@@ -623,6 +713,99 @@ export function ChatView({
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
+            {/* Live Context Window Meter + Compact Trigger */}
+            {contextStatus && (
+              <div className="relative flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={compacting || isStreaming}
+                  onClick={() => setCompactDialogOpen((v) => !v)}
+                  className="px-2.5 py-1 rounded-lg bg-[#151a25] hover:bg-[#1b2232] border border-[#252e40] hover:border-[#00c8ff]/60 flex items-center gap-2 text-[11px] cursor-pointer disabled:opacity-50"
+                  title={`Contexto activo de ${contextStatus.modelId} (fuente: ${contextStatus.specSource}) · Haz clic para compactar o escribe /compact`}
+                >
+                  <Minimize2
+                    className={`w-3.5 h-3.5 ${
+                      compacting
+                        ? "animate-spin text-[#ff8c1a]"
+                        : contextStatus.percentUsed >= 80
+                          ? "text-red-400"
+                          : contextStatus.percentUsed >= 60
+                            ? "text-amber-400"
+                            : "text-[#00c8ff]"
+                    }`}
+                  />
+                  <div className="flex flex-col items-start leading-none gap-1">
+                    <span className="font-mono text-slate-200">
+                      ~{formatTokenCompact(contextStatus.estimatedTokens)} /{" "}
+                      {formatTokenCompact(contextStatus.contextWindow)}{" "}
+                      <span className="text-slate-400">({contextStatus.percentUsed}%)</span>
+                    </span>
+                    <div className="w-24 h-1 rounded-full bg-[#0b0d11] overflow-hidden">
+                      <div
+                        className={`h-full transition-all ${
+                          contextStatus.percentUsed >= 80
+                            ? "bg-red-500"
+                            : contextStatus.percentUsed >= 60
+                              ? "bg-amber-400"
+                              : "bg-emerald-400"
+                        }`}
+                        style={{ width: `${Math.max(2, Math.min(100, contextStatus.percentUsed))}%` }}
+                      />
+                    </div>
+                  </div>
+                </button>
+
+                {compactDialogOpen && (
+                  <div className="absolute right-0 top-11 z-40 w-80 p-3.5 rounded-xl bg-[#11151e] border border-[#2a354b] shadow-2xl space-y-2.5 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-white flex items-center gap-1.5">
+                        <Minimize2 className="w-3.5 h-3.5 text-[#00c8ff]" />
+                        Compactar contexto
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setCompactDialogOpen(false)}
+                        className="text-slate-400 hover:text-white cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <p className="text-[11px] text-slate-400">
+                      El agente <code className="text-cyan-300">system-compactor</code> resumirá los mensajes antiguos y archivará la transcripción completa en disco para que nunca se pierda ningún detalle.
+                    </p>
+                    <input
+                      type="text"
+                      value={compactFocus}
+                      onChange={(e) => setCompactFocus(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void handleManualCompact();
+                        }
+                      }}
+                      placeholder="Enfoque opcional (ej. decisiones de API)…"
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-[#090b10] border border-[#252e40] text-xs text-white focus:outline-none focus:border-[#00c8ff]"
+                    />
+                    <div className="flex items-center justify-between text-[10px] text-slate-500">
+                      <span>
+                        Activos: {contextStatus.activeMessages}/{contextStatus.totalMessages} msgs
+                      </span>
+                      <span>Fuente: {contextStatus.specSource}</span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={compacting || contextStatus.activeMessages < 2}
+                      onClick={() => void handleManualCompact()}
+                      className="w-full py-1.5 rounded-lg bg-[#ff8c1a] hover:bg-[#ff9c38] text-[#0b0d11] font-semibold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40"
+                    >
+                      {compacting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      {compacting ? "Compactando…" : "Compactar ahora"}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Desktop Control Mode (Skydive/Freefall v1) */}
             <div className="flex items-center gap-1.5 text-xs">
               <Monitor
@@ -662,7 +845,6 @@ export function ChatView({
                 onClick={() => {
                   if (voice.speaking) {
                     voice.stopSpeaking();
-    sentFromHereRef.current = true;
                   } else {
                     voice.setVoiceOutputEnabled((v) => !v);
                   }
@@ -895,61 +1077,128 @@ export function ChatView({
             </div>
           )}
 
-          {messages.map((msg) => (
-            <div
-              key={msg.id}
-              className={`flex ${msg.role === "user" ? "justify-end" : "justify-start"}`}
-            >
-              <div
-                className={`max-w-3xl rounded-2xl px-4 py-3 text-sm ${
-                  msg.role === "user"
-                    ? "bg-[#1c2436] border border-[#2e3b54] text-slate-100"
-                    : "bg-[#11151e] border border-[#252e40] text-slate-200 w-full"
-                }`}
-              >
-                {msg.role === "assistant" && (
-                  <div className="flex items-center justify-between text-[11px] text-slate-400 mb-2 pb-1.5 border-b border-[#1d2433]">
-                    <span className="font-semibold text-[#ff8c1a] uppercase tracking-wider">
-                      {msg.agentName ?? "GLaDOS"}
-                    </span>
-                    <div className="flex items-center gap-2">
-                      {msg.model && <span className="font-mono text-slate-500">{msg.model}</span>}
-                      {voice.ttsSupported && (
-                        <button
-                          type="button"
-                          onClick={() => voice.speak(msg.content, true)}
-                          className="text-slate-400 hover:text-[#00c8ff] cursor-pointer"
-                          title="Leer esta respuesta en voz alta"
-                        >
-                          <Volume2 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
+          {messages.map((msg) => {
+            const attachedCompactions = compactionsByCutoff.get(msg.id) ?? [];
+            return (
+              <div key={msg.id} className="space-y-4">
+                <div
+                  className={`flex ${msg.role === "user" ? "justify-end" : "justify-start"}`}
+                >
+                  <div
+                    className={`max-w-3xl rounded-2xl px-4 py-3 text-sm ${
+                      msg.role === "user"
+                        ? "bg-[#1c2436] border border-[#2e3b54] text-slate-100"
+                        : "bg-[#11151e] border border-[#252e40] text-slate-200 w-full"
+                    }`}
+                  >
+                    {msg.role === "assistant" && (
+                      <div className="flex items-center justify-between text-[11px] text-slate-400 mb-2 pb-1.5 border-b border-[#1d2433]">
+                        <span className="font-semibold text-[#ff8c1a] uppercase tracking-wider">
+                          {msg.agentName ?? "GLaDOS"}
+                        </span>
+                        <div className="flex items-center gap-2">
+                          {msg.model && <span className="font-mono text-slate-500">{msg.model}</span>}
+                          {voice.ttsSupported && (
+                            <button
+                              type="button"
+                              onClick={() => voice.speak(msg.content, true)}
+                              className="text-slate-400 hover:text-[#00c8ff] cursor-pointer"
+                              title="Leer esta respuesta en voz alta"
+                            >
+                              <Volume2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {msg.subagents && msg.subagents.length > 0 && (
+                      <div className="space-y-1.5 mb-3">
+                        {msg.subagents.map((sub) => (
+                          <SubagentBadge key={sub.subagentId} sub={sub} />
+                        ))}
+                      </div>
+                    )}
+
+                    {msg.toolCalls && msg.toolCalls.length > 0 && (
+                      <div className="space-y-1.5 mb-3">
+                        {msg.toolCalls.map((tc) => (
+                          <ToolCallCard key={tc.toolCallId} item={tc} />
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="glados-md">
+                      <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content}</ReactMarkdown>
                     </div>
                   </div>
-                )}
-
-                {msg.subagents && msg.subagents.length > 0 && (
-                  <div className="space-y-1.5 mb-3">
-                    {msg.subagents.map((sub) => (
-                      <SubagentBadge key={sub.subagentId} sub={sub} />
-                    ))}
-                  </div>
-                )}
-
-                {msg.toolCalls && msg.toolCalls.length > 0 && (
-                  <div className="space-y-1.5 mb-3">
-                    {msg.toolCalls.map((tc) => (
-                      <ToolCallCard key={tc.toolCallId} item={tc} />
-                    ))}
-                  </div>
-                )}
-
-                <div className="glados-md">
-                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content}</ReactMarkdown>
                 </div>
+
+                {attachedCompactions.map((comp) => {
+                  const isOpen = Boolean(expandedCompactions[comp.id]);
+                  return (
+                    <div
+                      key={comp.id}
+                      className="rounded-xl border border-cyan-700/50 bg-[#0d1420] overflow-hidden text-xs"
+                    >
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedCompactions((prev) => ({ ...prev, [comp.id]: !prev[comp.id] }))
+                        }
+                        className="w-full px-3.5 py-2 flex items-center justify-between gap-3 hover:bg-[#131d2e] cursor-pointer"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          {isOpen ? (
+                            <ChevronDown className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                          ) : (
+                            <ChevronRight className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                          )}
+                          <Minimize2 className="w-3.5 h-3.5 text-[#00c8ff] shrink-0" />
+                          <span className="font-semibold text-cyan-200 truncate">
+                            Historial compactado ({comp.compactedCount} msgs ·{" "}
+                            {comp.trigger === "auto"
+                              ? "automático"
+                              : comp.trigger === "overflow"
+                                ? "overflow"
+                                : "manual"}
+                            )
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0 font-mono text-[11px] text-slate-400">
+                          <span>
+                            ~{formatTokenCompact(comp.tokensBefore)} → ~
+                            {formatTokenCompact(comp.tokensAfter)}
+                          </span>
+                        </div>
+                      </button>
+
+                      {isOpen && (
+                        <div className="px-4 py-3 border-t border-[#1e2c42] space-y-2.5 bg-[#0a0f18]">
+                          <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400">
+                            <span className="font-mono truncate">
+                              Agente: {comp.modelUsed}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => void handleOpenTranscript(comp.transcriptPath)}
+                              className="px-2.5 py-1 rounded-md bg-[#152033] hover:bg-[#1c2b44] border border-cyan-600/50 text-cyan-200 flex items-center gap-1.5 cursor-pointer shrink-0"
+                            >
+                              <FileArchive className="w-3.5 h-3.5" />
+                              Ver transcripción original
+                            </button>
+                          </div>
+                          <div className="glados-md text-xs text-slate-200">
+                            <ReactMarkdown remarkPlugins={[remarkGfm]}>{comp.summary}</ReactMarkdown>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
-            </div>
-          ))}
+            );
+          })}
 
           {isStreaming && (
             <div className="flex justify-start">
@@ -999,6 +1248,41 @@ export function ChatView({
 
           <div ref={bottomRef} />
         </div>
+
+        {/* Archived Transcript Modal */}
+        {transcriptModal && (
+          <div
+            className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-6"
+            onClick={() => setTranscriptModal(null)}
+          >
+            <div
+              className="w-full max-w-4xl max-h-[82vh] rounded-2xl bg-[#0e121a] border border-[#2a354b] shadow-2xl flex flex-col overflow-hidden"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="px-4 py-3 border-b border-[#252e40] flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-sm font-semibold text-white flex items-center gap-2">
+                    <FileArchive className="w-4 h-4 text-[#00c8ff]" />
+                    Transcripción completa archivada
+                  </div>
+                  <div className="text-[11px] font-mono text-slate-400 truncate">
+                    {transcriptModal.filePath} ({transcriptModal.totalLines} líneas)
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setTranscriptModal(null)}
+                  className="p-1.5 rounded-lg bg-[#171c28] text-slate-300 hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <pre className="flex-1 overflow-auto p-4 text-[11px] font-mono text-slate-300 whitespace-pre-wrap leading-relaxed">
+                {transcriptModal.content}
+              </pre>
+            </div>
+          </div>
+        )}
 
         {/* Input Composer (supports drag-and-drop & Ctrl+V image/PDF attachments) */}
         <div

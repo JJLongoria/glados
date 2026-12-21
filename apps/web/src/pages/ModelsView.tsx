@@ -14,6 +14,7 @@ import type {
   CliStatus,
   GladosConfig,
   LocalModelDiscovery,
+  ModelCatalogStatus,
   PublicProviderStatus,
 } from "@glados/shared";
 import { api } from "../api.js";
@@ -42,15 +43,31 @@ export function ModelsView({ config, providers, onRefreshConfig }: ModelsViewPro
   const [testModelId, setTestModelId] = useState(config.defaultModel);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [catalogStatus, setCatalogStatus] = useState<ModelCatalogStatus | null>(null);
+  const [refreshingCatalog, setRefreshingCatalog] = useState(false);
 
   const runDiscovery = async () => {
     setDiscovering(true);
     try {
-      const res = await api.discoverLocalModels();
+      const [res, catRes] = await Promise.all([
+        api.discoverLocalModels(),
+        api.getModelCatalog().catch(() => null),
+      ]);
       setLocalDiscovery(res.local);
       setCliStatuses(res.clis ?? []);
+      if (catRes) setCatalogStatus(catRes.status);
     } finally {
       setDiscovering(false);
+    }
+  };
+
+  const handleRefreshCatalog = async () => {
+    setRefreshingCatalog(true);
+    try {
+      const res = await api.refreshModelCatalog();
+      setCatalogStatus(res.status);
+    } finally {
+      setRefreshingCatalog(false);
     }
   };
 
@@ -158,7 +175,28 @@ export function ModelsView({ config, providers, onRefreshConfig }: ModelsViewPro
             </div>
           </div>
 
-          <div className="flex justify-end pt-1">
+          <div className="flex items-center justify-between gap-3 pt-1">
+            <div className="text-[11px] text-slate-400 flex items-center gap-2">
+              {catalogStatus && (
+                <>
+                  <span>
+                    Catálogo de ventanas:{" "}
+                    <strong className="text-slate-200">{catalogStatus.count}</strong> modelos (
+                    <span className="font-mono text-cyan-300">{catalogStatus.source}</span>)
+                  </span>
+                  <button
+                    type="button"
+                    disabled={refreshingCatalog}
+                    onClick={() => void handleRefreshCatalog()}
+                    className="px-2 py-0.5 rounded bg-[#171c28] hover:bg-[#1f283a] border border-[#252e40] text-slate-300 flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                    title="Descargar las últimas ventanas de contexto y precios desde models.dev"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${refreshingCatalog ? "animate-spin" : ""}`} />
+                    Actualizar models.dev
+                  </button>
+                </>
+              )}
+            </div>
             <button
               type="button"
               disabled={savingGlobal}

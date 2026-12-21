@@ -5,13 +5,30 @@ import path from "node:path";
 import type {
   ChatMessage,
   ChatSession,
+  CompactionTrigger,
   CronJob,
   CronRun,
   CronScheduleType,
   GlobalSearchChatHit,
+  SessionCompaction,
   SubagentActivity,
   ToolCallRecord,
 } from "@glados/shared";
+
+interface CompactionRow {
+  id: string;
+  session_id: string;
+  cutoff_message_id: string;
+  summary: string;
+  focus: string | null;
+  transcript_path: string;
+  tokens_before: number;
+  tokens_after: number;
+  compacted_count: number;
+  trigger: CompactionTrigger;
+  model_used: string;
+  created_at: string;
+}
 
 interface CronJobRow {
   id: string;
@@ -181,6 +198,24 @@ export class GladosDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_cron_runs_job_started
         ON cron_runs(job_id, started_at DESC);
+
+      CREATE TABLE IF NOT EXISTS session_compactions (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        cutoff_message_id TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        focus TEXT,
+        transcript_path TEXT NOT NULL,
+        tokens_before INTEGER NOT NULL,
+        tokens_after INTEGER NOT NULL,
+        compacted_count INTEGER NOT NULL,
+        trigger TEXT NOT NULL,
+        model_used TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_session_compactions_session_created
+        ON session_compactions(session_id, created_at DESC);
     `);
   }
 
@@ -779,6 +814,85 @@ export class GladosDatabase {
           .prepare(`SELECT * FROM cron_runs ORDER BY started_at DESC LIMIT ?`)
           .all(limit) as unknown as CronRunRow[]);
     return rows.map((r) => this.mapCronRunRow(r));
+  }
+
+  // ==========================================================================
+  // Session Compactions (Phase 11 — Non-destructive context checkpoints)
+  // ==========================================================================
+
+  private mapCompactionRow(row: CompactionRow): SessionCompaction {
+    return {
+      id: row.id,
+      sessionId: row.session_id,
+      cutoffMessageId: row.cutoff_message_id,
+      summary: row.summary,
+      focus: row.focus,
+      transcriptPath: row.transcript_path,
+      tokensBefore: Number(row.tokens_before),
+      tokensAfter: Number(row.tokens_after),
+      compactedCount: Number(row.compacted_count),
+      trigger: row.trigger,
+      modelUsed: row.model_used,
+      createdAt: row.created_at,
+    };
+  }
+
+  recordCompaction(input: {
+    sessionId: string;
+    cutoffMessageId: string;
+    summary: string;
+    focus?: string | null;
+    transcriptPath: string;
+    tokensBefore: number;
+    tokensAfter: number;
+    compactedCount: number;
+    trigger: CompactionTrigger;
+    modelUsed: string;
+  }): SessionCompaction {
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO session_compactions (
+          id, session_id, cutoff_message_id, summary, focus, transcript_path,
+          tokens_before, tokens_after, compacted_count, trigger, model_used, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.sessionId,
+        input.cutoffMessageId,
+        input.summary,
+        input.focus ?? null,
+        input.transcriptPath,
+        input.tokensBefore,
+        input.tokensAfter,
+        input.compactedCount,
+        input.trigger,
+        input.modelUsed,
+        now
+      );
+
+    const row = this.db
+      .prepare(`SELECT * FROM session_compactions WHERE id = ?`)
+      .get(id) as unknown as CompactionRow;
+    return this.mapCompactionRow(row);
+  }
+
+  getLatestCompaction(sessionId: string): SessionCompaction | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM session_compactions WHERE session_id = ? ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(sessionId) as unknown as CompactionRow | undefined;
+    return row ? this.mapCompactionRow(row) : null;
+  }
+
+  listCompactions(sessionId: string): SessionCompaction[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM session_compactions WHERE session_id = ? ORDER BY created_at ASC`)
+      .all(sessionId) as unknown as CompactionRow[];
+    return rows.map((r) => this.mapCompactionRow(r));
   }
 }
 

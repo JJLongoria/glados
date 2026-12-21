@@ -11,12 +11,14 @@ import { ConfigStore } from "./config/store.js";
 import { GladosDatabase } from "./db/database.js";
 import { VaultService } from "./memory/vault.js";
 import { ModelResolver } from "./models/resolver.js";
+import { ModelCatalogService } from "./models/catalog.js";
 import { AgentRegistry } from "./agents/loader.js";
 import { SkillsRegistry } from "./skills/loader.js";
 import { McpManager } from "./mcp/manager.js";
 import { HitlGate } from "./engine/hitl.js";
 import { ToolResultStore } from "./engine/tool-result-store.js";
 import { ToolCatalog } from "./tools/catalog.js";
+import { SessionCompactor } from "./engine/compactor.js";
 import { ReactEngine } from "./engine/react-loop.js";
 import { LocalWhisperStt } from "./voice/stt.js";
 import { NeuralTtsService } from "./voice/tts.js";
@@ -51,6 +53,8 @@ export function startGladosDaemon(options?: {
   vault.startWatching();
 
   const modelResolver = new ModelResolver(configStore, secrets, oauthManager);
+  const modelCatalog = new ModelCatalogService(paths.modelsCatalogFile);
+  modelCatalog.syncInBackground();
   const agentRegistry = new AgentRegistry(paths.agentsDir, vault, configStore);
   const skillsRegistry = new SkillsRegistry(paths.skillsDir, () => configStore.get().workspacePath);
   const mcpManager = new McpManager(paths.mcpConfigFile);
@@ -60,6 +64,13 @@ export function startGladosDaemon(options?: {
   const toolCatalog = new ToolCatalog(vault, agentRegistry, hitlGate, skillsRegistry, mcpManager);
   const stt = new LocalWhisperStt(paths.homeDir);
   const tts = new NeuralTtsService();
+  const sessionCompactor = new SessionCompactor(
+    paths.transcriptsDir,
+    configStore,
+    database,
+    modelCatalog,
+    agentRegistry
+  );
   const reactEngine = new ReactEngine(
     configStore,
     database,
@@ -71,6 +82,9 @@ export function startGladosDaemon(options?: {
     skillsRegistry,
     mcpManager
   );
+  sessionCompactor.setReactEngine(reactEngine);
+  reactEngine.setSessionCompactor(sessionCompactor);
+  toolCatalog.setSessionCompactor(sessionCompactor);
 
   // Locate compiled web SPA (works in both src/ and dist/ execution)
   const webDistCandidates = [
@@ -132,6 +146,7 @@ export function startGladosDaemon(options?: {
 
   const memoryConsolidator = new MemoryConsolidator(paths.homeDir, database, vault, {
     reactEngine,
+    agentRegistry,
   });
   memoryConsolidator.setCronScheduler(cronScheduler);
   toolCatalog.setMemoryConsolidator(memoryConsolidator);
@@ -145,6 +160,7 @@ export function startGladosDaemon(options?: {
     database,
     vault,
     modelResolver,
+    modelCatalog,
     agentRegistry,
     skillsRegistry,
     skillsDir: paths.skillsDir,
@@ -153,6 +169,7 @@ export function startGladosDaemon(options?: {
     cronScheduler,
     channelManager,
     memoryConsolidator,
+    sessionCompactor,
     windowsIntegration,
     toolCatalog,
     hitlGate,

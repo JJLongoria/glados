@@ -22,7 +22,9 @@ import type { OAuthManager } from "../auth/oauth-manager.js";
 import type { GladosDatabase } from "../db/database.js";
 import type { VaultService } from "../memory/vault.js";
 import type { ModelResolver } from "../models/resolver.js";
+import type { ModelCatalogService } from "../models/catalog.js";
 import { detectInstalledClis } from "../models/cli-language-model.js";
+import type { SessionCompactor } from "../engine/compactor.js";
 import type { AgentRegistry } from "../agents/loader.js";
 import type { SkillsRegistry } from "../skills/loader.js";
 import { searchSkillsSh } from "../skills/skills-sh.js";
@@ -45,6 +47,7 @@ export interface AppDependencies {
   database: GladosDatabase;
   vault: VaultService;
   modelResolver: ModelResolver;
+  modelCatalog?: ModelCatalogService;
   agentRegistry: AgentRegistry;
   skillsRegistry?: SkillsRegistry;
   skillsDir?: string;
@@ -53,6 +56,7 @@ export interface AppDependencies {
   cronScheduler?: CronScheduler;
   channelManager?: ChannelManager;
   memoryConsolidator?: MemoryConsolidator;
+  sessionCompactor?: SessionCompactor;
   windowsIntegration?: WindowsIntegrationService;
   toolCatalog: ToolCatalog;
   hitlGate: HitlGate;
@@ -82,6 +86,18 @@ const ConfigPatchSchema = z.object({
   vaultPath: z.string().min(1).optional(),
   workspacePath: z.string().min(1).optional(),
   permissionMode: PermissionModeSchema.optional(),
+  autoCompactEnabled: z.boolean().optional(),
+  autoCompactThresholdPercent: z.number().min(40).max(95).optional(),
+  keepRecentMessages: z.number().int().min(2).max(30).optional(),
+});
+
+const SystemAgentModelPatchSchema = z.object({
+  model: z.string().nullable(),
+});
+
+const CompactSessionBodySchema = z.object({
+  focus: z.string().max(1000).optional(),
+  modelOverride: z.string().optional(),
 });
 
 const ProviderUpsertSchema = z.object({
@@ -313,6 +329,26 @@ export function createHonoApp(deps: AppDependencies): Hono {
     return c.json(result, result.ok ? 200 : 400);
   });
 
+  app.get("/api/models/catalog", (c) => {
+    if (!deps.modelCatalog) {
+      return c.json({
+        status: { count: 0, updatedAt: null, source: "builtin", lastError: null },
+        spec: null,
+      });
+    }
+    const modelParam = c.req.query("model");
+    return c.json({
+      status: deps.modelCatalog.getStatus(),
+      spec: modelParam ? deps.modelCatalog.getSpec(modelParam) : null,
+    });
+  });
+
+  app.post("/api/models/catalog/refresh", async (c) => {
+    if (!deps.modelCatalog) return c.json({ error: "Model catalog not initialized" }, 503);
+    const status = await deps.modelCatalog.syncFromModelsDev(true);
+    return c.json({ status });
+  });
+
   // --------------------------------------------------------------------------
   // Subscription OAuth Flows (OpenAI ChatGPT Codex & GitHub Copilot)
   // --------------------------------------------------------------------------
@@ -360,7 +396,7 @@ export function createHonoApp(deps: AppDependencies): Hono {
   });
 
   app.post("/api/agents", async (c) => {
-    const parsed = AgentDefinitionSchema.omit({ isSystem: true, filePath: true }).parse(
+    const parsed = AgentDefinitionSchema.omit({ isSystem: true, filePath: true, kind: true }).parse(
       await c.req.json()
     );
     const saved = deps.agentRegistry.save(parsed);
@@ -370,12 +406,19 @@ export function createHonoApp(deps: AppDependencies): Hono {
   app.put("/api/agents/:name", async (c) => {
     const name = c.req.param("name");
     const body = (await c.req.json()) as Record<string, unknown>;
-    const parsed = AgentDefinitionSchema.omit({ isSystem: true, filePath: true }).parse({
+    const parsed = AgentDefinitionSchema.omit({ isSystem: true, filePath: true, kind: true }).parse({
       ...body,
       name,
     });
     const saved = deps.agentRegistry.save(parsed);
     return c.json({ agent: saved });
+  });
+
+  app.patch("/api/agents/system/:name/model", async (c) => {
+    const name = c.req.param("name");
+    const body = SystemAgentModelPatchSchema.parse(await c.req.json());
+    const agent = deps.agentRegistry.setSystemAgentModel(name, body.model);
+    return c.json({ agent });
   });
 
   app.delete("/api/agents/:name", (c) => {
@@ -419,7 +462,73 @@ export function createHonoApp(deps: AppDependencies): Hono {
     const id = c.req.param("id");
     const session = deps.database.getSession(id);
     if (!session) return c.json({ error: "Session not found" }, 404);
-    return c.json({ session, messages: deps.database.getMessages(id) });
+    return c.json({
+      session,
+      messages: deps.database.getMessages(id),
+      compactions: deps.database.listCompactions(id),
+    });
+  });
+
+  app.get("/api/sessions/:id/context", async (c) => {
+    const id = c.req.param("id");
+    const session = deps.database.getSession(id);
+    if (!session) return c.json({ error: "Session not found" }, 404);
+    if (!deps.sessionCompactor) {
+      return c.json({ error: "Session compactor not initialized" }, 503);
+    }
+    const modelOverride = c.req.query("model") || undefined;
+    const status = await deps.sessionCompactor.getContextStatus(id, modelOverride);
+    const compactions = deps.database.listCompactions(id);
+    return c.json({ status, compactions });
+  });
+
+  app.post("/api/sessions/:id/compact", async (c) => {
+    const id = c.req.param("id");
+    const session = deps.database.getSession(id);
+    if (!session) return c.json({ error: "Session not found" }, 404);
+    if (!deps.sessionCompactor) {
+      return c.json({ error: "Session compactor not initialized" }, 503);
+    }
+    const body = CompactSessionBodySchema.parse(await c.req.json().catch(() => ({})));
+    const result = await deps.sessionCompactor.compactSession({
+      sessionId: id,
+      modelId: body.modelOverride,
+      focus: body.focus,
+      trigger: "manual",
+      force: true,
+    });
+    deps.broadcastWs?.({
+      type: "chat.compacted",
+      sessionId: id,
+      compactionId: result.compaction.id,
+      tokensBefore: result.compaction.tokensBefore,
+      tokensAfter: result.compaction.tokensAfter,
+      compactedCount: result.compaction.compactedCount,
+      trigger: result.compaction.trigger,
+      transcriptPath: result.compaction.transcriptPath,
+    });
+    return c.json({
+      compaction: result.compaction,
+      status: result.contextStatus,
+      compactions: deps.database.listCompactions(id),
+    });
+  });
+
+  app.get("/api/sessions/:id/transcript", (c) => {
+    const id = c.req.param("id");
+    if (!deps.sessionCompactor) {
+      return c.json({ error: "Session compactor not initialized" }, 503);
+    }
+    const transcriptPath = c.req.query("path") || undefined;
+    const offset = Number(c.req.query("offset") ?? 1) || 1;
+    const limit = Number(c.req.query("limit") ?? 400) || 400;
+    const res = deps.sessionCompactor.readTranscript({
+      sessionId: id,
+      transcriptPath,
+      offset,
+      limit,
+    });
+    return c.json(res);
   });
 
   // --------------------------------------------------------------------------

@@ -38,6 +38,9 @@ import { ChannelManager } from "../channels/manager.js";
 import { splitTextChunks } from "../channels/types.js";
 import { normalizeWhatsAppJid } from "../channels/whatsapp.js";
 import { MemoryConsolidator } from "../memory/consolidator.js";
+import { ModelCatalogService, parseModelsDevPayload } from "../models/catalog.js";
+import { SessionCompactor, isContextOverflowError } from "../engine/compactor.js";
+import { ToolResultStore, stripAnsiCodes } from "../engine/tool-result-store.js";
 import {
   buildApertureIcoBuffer,
   WindowsIntegrationService,
@@ -1347,6 +1350,183 @@ await server.connect(transport);
     expect(sameRes.matched).toBe(true);
     expect(sameRes.bestDistance).toBeLessThan(diffRes.bestDistance);
     expect(diffRes.matched).toBe(false);
+  });
+
+  it("resolves dynamic model context windows, protects system workers, and runs lossless compaction + transcript recall", async () => {
+    const paths = resolveGladosPaths(tmpDir);
+    const secrets = new SecretsStore(paths.secretsFile);
+    const oauthManager = new OAuthManager(secrets);
+    const configStore = new ConfigStore(paths, secrets, oauthManager);
+    db = new GladosDatabase(paths.dbFile);
+    vault = new VaultService(configStore.get().vaultPath, db);
+    const registry = new AgentRegistry(paths.agentsDir, vault, configStore);
+
+    // 1. ModelCatalogService & models.dev parser
+    const parsedDev = parseModelsDevPayload({
+      anthropic: {
+        models: {
+          "claude-sonnet-4-6": {
+            id: "claude-sonnet-4-6",
+            name: "Claude Sonnet 4.6",
+            tool_call: true,
+            reasoning: true,
+            modalities: { input: ["text", "image"] },
+            limit: { context: 1_000_000, output: 64_000 },
+            cost: { input: 3, output: 15 },
+          },
+        },
+      },
+    });
+    expect(parsedDev).toHaveLength(1);
+    expect(parsedDev[0]?.contextWindow).toBe(1_000_000);
+
+    const catalogSvc = new ModelCatalogService(paths.modelsCatalogFile);
+    expect(catalogSvc.getSpec("google/gemini-2.5-pro").contextWindow).toBe(1_048_576);
+    expect(catalogSvc.getSpec("claude-cli/sonnet").contextWindow).toBeGreaterThanOrEqual(200_000);
+    expect(catalogSvc.getSpec("openai/gpt-4.1").contextWindow).toBeGreaterThanOrEqual(1_000_000);
+
+    // 2. Internal System Worker agents are protected and allow model assignment
+    const workers = registry.listSystemWorkers();
+    expect(workers.map((w) => w.name)).toContain("system-compactor");
+    expect(workers.map((w) => w.name)).toContain("system-memory-consolidator");
+    expect(() => registry.delete("system-compactor")).toThrow();
+    expect(() =>
+      registry.save({
+        name: "system-compactor",
+        displayName: "Hack",
+        description: "Hack",
+        tools: [],
+        instructions: "Hack",
+      })
+    ).toThrow();
+
+    const updatedWorker = registry.setSystemAgentModel("system-compactor", "google/gemini-2.5-flash");
+    expect(updatedWorker.model).toBe("google/gemini-2.5-flash");
+
+    // 3. SessionCompactor: archives lossless transcript to disk, shrinks active tokens, and supports recall tools
+    const session = db.createSession({ title: "Diseño API Aperture", modelOverride: "google/gemini-2.5-flash" });
+    for (let i = 1; i <= 10; i++) {
+      db.appendMessage({
+        sessionId: session.id,
+        role: i % 2 === 1 ? "user" : "assistant",
+        content:
+          i === 3
+            ? "Decisión crítica: el código secreto del reactor es APERTURE-9942-DELTA y el puerto interno es 8443."
+            : `Mensaje de prueba número ${i} con contexto detallado sobre la arquitectura del sistema ${"x".repeat(220)}`,
+      });
+    }
+
+    const compactor = new SessionCompactor(
+      paths.transcriptsDir,
+      configStore,
+      db,
+      catalogSvc,
+      registry,
+      {
+        customSummarizer: async ({ userPrompt }) => {
+          expect(userPrompt).toContain("APERTURE-9942-DELTA");
+          return "## Objetivo y Contexto\nDiseño API Aperture.\n\n## Decisiones y Preferencias\nPuerto interno 8443.";
+        },
+      }
+    );
+
+    const beforeStatus = await compactor.getContextStatus(session.id);
+    expect(beforeStatus.totalMessages).toBe(10);
+    expect(beforeStatus.activeMessages).toBe(10);
+    expect(beforeStatus.contextWindow).toBe(1_048_576);
+
+    const { compaction, contextStatus } = await compactor.compactSession({
+      sessionId: session.id,
+      focus: "conserva decisiones de puertos",
+      trigger: "manual",
+      keepRecentMessages: 4,
+      force: true,
+    });
+
+    expect(compaction.compactedCount).toBe(6);
+    expect(fs.existsSync(compaction.transcriptPath)).toBe(true);
+    expect(contextStatus.totalMessages).toBe(10); // Lossless in SQLite!
+    expect(contextStatus.activeMessages).toBe(4); // Only recent tail active!
+    expect(contextStatus.estimatedTokens).toBeLessThan(beforeStatus.estimatedTokens);
+    expect(isContextOverflowError(new Error("maximum context length exceeded"))).toBe(true);
+
+    // 4. Transcript recall tools via ToolCatalog recover exact archived detail
+    const hitl = new HitlGate();
+    const toolCatalog = new ToolCatalog(vault, registry, hitl);
+    toolCatalog.setSessionCompactor(compactor);
+
+    const ctx: ToolExecutionContext = {
+      sessionId: session.id,
+      runId: "run-compact-test",
+      workspaceRoot: tmpDir,
+      permissionMode: "deny",
+      desktopMode: "off",
+      readFiles: new Map(),
+      depth: 0,
+      emit: () => {},
+      runChildAgent: async () => "ok",
+    };
+
+    const searchRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("session_search_transcript")!,
+      { query: "APERTURE-9942-DELTA" },
+      ctx
+    );
+    expect(searchRes.isError).toBe(false);
+    expect(searchRes.output).toContain("APERTURE-9942-DELTA");
+
+    const readRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("session_read_transcript")!,
+      { offset: 1, limit: 40 },
+      ctx
+    );
+    expect(readRes.isError).toBe(false);
+    expect(readRes.output).toContain("Diseño API Aperture");
+
+    // 5. Verify REST endpoints (/api/models/catalog, /api/sessions/:id/context, /api/sessions/:id/transcript)
+    const modelResolver = new ModelResolver(configStore, secrets, oauthManager);
+    const app = createHonoApp({
+      configStore,
+      secrets,
+      oauthManager,
+      database: db,
+      vault,
+      modelResolver,
+      modelCatalog: catalogSvc,
+      agentRegistry: registry,
+      sessionCompactor: compactor,
+      toolCatalog,
+      hitlGate: hitl,
+    });
+
+    const catRes = await app.request("/api/models/catalog?model=google/gemini-2.5-pro");
+    expect(catRes.status).toBe(200);
+    const catJson = (await catRes.json()) as { spec: { contextWindow: number } };
+    expect(catJson.spec.contextWindow).toBe(1_048_576);
+
+    const ctxRes = await app.request(`/api/sessions/${session.id}/context`);
+    expect(ctxRes.status).toBe(200);
+    const ctxJson = (await ctxRes.json()) as { status: { activeMessages: number }; compactions: unknown[] };
+    expect(ctxJson.status.activeMessages).toBe(4);
+    expect(ctxJson.compactions).toHaveLength(1);
+
+    const trRes = await app.request(`/api/sessions/${session.id}/transcript`);
+    expect(trRes.status).toBe(200);
+    const trJson = (await trRes.json()) as { content: string };
+    expect(trJson.content).toContain("APERTURE-9942-DELTA");
+
+    // 6. ToolResultStore v2: ANSI stripping, adaptive window budget, Head+Tail preview & JSON extension
+    expect(stripAnsiCodes("\u001b[31mERROR\u001b[0m: boom")).toBe("ERROR: boom");
+    const store = new ToolResultStore(paths.toolResultsDir, 24_000);
+    const hugeLog = `START_HEADER\n${"middle log line\n".repeat(700)}FINAL_CRITICAL_ERROR_LINE`;
+    const offloaded = store.maybeOffload(session.id, "call-1", hugeLog, {
+      toolName: "shell_exec",
+      contextWindow: 16_384, // small local model -> adaptive 8000 char budget
+    });
+    expect(offloaded).toContain("KB");
+    expect(offloaded).toContain("START_HEADER");
+    expect(offloaded).toContain("FINAL_CRITICAL_ERROR_LINE");
+    expect(offloaded).toContain("saved to ");
   });
 });
 

@@ -5,6 +5,7 @@ import type { GladosDatabase } from "../db/database.js";
 import type { VaultService } from "./vault.js";
 import type { ReactEngine } from "../engine/react-loop.js";
 import type { CronScheduler } from "../cron/scheduler.js";
+import type { AgentRegistry } from "../agents/loader.js";
 
 const NIGHTLY_JOB_NAME = "Consolidación nocturna de memoria";
 const DEFAULT_NIGHTLY_CRON = "30 23 * * *";
@@ -68,6 +69,7 @@ export class MemoryConsolidator {
     private readonly vault: VaultService,
     private readonly options?: {
       reactEngine?: ReactEngine;
+      agentRegistry?: AgentRegistry;
       customRunner?: ConsolidationRunner;
     }
   ) {
@@ -225,17 +227,20 @@ export class MemoryConsolidator {
         return `### Sesión: ${c.title} (actualizada ${c.updatedAt})\n${lines.join("\n")}`;
       });
 
-      const instructions = [
-        "Eres el módulo de Consolidación de Memoria (Cerebro Vivo) de GLaDOS.",
-        "Tu objetivo es revisar las conversaciones recientes del usuario y destilar SOLO conocimiento duradero, útil y verificable en el Vault Obsidian.",
-        "Reglas estrictas:",
-        "1. Ignora charlas triviales, saludos, pruebas puntuales sin valor a futuro o errores transitorios.",
-        "2. Organiza las notas en carpetas claras (por ejemplo `Knowledge/`, `Proyectos/`, `Personas/`, `Empresa/`, `Lessons/`, `Flujos/`). Reutiliza carpetas y notas existentes antes de crear duplicados (`vault_search`, `vault_read`).",
-        "3. Actualiza `USER.md` si aparecieron preferencias personales, datos clave o hábitos nuevos del usuario (preservando el contenido previo).",
-        "4. Conecta siempre ideas relacionadas usando `[[wikilinks]]` y frontmatter YAML con `tags:` para enriquecer el grafo neuronal.",
-        "5. Añade una línea breve de cierre en la Daily Note con `vault_append_daily` solo si consolidaste algo relevante.",
-        "6. Al terminar, responde en español con un resumen breve (3-6 viñetas) indicando qué notas se crearon o actualizaron.",
-      ].join("\n");
+      const systemAgent = this.options?.agentRegistry?.get("system-memory-consolidator");
+      const instructions =
+        systemAgent?.instructions ??
+        [
+          "Eres el módulo de Consolidación de Memoria (Cerebro Vivo) de GLaDOS.",
+          "Tu objetivo es revisar las conversaciones recientes del usuario y destilar SOLO conocimiento duradero, útil y verificable en el Vault Obsidian.",
+          "Reglas estrictas:",
+          "1. Ignora charlas triviales, saludos, pruebas puntuales sin valor a futuro o errores transitorios.",
+          "2. Organiza las notas en carpetas claras (por ejemplo `Knowledge/`, `Proyectos/`, `Personas/`, `Empresa/`, `Lessons/`, `Flujos/`). Reutiliza carpetas y notas existentes antes de crear duplicados (`vault_search`, `vault_read`).",
+          "3. Actualiza `USER.md` si aparecieron preferencias personales, datos clave o hábitos nuevos del usuario (preservando el contenido previo).",
+          "4. Conecta siempre ideas relacionadas usando `[[wikilinks]]` y frontmatter YAML con `tags:` para enriquecer el grafo neuronal.",
+          "5. Añade una línea breve de cierre en la Daily Note con `vault_append_daily` solo si consolidaste algo relevante.",
+          "6. Al terminar, responde en español con un resumen breve (3-6 viñetas) indicando qué notas se crearon o actualizaron.",
+        ].join("\n");
 
       const userPrompt = [
         `Carpetas actuales del Vault: ${existingFolders.length > 0 ? existingFolders.join(", ") : "(solo raíz)"}`,
@@ -253,16 +258,16 @@ export class MemoryConsolidator {
         summary = await this.options.customRunner({
           instructions,
           userPrompt,
-          modelOverride: options?.modelOverride,
+          modelOverride: options?.modelOverride ?? systemAgent?.model,
         });
       } else if (this.options?.reactEngine) {
         const res = await this.options.reactEngine.runIsolatedTask({
-          name: "memory-consolidator",
+          name: systemAgent?.name ?? "system-memory-consolidator",
           instructions,
           userPrompt,
-          tools: VAULT_CONSOLIDATION_TOOLS,
-          modelOverride: options?.modelOverride,
-          temperature: 0.2,
+          tools: systemAgent?.tools.length ? systemAgent.tools : VAULT_CONSOLIDATION_TOOLS,
+          modelOverride: options?.modelOverride ?? systemAgent?.model,
+          temperature: systemAgent?.temperature ?? 0.2,
           maxTurns: 10,
         });
         summary = res.text || "Consolidación completada.";

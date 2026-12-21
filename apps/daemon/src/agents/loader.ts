@@ -36,6 +36,8 @@ export const ALL_GLADOS_TOOLS = [
   "cron_delete",
   "channel_list",
   "channel_send",
+  "session_read_transcript",
+  "session_search_transcript",
   "desktop_list_windows",
   "desktop_ui_tree",
   "desktop_click_element",
@@ -55,9 +57,37 @@ export const ALL_GLADOS_TOOLS = [
   "delegate_to_agent",
 ] as const;
 
+const SYSTEM_COMPACTOR_INSTRUCTIONS = [
+  "Eres `system-compactor`, el Agente de Sistema interno de GLaDOS encargado de compactar historiales largos sin pérdida de información crítica.",
+  "Tu objetivo es condensar una conversación en un checkpoint técnico y accionable que permita a GLaDOS continuar exactamente donde lo dejó.",
+  "Reglas estrictas:",
+  "1. Usa SIEMPRE secciones estructuradas en español: `## Objetivo y Contexto`, `## Decisiones y Preferencias`, `## Archivos, Rutas y Cambios`, `## Estado Actual y Errores Resueltos`, `## Tareas Pendientes`.",
+  "2. Conserva nombres exactos de archivos, símbolos, comandos, IDs, URLs, parámetros, resultados verificados y decisiones del usuario.",
+  "3. Si ya existe un resumen previo de compactación, intégralo sin perder información aún vigente.",
+  "4. Elimina saludos, repeticiones, salidas verbosas de terminal ya resueltas y ruido conversacional.",
+  "5. Sé denso, fiel y veraz: nunca inventes hechos que no aparezcan en la conversación.",
+].join("\n");
+
+const SYSTEM_MEMORY_CONSOLIDATOR_INSTRUCTIONS = [
+  "Eres `system-memory-consolidator`, el Agente de Sistema interno del Cerebro Vivo de GLaDOS.",
+  "Tu objetivo es revisar las conversaciones recientes del usuario y destilar SOLO conocimiento duradero, útil y verificable en el Vault Obsidian.",
+  "Reglas estrictas:",
+  "1. Ignora charlas triviales, saludos, pruebas puntuales sin valor a futuro o errores transitorios.",
+  "2. Organiza las notas en carpetas claras (`Knowledge/`, `Proyectos/`, `Personas/`, `Empresa/`, `Lessons/`, `Flujos/`). Reutiliza carpetas y notas existentes antes de crear duplicados (`vault_search`, `vault_read`).",
+  "3. Actualiza `USER.md` si aparecieron preferencias personales, datos clave o hábitos nuevos del usuario (preservando el contenido previo).",
+  "4. Conecta siempre ideas relacionadas usando `[[wikilinks]]` y frontmatter YAML con `tags:` para enriquecer el grafo neuronal.",
+  "5. Añade una línea breve de cierre en la Daily Note con `vault_append_daily` solo si consolidaste algo relevante.",
+  "6. Al terminar, responde en español con un resumen breve (3-6 viñetas) indicando qué notas se crearon o actualizaron.",
+].join("\n");
+
+export const SYSTEM_WORKER_NAMES = new Set([
+  "system-compactor",
+  "system-memory-consolidator",
+]);
+
 /**
  * Loads and manages persistent system agents defined as Markdown + YAML frontmatter
- * files in `~/.glados/agents/*.md`, plus the primary GLaDOS agent backed by SOUL.md.
+ * files in `~/.glados/agents/*.md`, plus the primary GLaDOS core agent and internal system workers.
  */
 export class AgentRegistry {
   constructor(
@@ -78,8 +108,66 @@ export class AgentRegistry {
       tools: [...ALL_GLADOS_TOOLS],
       instructions: soul,
       isSystem: true,
+      kind: "core",
       filePath: path.join(this.vault.getRoot(), "SOUL.md"),
     };
+  }
+
+  listSystemWorkers(): AgentDefinition[] {
+    const cfg = this.configStore.get();
+    const fallbackModel = cfg.fastModel?.trim() || cfg.defaultModel;
+    const assigned = cfg.systemAgentModels ?? {};
+
+    return [
+      {
+        name: "system-compactor",
+        displayName: "System Compactor",
+        description:
+          "Agente de sistema interno encargado de compactar conversaciones largas preservando decisiones, archivos y estado sin pérdida.",
+        model: assigned["system-compactor"]?.trim() || fallbackModel,
+        temperature: 0.15,
+        tools: [],
+        instructions: SYSTEM_COMPACTOR_INSTRUCTIONS,
+        isSystem: true,
+        kind: "system_worker",
+      },
+      {
+        name: "system-memory-consolidator",
+        displayName: "System Memory Consolidator",
+        description:
+          "Agente de sistema interno (Cerebro Vivo) que destila conversaciones recientes en notas organizadas del Vault Obsidian con [[wikilinks]].",
+        model: assigned["system-memory-consolidator"]?.trim() || fallbackModel,
+        temperature: 0.2,
+        tools: [
+          "vault_list_folders",
+          "vault_create_folder",
+          "vault_search",
+          "vault_read",
+          "vault_write",
+          "vault_append_daily",
+          "vault_graph",
+        ],
+        instructions: SYSTEM_MEMORY_CONSOLIDATOR_INSTRUCTIONS,
+        isSystem: true,
+        kind: "system_worker",
+      },
+    ];
+  }
+
+  setSystemAgentModel(name: string, model: string | null): AgentDefinition {
+    const normalized = name.trim().toLowerCase();
+    if (!SYSTEM_WORKER_NAMES.has(normalized)) {
+      throw new Error(`"${name}" is not a configurable internal system agent.`);
+    }
+    const current = this.configStore.get().systemAgentModels ?? {};
+    const next = { ...current };
+    if (model && model.trim()) {
+      next[normalized] = model.trim();
+    } else {
+      delete next[normalized];
+    }
+    this.configStore.update({ systemAgentModels: next });
+    return this.get(normalized)!;
   }
 
   listCustomAgents(): AgentDefinition[] {
@@ -99,12 +187,14 @@ export class AgentRegistry {
   }
 
   listAll(): AgentDefinition[] {
-    return [this.getGladosAgent(), ...this.listCustomAgents()];
+    return [this.getGladosAgent(), ...this.listSystemWorkers(), ...this.listCustomAgents()];
   }
 
   get(name: string): AgentDefinition | undefined {
     const normalized = name.trim().toLowerCase();
     if (normalized === "glados") return this.getGladosAgent();
+    const sysWorker = this.listSystemWorkers().find((w) => w.name === normalized);
+    if (sysWorker) return sysWorker;
     const targetFile = path.join(this.agentsDir, `${normalized}.md`);
     if (fs.existsSync(targetFile)) {
       return this.parseAgentFile(targetFile);
@@ -112,13 +202,21 @@ export class AgentRegistry {
     return this.listCustomAgents().find((agent) => agent.name === normalized);
   }
 
-  save(input: Omit<AgentDefinition, "isSystem" | "filePath">): AgentDefinition {
-    if (input.name === "glados") {
+  save(input: Omit<AgentDefinition, "isSystem" | "filePath" | "kind">): AgentDefinition {
+    const normalized = input.name.trim().toLowerCase();
+    if (normalized === "glados") {
       throw new Error("Edit GLaDOS personality via SOUL.md in the Vault.");
+    }
+    if (SYSTEM_WORKER_NAMES.has(normalized)) {
+      throw new Error(
+        `Cannot overwrite internal system agent "${normalized}". You can only change its assigned model.`
+      );
     }
     const validated = AgentDefinitionSchema.parse({
       ...input,
+      name: normalized,
       isSystem: false,
+      kind: "custom",
     });
     fs.mkdirSync(this.agentsDir, { recursive: true });
     const filePath = path.join(this.agentsDir, `${validated.name}.md`);
@@ -144,8 +242,8 @@ export class AgentRegistry {
 
   delete(name: string): boolean {
     const normalized = name.trim().toLowerCase();
-    if (normalized === "glados") {
-      throw new Error("Cannot delete the primary GLaDOS core agent.");
+    if (normalized === "glados" || SYSTEM_WORKER_NAMES.has(normalized)) {
+      throw new Error(`Cannot delete internal system agent "${normalized}".`);
     }
     const filePath = path.join(this.agentsDir, `${normalized}.md`);
     if (!fs.existsSync(filePath)) return false;
@@ -175,6 +273,7 @@ export class AgentRegistry {
           : [],
         instructions: body || `Eres ${stem}, un agente especializado.`,
         isSystem: false,
+        kind: "custom",
         filePath,
       });
       return parsed;

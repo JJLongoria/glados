@@ -206,7 +206,7 @@ export function OverlayView({ config, sendWs, subscribeWs, wsConnected }: Overla
   // Subscribe to daemon WS events
   useEffect(() => {
     return subscribeWs((msg) => {
-      if (msg.type === "voice.prefs_updated") {
+      if (msg.type === "voice.prefs_updated" || msg.type === "chat.compacted") {
         return;
       }
 

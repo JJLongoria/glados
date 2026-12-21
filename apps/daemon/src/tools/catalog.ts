@@ -11,6 +11,7 @@ import type { McpManager } from "../mcp/manager.js";
 import type { CronScheduler } from "../cron/scheduler.js";
 import type { ChannelManager } from "../channels/manager.js";
 import type { MemoryConsolidator } from "../memory/consolidator.js";
+import type { SessionCompactor } from "../engine/compactor.js";
 import { searchSkillsSh } from "../skills/skills-sh.js";
 import {
   clickAt,
@@ -223,6 +224,7 @@ export class ToolCatalog {
   private cronScheduler?: CronScheduler;
   private channelManager?: ChannelManager;
   private memoryConsolidator?: MemoryConsolidator;
+  private sessionCompactor?: SessionCompactor;
 
   constructor(
     private readonly vault: VaultService,
@@ -244,6 +246,10 @@ export class ToolCatalog {
 
   setMemoryConsolidator(consolidator: MemoryConsolidator): void {
     this.memoryConsolidator = consolidator;
+  }
+
+  setSessionCompactor(compactor: SessionCompactor): void {
+    this.sessionCompactor = compactor;
   }
 
   private register<T>(def: GladosToolDefinition<T>): void {
@@ -1747,6 +1753,71 @@ export class ToolCatalog {
           null,
           2
         );
+      },
+    });
+
+    // ---- Session Transcript Recall (Lossless Compaction Archives) ----
+
+    this.register({
+      descriptor: {
+        name: "session_read_transcript",
+        description:
+          "Read lines from the archived full Markdown transcript of a compacted conversation so no exact detail is ever lost.",
+        category: "session",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        transcriptPath: z
+          .string()
+          .optional()
+          .describe("Path to the archived transcript file (defaults to the current session's latest archive)"),
+        offset: z.number().int().min(1).optional().describe("1-based start line (default 1)"),
+        limit: z.number().int().min(1).max(500).optional().describe("Max lines to return (default 180)"),
+      }),
+      execute: async (args, ctx) => {
+        if (!this.sessionCompactor) return "Session compactor is not configured.";
+        const res = this.sessionCompactor.readTranscript({
+          transcriptPath: args.transcriptPath,
+          sessionId: ctx.sessionId,
+          offset: args.offset,
+          limit: args.limit,
+        });
+        return `Transcript: ${path.basename(res.filePath)} (total ${res.totalLines} lines)\n${res.content}`;
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "session_search_transcript",
+        description:
+          "Search for a keyword or regex inside the archived full transcript of a compacted conversation to recover exact past quotes, code, or decisions.",
+        category: "session",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        query: z.string().min(1).describe("Keyword or regex to search inside the archived transcript"),
+        transcriptPath: z
+          .string()
+          .optional()
+          .describe("Optional transcript path (defaults to current session's latest archive)"),
+        maxMatches: z.number().int().min(1).max(100).optional().describe("Max matches (default 30)"),
+      }),
+      execute: async (args, ctx) => {
+        if (!this.sessionCompactor) return "Session compactor is not configured.";
+        const res = this.sessionCompactor.searchTranscript({
+          transcriptPath: args.transcriptPath,
+          sessionId: ctx.sessionId,
+          query: args.query,
+          maxMatches: args.maxMatches,
+        });
+        if (res.matches.length === 0) {
+          return `No matches for "${args.query}" in ${path.basename(res.filePath)}.`;
+        }
+        return `Matches in ${path.basename(res.filePath)} (${res.matches.length}):\n${res.matches.join("\n")}`;
       },
     });
   }
