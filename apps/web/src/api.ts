@@ -244,11 +244,35 @@ export const api = {
   warmupVoice: () =>
     requestJson<{ ok: boolean }>("/api/voice/warmup", { method: "POST" }),
 
+  setVoiceModel: (model: string) =>
+    requestJson<{
+      ok: boolean;
+      status: {
+        ready: boolean;
+        loading: boolean;
+        model: string;
+        cacheDir: string;
+        error: string | null;
+      };
+    }>("/api/voice/model", {
+      method: "POST",
+      body: JSON.stringify({ model }),
+    }),
+
   listNeuralVoices: () =>
     requestJson<{
       available: boolean;
       voices: Array<{ id: string; label: string; lang: string; gender: "female" | "male" }>;
     }>("/api/voice/tts/voices"),
+
+  getVoicePrefs: () =>
+    requestJson<{ prefs: Record<string, unknown> | null }>("/api/voice/prefs"),
+
+  saveVoicePrefsRemote: (prefs: Record<string, unknown>) =>
+    requestJson<{ ok: boolean; prefs: Record<string, unknown> }>("/api/voice/prefs", {
+      method: "PUT",
+      body: JSON.stringify({ prefs }),
+    }),
 
   synthesizeNeuralSpeech: async (
     payload: { text: string; voice?: string; rate?: number; pitch?: number },

@@ -159,6 +159,8 @@ export function startGladosDaemon(options?: {
     stt,
     tts,
     overlayManager,
+    homeDir: paths.homeDir,
+    broadcastWs: broadcast,
     webDistDir,
   });
 

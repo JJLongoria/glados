@@ -56,6 +56,9 @@ let daemonProcess = null;
 let isQuitting = false;
 let activeToggleShortcut = "Alt+Space";
 
+// Allow Web Audio wake chimes and Neural TTS playback in the HUD without requiring a prior click
+app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
+
 // Ensure single instance of the overlay companion
 if (process.platform === "win32") {
   app.setAppUserModelId("com.aperture.glados");

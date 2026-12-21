@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import {
   CheckCircle2,
   Database,
+  Ear,
   FolderOpen,
   Info,
   Layers,
@@ -18,14 +19,16 @@ import {
   Volume2,
   XCircle,
 } from "lucide-react";
-import type {
-  GladosConfig,
-  PermissionMode,
-  WindowsIntegrationStatus,
+import {
+  computeAcousticCalibration,
+  type GladosConfig,
+  type PermissionMode,
+  type WindowsIntegrationStatus,
 } from "@glados/shared";
 import { api } from "../api.js";
 import {
   DEFAULT_NEURAL_VOICES,
+  DEFAULT_VOICE_TIMINGS,
   loadVoicePrefs,
   saveVoicePrefs,
   speakTextWithSavedPrefs,
@@ -33,6 +36,10 @@ import {
   type TtsEngine,
   type VoicePrefs,
 } from "../hooks/useVoice.js";
+import {
+  playApertureWakeChime,
+  recordAcousticWakeSample,
+} from "../hooks/useWakeWord.js";
 
 type SettingsSection = "general" | "windows" | "voice" | "system";
 
@@ -85,6 +92,10 @@ export function SettingsView({
     error: string | null;
   } | null>(null);
   const [warmingWhisper, setWarmingWhisper] = useState(false);
+  const [switchingWhisper, setSwitchingWhisper] = useState(false);
+  const [whisperErr, setWhisperErr] = useState<string | null>(null);
+  const [recordingSample, setRecordingSample] = useState(false);
+  const [sampleStatus, setSampleStatus] = useState<string | null>(null);
 
   useEffect(() => {
     setVaultPath(config.vaultPath);
@@ -107,6 +118,10 @@ export function SettingsView({
       .getVoiceStatus()
       .then((res) => setWhisperStatus(res))
       .catch(() => {});
+
+    const onVoicePrefsSync = () => setVoicePrefs(loadVoicePrefs());
+    window.addEventListener("glados:voice-prefs-changed", onVoicePrefsSync);
+    return () => window.removeEventListener("glados:voice-prefs-changed", onVoicePrefsSync);
   }, []);
 
   const updateVoice = (patch: Partial<VoicePrefs>) => {
@@ -190,12 +205,60 @@ export function SettingsView({
 
   const handleWarmupWhisper = async () => {
     setWarmingWhisper(true);
+    setWhisperErr(null);
     try {
       await api.warmupVoice();
       const st = await api.getVoiceStatus();
       setWhisperStatus(st);
+    } catch (err) {
+      setWhisperErr(err instanceof Error ? err.message : String(err));
     } finally {
       setWarmingWhisper(false);
+    }
+  };
+
+  const handleSelectWhisperModel = async (modelId: string) => {
+    setSwitchingWhisper(true);
+    setWhisperErr(null);
+    try {
+      const res = await api.setVoiceModel(modelId);
+      setWhisperStatus(res.status);
+    } catch (err) {
+      setWhisperErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSwitchingWhisper(false);
+    }
+  };
+
+  const handleRecordAcousticSample = async () => {
+    if (recordingSample) return;
+    setRecordingSample(true);
+    setSampleStatus('Prepárate… di "Oye GLaDOS"');
+    try {
+      const tpl = await recordAcousticWakeSample({
+        label: `Muestra #${voicePrefs.acousticTemplates.length + 1}`,
+        micSensitivity: voicePrefs.micSensitivity,
+        onStatus: (m) => setSampleStatus(m),
+      });
+      const nextList = [...voicePrefs.acousticTemplates, tpl].slice(-5);
+      const calib = computeAcousticCalibration(nextList);
+      const nextThreshold =
+        nextList.length >= 2 ? calib.recommendedThreshold : voicePrefs.acousticThreshold;
+      updateVoice({
+        acousticTemplates: nextList,
+        acousticThreshold: nextThreshold,
+        wakeWordEnabled: true,
+      });
+      setSampleStatus(
+        nextList.length >= 2 && calib.avgSelfDistance !== null
+          ? `¡Muestra guardada! (${tpl.durationSec}s · ${nextList.length}/3). Auto-calibrado: dist media ${calib.avgSelfDistance.toFixed(2)} → umbral ${nextThreshold.toFixed(2)} (sincronizado con Overlay).`
+          : `¡Muestra guardada! (${tpl.durationSec}s, ${tpl.frames.length} frames MFCC). Graba al menos 2 muestras más para auto-calibrar.`
+      );
+      void playApertureWakeChime();
+    } catch (err) {
+      setSampleStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRecordingSample(false);
     }
   };
 
@@ -761,6 +824,258 @@ export function SettingsView({
                   />
                 </label>
 
+                <div className="p-3.5 rounded-xl bg-[#151a25] border border-[#252e40] space-y-2.5">
+                  <label className="flex items-center justify-between gap-3 cursor-pointer">
+                    <div className="flex items-center gap-2.5">
+                      <Ear className="w-4 h-4 text-[#00c8ff] shrink-0" />
+                      <div>
+                        <div className="text-xs font-semibold text-white">
+                          Palabra de activación en el Overlay (Wake Word)
+                        </div>
+                        <div className="text-[11px] text-slate-400">
+                          Escucha local ligera (Whisper + VAD): di{" "}
+                          <span className="font-mono text-slate-200">"Oye GLaDOS"</span> o{" "}
+                          <span className="font-mono text-slate-200">"Hey GLaDOS"</span> para despertar el HUD sin tocar el teclado
+                        </div>
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={voicePrefs.wakeWordEnabled}
+                      onChange={(e) => updateVoice({ wakeWordEnabled: e.target.checked })}
+                      className="accent-[#00c8ff] w-4 h-4"
+                    />
+                  </label>
+
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      Frases de activación personalizadas (separadas por coma)
+                    </label>
+                    <input
+                      type="text"
+                      value={voicePrefs.wakeWordPhrases}
+                      onChange={(e) => updateVoice({ wakeWordPhrases: e.target.value })}
+                      placeholder="hey glados, oye glados"
+                      className="w-full px-3 py-1.5 rounded-lg bg-[#0d111a] border border-[#252e40] text-xs font-mono text-white focus:outline-none focus:border-[#00c8ff]"
+                    />
+                    <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+                      <span className="text-[10px] text-slate-500">Presets rápidos:</span>
+                      {[
+                        { label: "Oye GLaDOS", value: "hey glados, oye glados" },
+                        { label: "Oye Gladys", value: "oye gladys, hey gladys, oye glados" },
+                        { label: "Oye Asistente", value: "oye asistente, hey asistente, oye glados" },
+                        { label: "Oye Jarvis", value: "oye jarvis, hey jarvis, oye glados" },
+                      ].map((preset) => (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          onClick={() => updateVoice({ wakeWordPhrases: preset.value })}
+                          className="text-[10px] px-2 py-0.5 rounded-md bg-[#111622] hover:bg-[#1a2232] border border-[#252e40] hover:border-[#00c8ff]/60 text-slate-300 cursor-pointer"
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Acoustic Voice Fingerprint Trainer (MFCC + DTW) */}
+                  <div className="pt-2 border-t border-[#252e40]/80 space-y-2.5">
+                    <div className="flex items-start justify-between gap-3">
+                      <div>
+                        <div className="text-[11px] font-semibold text-white flex items-center gap-1.5">
+                          <Mic className="w-3.5 h-3.5 text-[#ff8c1a]" />
+                          Huella acústica de tu voz (instantánea · ~15 ms)
+                        </div>
+                        <p className="text-[10px] text-slate-400 mt-0.5">
+                          Graba 3 veces <span className="font-mono text-slate-200">"Oye GLaDOS"</span> con tu voz natural. Detecta directamente el sonido de tu voz (MFCC + DTW) sin depender del diccionario español de Whisper.
+                        </p>
+                      </div>
+                      <span
+                        className={`shrink-0 text-[10px] font-mono px-2 py-0.5 rounded-full ${
+                          voicePrefs.acousticTemplates.length >= 3
+                            ? "bg-emerald-950/70 text-emerald-300 border border-emerald-700/50"
+                            : "bg-slate-800 text-slate-300"
+                        }`}
+                      >
+                        {voicePrefs.acousticTemplates.length}/3 muestras
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={recordingSample}
+                        onClick={() => void handleRecordAcousticSample()}
+                        className="px-3 py-1.5 rounded-lg bg-[#ff8c1a] hover:bg-[#ff9c38] text-[#0b0d11] text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        {recordingSample ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Mic className="w-3.5 h-3.5" />
+                        )}
+                        {recordingSample
+                          ? "Escuchando muestra…"
+                          : `Grabar muestra ${Math.min(voicePrefs.acousticTemplates.length + 1, 5)}`}
+                      </button>
+
+                      {voicePrefs.acousticTemplates.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            updateVoice({ acousticTemplates: [] });
+                            setSampleStatus("Muestras acústicas eliminadas.");
+                          }}
+                          className="px-2.5 py-1.5 rounded-lg bg-[#111622] hover:bg-red-950/50 border border-[#252e40] hover:border-red-700/60 text-xs text-slate-300 cursor-pointer"
+                        >
+                          Borrar muestras
+                        </button>
+                      )}
+
+                      <div className="flex items-center gap-2 ml-auto text-[11px] text-slate-300">
+                        <span>Tolerancia:</span>
+                        <input
+                          type="range"
+                          min={0.18}
+                          max={0.58}
+                          step={0.01}
+                          value={voicePrefs.acousticThreshold}
+                          onChange={(e) =>
+                            updateVoice({ acousticThreshold: Number(e.target.value) })
+                          }
+                          className="w-24 accent-[#00c8ff]"
+                          title="Más bajo = más estricto · Más alto = más flexible"
+                        />
+                        <span className="font-mono text-cyan-300 w-9">
+                          {voicePrefs.acousticThreshold.toFixed(2)}
+                        </span>
+                      </div>
+                    </div>
+
+                    {sampleStatus && (
+                      <div className="text-[11px] text-cyan-200">{sampleStatus}</div>
+                    )}
+                  </div>
+
+                  {/* Customizable Wake Word & Listening Timings */}
+                  <div className="pt-2 border-t border-[#252e40]/80 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-slate-300">
+                        Tiempos de escucha y sensibilidad del micrófono
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void playApertureWakeChime()}
+                          className="text-[11px] text-cyan-300 hover:text-white underline cursor-pointer"
+                        >
+                          Probar tono
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => updateVoice({ ...DEFAULT_VOICE_TIMINGS })}
+                          className="text-[11px] text-slate-400 hover:text-white cursor-pointer"
+                        >
+                          Restablecer
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <div className="flex justify-between text-[11px] text-slate-300 mb-1">
+                          <span>Pausa tras "Oye GLaDOS"</span>
+                          <span className="font-mono text-cyan-300">
+                            {voicePrefs.wakeSilenceMs} ms
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={250}
+                          max={1200}
+                          step={50}
+                          value={voicePrefs.wakeSilenceMs}
+                          onChange={(e) =>
+                            updateVoice({ wakeSilenceMs: Number(e.target.value) })
+                          }
+                          className="w-full accent-[#00c8ff]"
+                        />
+                        <div className="text-[10px] text-slate-500">
+                          Más bajo = tono más rápido tras decir "Oye GLaDOS"
+                        </div>
+                      </div>
+
+                      <div>
+                        <div className="flex justify-between text-[11px] text-slate-300 mb-1">
+                          <span>Espera inicial tras el tono</span>
+                          <span className="font-mono text-[#ff8c1a]">
+                            {(voicePrefs.sttInitialWaitMs / 1000).toFixed(1)} s
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={3000}
+                          max={15000}
+                          step={500}
+                          value={voicePrefs.sttInitialWaitMs}
+                          onChange={(e) =>
+                            updateVoice({ sttInitialWaitMs: Number(e.target.value) })
+                          }
+                          className="w-full accent-[#ff8c1a]"
+                        />
+                        <div className="text-[10px] text-slate-500">
+                          Tiempo máximo que te espera para empezar a hablar
+                        </div>
+                      </div>
+
+                      <div>
+                        <div className="flex justify-between text-[11px] text-slate-300 mb-1">
+                          <span>Pausa al terminar tu frase</span>
+                          <span className="font-mono text-[#ff8c1a]">
+                            {(voicePrefs.sttEndSilenceMs / 1000).toFixed(2)} s
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={700}
+                          max={3500}
+                          step={100}
+                          value={voicePrefs.sttEndSilenceMs}
+                          onChange={(e) =>
+                            updateVoice({ sttEndSilenceMs: Number(e.target.value) })
+                          }
+                          className="w-full accent-[#ff8c1a]"
+                        />
+                        <div className="text-[10px] text-slate-500">
+                          Silencio antes de cortar y enviar el mensaje
+                        </div>
+                      </div>
+
+                      <div>
+                        <div className="flex justify-between text-[11px] text-slate-300 mb-1">
+                          <span>Umbral de micrófono (VAD)</span>
+                          <span className="font-mono text-cyan-300">
+                            {voicePrefs.micSensitivity.toFixed(3)}
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0.005}
+                          max={0.035}
+                          step={0.001}
+                          value={voicePrefs.micSensitivity}
+                          onChange={(e) =>
+                            updateVoice({ micSensitivity: Number(e.target.value) })
+                          }
+                          className="w-full accent-[#00c8ff]"
+                        />
+                        <div className="text-[10px] text-slate-500">
+                          Izquierda = más sensible · Derecha = ignora más ruido
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
                   <div>
                     <div className="flex justify-between text-xs text-slate-300 mb-1">
@@ -818,25 +1133,76 @@ export function SettingsView({
                 </div>
 
                 {whisperStatus && (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
-                    <div className="p-3 rounded-xl bg-[#151a25] border border-[#252e40]">
-                      <div className="text-[11px] text-slate-500">Modelo</div>
-                      <div className="font-mono text-slate-200 mt-0.5 truncate">
-                        {whisperStatus.model}
-                      </div>
+                  <div className="space-y-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                      {[
+                        {
+                          id: "onnx-community/whisper-base",
+                          title: "Whisper Base (Rápido)",
+                          desc: "~74M q8 · ~0.4s por audio · ideal para baja latencia",
+                        },
+                        {
+                          id: "Xenova/whisper-small",
+                          title: "Whisper Small (Precisión Español)",
+                          desc: "~244M q8 · ~0.9s · reconoce mucho mejor español rápido y nombres propios",
+                        },
+                      ].map((opt) => {
+                        const selected = whisperStatus.model === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            disabled={switchingWhisper}
+                            onClick={() => void handleSelectWhisperModel(opt.id)}
+                            className={`p-3 rounded-xl border text-left transition cursor-pointer disabled:opacity-50 ${
+                              selected
+                                ? "bg-[#1a2232] border-[#00c8ff] text-white"
+                                : "bg-[#151a25] border-[#252e40] text-slate-300 hover:border-slate-500"
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-semibold text-xs">{opt.title}</span>
+                              {selected && (
+                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-cyan-950/80 text-cyan-300">
+                                  Activo
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-slate-400 mt-1">{opt.desc}</div>
+                          </button>
+                        );
+                      })}
                     </div>
-                    <div className="p-3 rounded-xl bg-[#151a25] border border-[#252e40]">
-                      <div className="text-[11px] text-slate-500">Estado</div>
-                      <div
-                        className={`font-semibold mt-0.5 ${
-                          whisperStatus.ready ? "text-emerald-400" : "text-amber-300"
-                        }`}
-                      >
-                        {whisperStatus.ready
-                          ? "Cargado en memoria"
-                          : whisperStatus.loading
-                            ? "Cargando…"
-                            : "Bajo demanda (se carga al primer audio)"}
+
+                    {switchingWhisper && (
+                      <div className="text-xs text-cyan-300 flex items-center gap-2">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        Descargando / cargando modelo Whisper seleccionado (la primera vez puede tardar ~20–40 s)…
+                      </div>
+                    )}
+
+                    {whisperErr && <div className="text-xs text-red-400">{whisperErr}</div>}
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                      <div className="p-3 rounded-xl bg-[#151a25] border border-[#252e40]">
+                        <div className="text-[11px] text-slate-500">Modelo activo</div>
+                        <div className="font-mono text-slate-200 mt-0.5 truncate">
+                          {whisperStatus.model}
+                        </div>
+                      </div>
+                      <div className="p-3 rounded-xl bg-[#151a25] border border-[#252e40]">
+                        <div className="text-[11px] text-slate-500">Estado</div>
+                        <div
+                          className={`font-semibold mt-0.5 ${
+                            whisperStatus.ready ? "text-emerald-400" : "text-amber-300"
+                          }`}
+                        >
+                          {whisperStatus.ready
+                            ? "Cargado en memoria"
+                            : whisperStatus.loading
+                              ? "Cargando…"
+                              : "Bajo demanda (se carga al primer audio)"}
+                        </div>
                       </div>
                     </div>
                   </div>

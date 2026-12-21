@@ -194,6 +194,7 @@ export function ChatView({
 
   const bottomRef = useRef<HTMLDivElement>(null);
   const sendTextRef = useRef<(text: string) => void>(() => {});
+  const sentFromHereRef = useRef(false);
   const lastEscRef = useRef<number>(0);
 
   const voice = useVoice({
@@ -212,6 +213,7 @@ export function ChatView({
           sendWs({ type: "chat.abort", sessionId: activeSessionId });
         }
         voice.stopSpeaking();
+    sentFromHereRef.current = true;
         voice.stopListening();
         setKillNotice(true);
         setTimeout(() => setKillNotice(false), 2200);
@@ -300,7 +302,8 @@ export function ChatView({
       if (
         msg.type === "desktop.highlight" ||
         msg.type === "overlay.command" ||
-        msg.type === "cron.notification"
+        msg.type === "cron.notification" ||
+        msg.type === "voice.prefs_updated"
       ) {
         return;
       }
@@ -385,11 +388,15 @@ export function ChatView({
           setLiveTools([]);
           setLiveSubagents([]);
           setMessages((prev) => [...prev, msg.message]);
-          voice.speak(msg.message.content);
+          if (sentFromHereRef.current) {
+            sentFromHereRef.current = false;
+            voice.speak(msg.message.content);
+          }
           void api.listSessions().then((r) => setSessions(r.sessions));
           break;
 
         case "chat.error":
+          sentFromHereRef.current = false;
           setIsStreaming(false);
           setStreamError(msg.error);
           break;
@@ -468,6 +475,7 @@ export function ChatView({
     }
 
     voice.stopSpeaking();
+    sentFromHereRef.current = true;
 
     const currentAttachments = [...attachments];
     const badges =
@@ -654,6 +662,7 @@ export function ChatView({
                 onClick={() => {
                   if (voice.speaking) {
                     voice.stopSpeaking();
+    sentFromHereRef.current = true;
                   } else {
                     voice.setVoiceOutputEnabled((v) => !v);
                   }

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { AcousticWakeTemplate } from "@glados/shared";
 import { api } from "../api.js";
 
 interface SpeechRecognitionResultItem {
@@ -135,6 +136,14 @@ const VOICE_PREFS_EVENT = "glados:voice-prefs-changed";
 export interface VoicePrefs {
   voiceOutputEnabled: boolean;
   handsFreeMode: boolean;
+  wakeWordEnabled: boolean;
+  wakeWordPhrases: string;
+  acousticTemplates: AcousticWakeTemplate[];
+  acousticThreshold: number;
+  wakeSilenceMs: number;
+  sttInitialWaitMs: number;
+  sttEndSilenceMs: number;
+  micSensitivity: number;
   ttsEngine: TtsEngine;
   neuralVoice: string;
   gladosEffect: boolean;
@@ -143,10 +152,26 @@ export interface VoicePrefs {
   pitch: number;
 }
 
-export function loadVoicePrefs(): VoicePrefs {
+export const DEFAULT_VOICE_TIMINGS = {
+  wakeSilenceMs: 420,
+  sttInitialWaitMs: 9000,
+  sttEndSilenceMs: 1600,
+  micSensitivity: 0.013,
+  acousticThreshold: 0.34,
+} as const;
+
+function normalizeVoicePrefs(raw: Partial<VoicePrefs> | null | undefined): VoicePrefs {
   const defaults: VoicePrefs = {
     voiceOutputEnabled: false,
     handsFreeMode: false,
+    wakeWordEnabled: false,
+    wakeWordPhrases: "hey glados, oye glados",
+    acousticTemplates: [],
+    acousticThreshold: DEFAULT_VOICE_TIMINGS.acousticThreshold,
+    wakeSilenceMs: DEFAULT_VOICE_TIMINGS.wakeSilenceMs,
+    sttInitialWaitMs: DEFAULT_VOICE_TIMINGS.sttInitialWaitMs,
+    sttEndSilenceMs: DEFAULT_VOICE_TIMINGS.sttEndSilenceMs,
+    micSensitivity: DEFAULT_VOICE_TIMINGS.micSensitivity,
     ttsEngine: "edge-neural",
     neuralVoice: "es-ES-ElviraNeural",
     gladosEffect: false,
@@ -154,44 +179,136 @@ export function loadVoicePrefs(): VoicePrefs {
     rate: 1.05,
     pitch: 0.96,
   };
-  if (typeof window === "undefined") return defaults;
+  if (!raw || typeof raw !== "object") return defaults;
+  return {
+    voiceOutputEnabled:
+      typeof raw.voiceOutputEnabled === "boolean"
+        ? raw.voiceOutputEnabled
+        : defaults.voiceOutputEnabled,
+    handsFreeMode:
+      typeof raw.handsFreeMode === "boolean" ? raw.handsFreeMode : defaults.handsFreeMode,
+    wakeWordEnabled:
+      typeof raw.wakeWordEnabled === "boolean" ? raw.wakeWordEnabled : defaults.wakeWordEnabled,
+    wakeWordPhrases:
+      typeof raw.wakeWordPhrases === "string" ? raw.wakeWordPhrases : defaults.wakeWordPhrases,
+    acousticTemplates: Array.isArray(raw.acousticTemplates)
+      ? raw.acousticTemplates.filter(
+          (t): t is AcousticWakeTemplate =>
+            Boolean(t && typeof t.id === "string" && Array.isArray(t.frames))
+        )
+      : defaults.acousticTemplates,
+    acousticThreshold:
+      typeof raw.acousticThreshold === "number" &&
+      raw.acousticThreshold >= 0.14 &&
+      raw.acousticThreshold <= 0.6
+        ? raw.acousticThreshold
+        : defaults.acousticThreshold,
+    wakeSilenceMs:
+      typeof raw.wakeSilenceMs === "number" &&
+      raw.wakeSilenceMs >= 250 &&
+      raw.wakeSilenceMs <= 1200
+        ? raw.wakeSilenceMs
+        : defaults.wakeSilenceMs,
+    sttInitialWaitMs:
+      typeof raw.sttInitialWaitMs === "number" &&
+      raw.sttInitialWaitMs >= 3000 &&
+      raw.sttInitialWaitMs <= 15000
+        ? raw.sttInitialWaitMs
+        : defaults.sttInitialWaitMs,
+    sttEndSilenceMs:
+      typeof raw.sttEndSilenceMs === "number" &&
+      raw.sttEndSilenceMs >= 700 &&
+      raw.sttEndSilenceMs <= 3500
+        ? raw.sttEndSilenceMs
+        : defaults.sttEndSilenceMs,
+    micSensitivity:
+      typeof raw.micSensitivity === "number" &&
+      raw.micSensitivity >= 0.005 &&
+      raw.micSensitivity <= 0.035
+        ? raw.micSensitivity
+        : defaults.micSensitivity,
+    ttsEngine:
+      raw.ttsEngine === "edge-neural" || raw.ttsEngine === "browser"
+        ? raw.ttsEngine
+        : defaults.ttsEngine,
+    neuralVoice:
+      typeof raw.neuralVoice === "string" && raw.neuralVoice.trim()
+        ? raw.neuralVoice
+        : defaults.neuralVoice,
+    gladosEffect:
+      typeof raw.gladosEffect === "boolean" ? raw.gladosEffect : defaults.gladosEffect,
+    selectedVoiceUri:
+      typeof raw.selectedVoiceUri === "string" ? raw.selectedVoiceUri : defaults.selectedVoiceUri,
+    rate: typeof raw.rate === "number" && raw.rate >= 0.5 && raw.rate <= 2 ? raw.rate : defaults.rate,
+    pitch:
+      typeof raw.pitch === "number" && raw.pitch >= 0.4 && raw.pitch <= 2
+        ? raw.pitch
+        : defaults.pitch,
+  };
+}
+
+export function loadVoicePrefs(): VoicePrefs {
+  if (typeof window === "undefined") return normalizeVoicePrefs(null);
   try {
     const raw = window.localStorage.getItem(VOICE_PREFS_STORAGE_KEY);
-    if (!raw) return defaults;
-    const parsed = JSON.parse(raw) as Partial<VoicePrefs>;
-    return {
-      voiceOutputEnabled:
-        typeof parsed.voiceOutputEnabled === "boolean"
-          ? parsed.voiceOutputEnabled
-          : defaults.voiceOutputEnabled,
-      handsFreeMode:
-        typeof parsed.handsFreeMode === "boolean" ? parsed.handsFreeMode : defaults.handsFreeMode,
-      ttsEngine:
-        parsed.ttsEngine === "edge-neural" || parsed.ttsEngine === "browser"
-          ? parsed.ttsEngine
-          : defaults.ttsEngine,
-      neuralVoice:
-        typeof parsed.neuralVoice === "string" && parsed.neuralVoice.trim()
-          ? parsed.neuralVoice
-          : defaults.neuralVoice,
-      gladosEffect:
-        typeof parsed.gladosEffect === "boolean" ? parsed.gladosEffect : defaults.gladosEffect,
-      selectedVoiceUri:
-        typeof parsed.selectedVoiceUri === "string"
-          ? parsed.selectedVoiceUri
-          : defaults.selectedVoiceUri,
-      rate:
-        typeof parsed.rate === "number" && parsed.rate >= 0.5 && parsed.rate <= 2
-          ? parsed.rate
-          : defaults.rate,
-      pitch:
-        typeof parsed.pitch === "number" && parsed.pitch >= 0.4 && parsed.pitch <= 2
-          ? parsed.pitch
-          : defaults.pitch,
-    };
+    if (!raw) return normalizeVoicePrefs(null);
+    return normalizeVoicePrefs(JSON.parse(raw) as Partial<VoicePrefs>);
   } catch {
-    return defaults;
+    return normalizeVoicePrefs(null);
   }
+}
+
+let remoteSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let suppressRemoteSyncUntil = 0;
+
+function scheduleDaemonVoiceSync(prefs: VoicePrefs): void {
+  if (Date.now() < suppressRemoteSyncUntil) return;
+  if (remoteSyncTimer) clearTimeout(remoteSyncTimer);
+  remoteSyncTimer = setTimeout(() => {
+    void api
+      .saveVoicePrefsRemote(prefs as unknown as Record<string, unknown>)
+      .catch(() => {});
+  }, 140);
+}
+
+/**
+ * Applies voice prefs pushed from the daemon (via GET /api/voice/prefs or WS broadcast)
+ * without echoing them back to the server.
+ */
+export function applyRemoteVoicePrefs(raw: Record<string, unknown>): VoicePrefs {
+  const next = normalizeVoicePrefs(raw as Partial<VoicePrefs>);
+  suppressRemoteSyncUntil = Date.now() + 450;
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage.setItem(VOICE_PREFS_STORAGE_KEY, JSON.stringify(next));
+      window.dispatchEvent(new CustomEvent<VoicePrefs>(VOICE_PREFS_EVENT, { detail: next }));
+    } catch {
+      // ignore
+    }
+  }
+  return next;
+}
+
+/**
+ * Bootstraps shared voice prefs between Browser and Electron Overlay via the daemon.
+ * If the daemon has saved prefs, loads them; otherwise migrates existing localStorage prefs up.
+ */
+export async function syncVoicePrefsWithDaemon(): Promise<VoicePrefs> {
+  try {
+    const res = await api.getVoicePrefs();
+    if (res.prefs) {
+      return applyRemoteVoicePrefs(res.prefs);
+    }
+    // Migrate existing browser localStorage prefs (e.g. recorded acoustic samples) to the daemon
+    if (typeof window !== "undefined" && window.localStorage.getItem(VOICE_PREFS_STORAGE_KEY)) {
+      const local = loadVoicePrefs();
+      void api.saveVoicePrefsRemote(local as unknown as Record<string, unknown>).catch(() => {});
+      return local;
+    }
+  } catch {
+    // ignore offline/transient errors
+  }
+  return loadVoicePrefs();
 }
 
 export function saveVoicePrefs(patch: Partial<VoicePrefs>): VoicePrefs {
@@ -204,6 +321,7 @@ export function saveVoicePrefs(patch: Partial<VoicePrefs>): VoicePrefs {
       // ignore storage quota errors
     }
   }
+  scheduleDaemonVoiceSync(next);
   return next;
 }
 
@@ -467,6 +585,18 @@ export function useVoice(options: UseVoiceOptions) {
     initialPrefs.current.voiceOutputEnabled
   );
   const [handsFreeMode, setHandsFreeMode] = useState(initialPrefs.current.handsFreeMode);
+  const [wakeWordEnabled, setWakeWordEnabled] = useState(initialPrefs.current.wakeWordEnabled);
+  const [wakeWordPhrases, setWakeWordPhrases] = useState(initialPrefs.current.wakeWordPhrases);
+  const [acousticTemplates, setAcousticTemplates] = useState<AcousticWakeTemplate[]>(
+    initialPrefs.current.acousticTemplates
+  );
+  const [acousticThreshold, setAcousticThreshold] = useState(
+    initialPrefs.current.acousticThreshold
+  );
+  const [wakeSilenceMs, setWakeSilenceMs] = useState(initialPrefs.current.wakeSilenceMs);
+  const [sttInitialWaitMs, setSttInitialWaitMs] = useState(initialPrefs.current.sttInitialWaitMs);
+  const [sttEndSilenceMs, setSttEndSilenceMs] = useState(initialPrefs.current.sttEndSilenceMs);
+  const [micSensitivity, setMicSensitivity] = useState(initialPrefs.current.micSensitivity);
   const [ttsEngine, setTtsEngine] = useState<TtsEngine>(initialPrefs.current.ttsEngine);
   const [neuralVoices, setNeuralVoices] = useState<NeuralVoiceItem[]>(DEFAULT_NEURAL_VOICES);
   const [neuralVoice, setNeuralVoice] = useState<string>(initialPrefs.current.neuralVoice);
@@ -479,12 +609,25 @@ export function useVoice(options: UseVoiceOptions) {
   const [pitch, setPitch] = useState(initialPrefs.current.pitch);
   const [voiceError, setVoiceError] = useState<string | null>(null);
 
-  // Persist voice preferences whenever the user adjusts any setting
+  // Persist voice preferences whenever the user adjusts any setting (synced to daemon so Overlay & Browser share them!)
+  const hasHydratedRef = useRef(false);
   useEffect(() => {
+    if (!hasHydratedRef.current) {
+      hasHydratedRef.current = true;
+      return;
+    }
     try {
       const prefs: VoicePrefs = {
         voiceOutputEnabled,
         handsFreeMode,
+        wakeWordEnabled,
+        wakeWordPhrases,
+        acousticTemplates,
+        acousticThreshold,
+        wakeSilenceMs,
+        sttInitialWaitMs,
+        sttEndSilenceMs,
+        micSensitivity,
         ttsEngine,
         neuralVoice,
         gladosEffect,
@@ -493,12 +636,21 @@ export function useVoice(options: UseVoiceOptions) {
         pitch,
       };
       window.localStorage.setItem(VOICE_PREFS_STORAGE_KEY, JSON.stringify(prefs));
+      scheduleDaemonVoiceSync(prefs);
     } catch {
       // ignore storage quota errors
     }
   }, [
     voiceOutputEnabled,
     handsFreeMode,
+    wakeWordEnabled,
+    wakeWordPhrases,
+    acousticTemplates,
+    acousticThreshold,
+    wakeSilenceMs,
+    sttInitialWaitMs,
+    sttEndSilenceMs,
+    micSensitivity,
     ttsEngine,
     neuralVoice,
     gladosEffect,
@@ -541,13 +693,29 @@ export function useVoice(options: UseVoiceOptions) {
   const pitchRef = useRef(pitch);
   pitchRef.current = pitch;
 
-  // Sync when Settings view updates voice prefs externally
+  const sttInitialWaitRef = useRef(sttInitialWaitMs);
+  sttInitialWaitRef.current = sttInitialWaitMs;
+
+  const sttEndSilenceRef = useRef(sttEndSilenceMs);
+  sttEndSilenceRef.current = sttEndSilenceMs;
+
+  const micSensitivityRef = useRef(micSensitivity);
+  micSensitivityRef.current = micSensitivity;
+
+  // Sync when Settings view or another window (Overlay <-> Console) updates voice prefs
   useEffect(() => {
     if (typeof window === "undefined") return;
-    const onExternalChange = (evt: Event) => {
-      const next = (evt as CustomEvent<VoicePrefs>).detail ?? loadVoicePrefs();
+    const applyPrefs = (next: VoicePrefs) => {
       setVoiceOutputEnabled(next.voiceOutputEnabled);
       setHandsFreeMode(next.handsFreeMode);
+      setWakeWordEnabled(next.wakeWordEnabled);
+      setWakeWordPhrases(next.wakeWordPhrases);
+      setAcousticTemplates(next.acousticTemplates);
+      setAcousticThreshold(next.acousticThreshold);
+      setWakeSilenceMs(next.wakeSilenceMs);
+      setSttInitialWaitMs(next.sttInitialWaitMs);
+      setSttEndSilenceMs(next.sttEndSilenceMs);
+      setMicSensitivity(next.micSensitivity);
       setTtsEngine(next.ttsEngine);
       setNeuralVoice(next.neuralVoice);
       setGladosEffect(next.gladosEffect);
@@ -555,8 +723,20 @@ export function useVoice(options: UseVoiceOptions) {
       setRate(next.rate);
       setPitch(next.pitch);
     };
+    const onExternalChange = (evt: Event) => {
+      applyPrefs((evt as CustomEvent<VoicePrefs>).detail ?? loadVoicePrefs());
+    };
+    const onStorage = (evt: StorageEvent) => {
+      if (evt.key === VOICE_PREFS_STORAGE_KEY) {
+        applyPrefs(loadVoicePrefs());
+      }
+    };
     window.addEventListener(VOICE_PREFS_EVENT, onExternalChange);
-    return () => window.removeEventListener(VOICE_PREFS_EVENT, onExternalChange);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener(VOICE_PREFS_EVENT, onExternalChange);
+      window.removeEventListener("storage", onStorage);
+    };
   }, []);
 
   // Fetch neural voices list from daemon
@@ -732,9 +912,9 @@ export function useVoice(options: UseVoiceOptions) {
         stopped: false,
       };
 
-      const SPEECH_THRESHOLD = 0.014;
-      const SILENCE_TIMEOUT_MS = 1450;
-      const INITIAL_SILENCE_TIMEOUT_MS = 7000;
+      const SPEECH_THRESHOLD = micSensitivityRef.current;
+      const SILENCE_TIMEOUT_MS = sttEndSilenceRef.current;
+      const INITIAL_SILENCE_TIMEOUT_MS = sttInitialWaitRef.current;
       const MAX_RECORDING_MS = 30000;
 
       processor.onaudioprocess = (event) => {
@@ -901,6 +1081,14 @@ export function useVoice(options: UseVoiceOptions) {
       const currentPrefs: VoicePrefs = {
         voiceOutputEnabled: voiceOutputEnabledRef.current,
         handsFreeMode: handsFreeRef.current,
+        wakeWordEnabled,
+        wakeWordPhrases,
+        acousticTemplates,
+        acousticThreshold,
+        wakeSilenceMs,
+        sttInitialWaitMs: sttInitialWaitRef.current,
+        sttEndSilenceMs: sttEndSilenceRef.current,
+        micSensitivity: micSensitivityRef.current,
         ttsEngine: ttsEngineRef.current,
         neuralVoice: neuralVoiceRef.current,
         gladosEffect: gladosEffectRef.current,
@@ -997,6 +1185,22 @@ export function useVoice(options: UseVoiceOptions) {
     setVoiceOutputEnabled,
     handsFreeMode,
     setHandsFreeMode,
+    wakeWordEnabled,
+    setWakeWordEnabled,
+    wakeWordPhrases,
+    setWakeWordPhrases,
+    acousticTemplates,
+    setAcousticTemplates,
+    acousticThreshold,
+    setAcousticThreshold,
+    wakeSilenceMs,
+    setWakeSilenceMs,
+    sttInitialWaitMs,
+    setSttInitialWaitMs,
+    sttEndSilenceMs,
+    setSttEndSilenceMs,
+    micSensitivity,
+    setMicSensitivity,
     voices,
     selectedVoiceUri,
     setSelectedVoiceUri,

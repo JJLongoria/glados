@@ -59,6 +59,8 @@ export interface AppDependencies {
   stt?: LocalWhisperStt;
   tts?: NeuralTtsService;
   overlayManager?: OverlayManager;
+  homeDir?: string;
+  broadcastWs?: (event: import("@glados/shared").ServerWsMessage) => void;
   webDistDir?: string;
 }
 
@@ -733,6 +735,13 @@ export function createHonoApp(deps: AppDependencies): Hono {
     return c.json({ ok: true, status: deps.stt.getStatus() });
   });
 
+  app.post("/api/voice/model", async (c) => {
+    if (!deps.stt) return c.json({ error: "Local STT not available" }, 503);
+    const body = z.object({ model: z.string().min(3) }).parse(await c.req.json());
+    const status = await deps.stt.setModel(body.model);
+    return c.json({ ok: true, status });
+  });
+
   app.post("/api/voice/transcribe", async (c) => {
     if (!deps.stt) return c.json({ error: "Local STT not available" }, 503);
     const lang = c.req.query("lang") ?? "spanish";
@@ -744,6 +753,11 @@ export function createHonoApp(deps: AppDependencies): Hono {
       return c.json({ error: "Audio payload too large (max 12MB)" }, 413);
     }
     const result = await deps.stt.transcribePcm16(buf, lang);
+    if (result.text) {
+      console.log(
+        `[GLaDOS STT] ${result.audioSeconds}s -> "${result.text}" (${result.durationMs}ms)`
+      );
+    }
     return c.json(result);
   });
 
@@ -752,6 +766,41 @@ export function createHonoApp(deps: AppDependencies): Hono {
       available: Boolean(deps.tts),
       voices: deps.tts ? deps.tts.listVoices() : [],
     });
+  });
+
+  // Shared Voice Preferences & Acoustic Wake Templates (synced across Browser <-> Electron Overlay)
+  const voicePrefsFile = deps.homeDir
+    ? path.join(deps.homeDir, "voice-prefs.json")
+    : null;
+
+  app.get("/api/voice/prefs", (c) => {
+    if (!voicePrefsFile || !fs.existsSync(voicePrefsFile)) {
+      return c.json({ prefs: null });
+    }
+    try {
+      const parsed = JSON.parse(fs.readFileSync(voicePrefsFile, "utf8")) as Record<string, unknown>;
+      return c.json({ prefs: parsed });
+    } catch {
+      return c.json({ prefs: null });
+    }
+  });
+
+  app.put("/api/voice/prefs", async (c) => {
+    const body = (await c.req.json().catch(() => null)) as {
+      prefs?: Record<string, unknown>;
+    } | null;
+    if (!body?.prefs || typeof body.prefs !== "object") {
+      return c.json({ error: "Invalid prefs payload" }, 400);
+    }
+    if (voicePrefsFile) {
+      fs.mkdirSync(path.dirname(voicePrefsFile), { recursive: true });
+      fs.writeFileSync(voicePrefsFile, JSON.stringify(body.prefs, null, 2) + "\n", "utf8");
+    }
+    deps.broadcastWs?.({
+      type: "voice.prefs_updated",
+      prefs: body.prefs,
+    });
+    return c.json({ ok: true, prefs: body.prefs });
   });
 
   app.post("/api/voice/tts/speak", async (c) => {

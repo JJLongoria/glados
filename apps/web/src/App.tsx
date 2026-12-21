@@ -26,7 +26,11 @@ import type {
   ToolDescriptor,
 } from "@glados/shared";
 import { api, getWsUrl } from "./api.js";
-import { speakTextWithSavedPrefs } from "./hooks/useVoice.js";
+import {
+  applyRemoteVoicePrefs,
+  speakTextWithSavedPrefs,
+  syncVoicePrefsWithDaemon,
+} from "./hooks/useVoice.js";
 import { SetupWizard } from "./pages/SetupWizard.js";
 import { ChatView } from "./pages/ChatView.js";
 import { VaultView } from "./pages/VaultView.js";
@@ -146,6 +150,7 @@ export function App() {
 
   useEffect(() => {
     void bootstrap();
+    void syncVoicePrefsWithDaemon();
   }, [bootstrap]);
 
   // Global Ctrl+K / Cmd+K shortcut for Command Palette & Unified Search
@@ -238,6 +243,9 @@ export function App() {
       ws.onmessage = (event) => {
         try {
           const parsed = JSON.parse(String(event.data)) as ServerWsMessage;
+          if (parsed.type === "voice.prefs_updated") {
+            applyRemoteVoicePrefs(parsed.prefs);
+          }
           for (const listener of listenersRef.current) {
             listener(parsed);
           }

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { extractMfccSequence, matchAcousticWake, matchWakeWord } from "@glados/shared";
 import { resolveGladosPaths } from "../config/paths.js";
 import { SecretsStore } from "../config/secrets.js";
 import {
@@ -1262,6 +1263,90 @@ await server.connect(transport);
     expect(telJson.telemetry.vaultNotes).toBeGreaterThanOrEqual(2);
     expect(telJson.telemetry.sessionsCount).toBeGreaterThanOrEqual(1);
     expect(telJson.telemetry.lastConsolidationAt).toBeTruthy();
+  });
+
+  it("matches Wake Word phrases with phonetic tolerance, extracts inline commands, and avoids false positives", () => {
+    // Plain wake phrase without trailing command
+    expect(matchWakeWord("Hey GLaDOS")).toMatchObject({ matched: true, command: "" });
+    expect(matchWakeWord("¡Oye, GLaDOS!")).toMatchObject({ matched: true, command: "" });
+
+    // Wake phrase + inline command in a single utterance
+    const inline = matchWakeWord("Oye GLaDOS, ¿qué hora es en Madrid?");
+    expect(inline.matched).toBe(true);
+    expect(inline.command).toBe("qué hora es en Madrid?");
+
+    // Common Whisper ES phonetic variants when paired with wake prefix
+    const phonetic1 = matchWakeWord("Oye Gladys, abre WhatsApp");
+    expect(phonetic1.matched).toBe(true);
+    expect(phonetic1.command).toBe("abre WhatsApp");
+
+    const phonetic2 = matchWakeWord("Hey grados pon música");
+    expect(phonetic2.matched).toBe(true);
+    expect(phonetic2.command).toBe("pon música");
+
+    const phonetic3 = matchWakeWord("Oye, la dos, dime la hora");
+    expect(phonetic3.matched).toBe(true);
+    expect(phonetic3.command).toBe("dime la hora");
+
+    const phonetic4 = matchWakeWord("Oye lados");
+    expect(phonetic4.matched).toBe(true);
+    expect(phonetic4.command).toBe("");
+
+    // Fuzzy phonetic match after explicit wake prefix
+    const phonetic5 = matchWakeWord("Oye Galados abre el navegador");
+    expect(phonetic5.matched).toBe(true);
+    expect(phonetic5.command).toBe("abre el navegador");
+
+    // Fast Spanish speech phonetic fusions ("Oye GLaDOS" -> "Hoy helados" / "Oye helados")
+    expect(matchWakeWord("Hoy helados").matched).toBe(true);
+    expect(matchWakeWord("Oye helados, qué hora es")).toMatchObject({
+      matched: true,
+      command: "qué hora es",
+    });
+
+    // Must NOT false-trigger on everyday Spanish phrases containing "grados" or greetings
+    expect(matchWakeWord("Hoy hace 22 grados en Madrid").matched).toBe(false);
+    expect(matchWakeWord("Buenos días, qué tal todo").matched).toBe(false);
+    expect(matchWakeWord("").matched).toBe(false);
+
+    // Custom user wake phrase
+    const custom = matchWakeWord("Oye Jarvis, enciende las luces", ["oye jarvis"]);
+    expect(custom.matched).toBe(true);
+    expect(custom.command).toBe("enciende las luces");
+
+    // Local acoustic MFCC + DTW wake matcher: similar voiced sweep matches, distinct spectrum rejects
+    const makeSweep = (f0: number, f1: number, durSec: number, gain = 0.4) => {
+      const len = Math.floor(16000 * durSec);
+      const buf = new Float32Array(len);
+      for (let i = 0; i < len; i++) {
+        const t = i / 16000;
+        const frac = i / len;
+        const freq = f0 + (f1 - f0) * frac;
+        buf[i] =
+          gain *
+          (Math.sin(2 * Math.PI * freq * t) + 0.5 * Math.sin(2 * Math.PI * freq * 2.1 * t));
+      }
+      return buf;
+    };
+
+    const refClip = makeSweep(260, 620, 0.75, 0.4);
+    const similarFasterClip = makeSweep(265, 615, 0.65, 0.25); // faster + quieter
+    const differentClip = makeSweep(1400, 320, 0.72, 0.4); // completely different spectral contour
+
+    const tpl = {
+      id: "tpl-1",
+      label: "Oye GLaDOS",
+      createdAt: new Date().toISOString(),
+      durationSec: 0.75,
+      frames: extractMfccSequence(refClip),
+    };
+    expect(tpl.frames.length).toBeGreaterThan(20);
+
+    const sameRes = matchAcousticWake(similarFasterClip, [tpl], 0.28);
+    const diffRes = matchAcousticWake(differentClip, [tpl], 0.28);
+    expect(sameRes.matched).toBe(true);
+    expect(sameRes.bestDistance).toBeLessThan(diffRes.bestDistance);
+    expect(diffRes.matched).toBe(false);
   });
 });
 

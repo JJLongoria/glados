@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
+  Ear,
   ExternalLink,
   FileText,
   Loader2,
@@ -10,8 +11,11 @@ import {
   Minimize2,
   Monitor,
   Paperclip,
+  Radio,
   Send,
   ShieldAlert,
+  SlidersHorizontal,
+  Sparkles,
   Square,
   Volume2,
   VolumeX,
@@ -27,7 +31,8 @@ import type {
   ToolCallRecord,
 } from "@glados/shared";
 import { api } from "../api.js";
-import { useVoice } from "../hooks/useVoice.js";
+import { useVoice, type TtsEngine } from "../hooks/useVoice.js";
+import { playApertureEndChime, playApertureWakeChime, useWakeWord } from "../hooks/useWakeWord.js";
 
 interface OverlayBridge {
   show?: () => void;
@@ -75,15 +80,42 @@ export function OverlayView({ config, sendWs, subscribeWs, wsConnected }: Overla
   const [errorText, setErrorText] = useState<string | null>(null);
   const [pendingHitl, setPendingHitl] = useState<PendingHitl | null>(null);
   const [collapsed, setCollapsed] = useState(false);
+  const [showVoicePanel, setShowVoicePanel] = useState(false);
+  const [wakeNotice, setWakeNotice] = useState<string | null>(null);
 
   const inputRef = useRef<HTMLInputElement>(null);
   const sendTextRef = useRef<(text: string) => void>(() => {});
+  const sentFromHereRef = useRef(false);
   const sessionIdRef = useRef<string | null>(null);
   sessionIdRef.current = sessionId;
 
   const voice = useVoice({
     onFinalTranscript: (transcript) => {
+      void playApertureEndChime();
       sendTextRef.current(transcript);
+    },
+  });
+
+  const wakeWord = useWakeWord({
+    enabled: voice.wakeWordEnabled,
+    paused: voice.listening || voice.transcribing || voice.speaking || isStreaming || !wsConnected,
+    phrasesCsv: voice.wakeWordPhrases,
+    acousticTemplates: voice.acousticTemplates,
+    acousticThreshold: voice.acousticThreshold,
+    endSilenceMs: voice.wakeSilenceMs,
+    micSensitivity: voice.micSensitivity,
+    onWake: ({ command }) => {
+      setCollapsed(false);
+      window.gladosOverlay?.show?.();
+      if (command) {
+        setWakeNotice(`Activado por voz → "${command.slice(0, 60)}"`);
+        setTimeout(() => setWakeNotice(null), 2800);
+        sendTextRef.current(command);
+      } else {
+        setWakeNotice("¡Te escucho! Habla ahora…");
+        setTimeout(() => setWakeNotice(null), 2600);
+        voice.startListening();
+      }
     },
   });
 
@@ -116,24 +148,36 @@ export function OverlayView({ config, sendWs, subscribeWs, wsConnected }: Overla
   useEffect(() => {
     const bridge = window.gladosOverlay;
     if (!bridge) return;
+    const voiceExtra = showVoicePanel ? 202 : 0;
     if (collapsed) {
       bridge.setHeight(76);
       return;
     }
     if (pendingHitl) {
-      bridge.setHeight(360);
+      bridge.setHeight(Math.min(620, 360 + voiceExtra));
       return;
     }
-    if (replyText || liveTools.length > 0 || errorText || voice.voiceError || isStreaming) {
-      bridge.setHeight(420);
+    if (replyText || liveTools.length > 0 || errorText || voice.voiceError || wakeWord.error || isStreaming) {
+      bridge.setHeight(Math.min(620, 420 + voiceExtra));
       return;
     }
     if (attachments.length > 0) {
-      bridge.setHeight(180);
+      bridge.setHeight(180 + voiceExtra);
       return;
     }
-    bridge.setHeight(138);
-  }, [collapsed, pendingHitl, replyText, liveTools.length, errorText, voice.voiceError, isStreaming, attachments.length]);
+    bridge.setHeight(138 + voiceExtra);
+  }, [
+    collapsed,
+    showVoicePanel,
+    pendingHitl,
+    replyText,
+    liveTools.length,
+    errorText,
+    voice.voiceError,
+    wakeWord.error,
+    isStreaming,
+    attachments.length,
+  ]);
 
   // Listen to Electron global hotkeys (Focus Input on Alt+Space, Kill Switch on Ctrl+Shift+Esc)
   useEffect(() => {
@@ -162,6 +206,10 @@ export function OverlayView({ config, sendWs, subscribeWs, wsConnected }: Overla
   // Subscribe to daemon WS events
   useEffect(() => {
     return subscribeWs((msg) => {
+      if (msg.type === "voice.prefs_updated") {
+        return;
+      }
+
       if (msg.type === "desktop.highlight") {
         window.gladosOverlay?.flashTarget(msg.x, msg.y, msg.label);
         return;
@@ -240,9 +288,13 @@ export function OverlayView({ config, sendWs, subscribeWs, wsConnected }: Overla
         case "chat.done":
           setIsStreaming(false);
           setReplyText(msg.message.content);
-          voice.speak(msg.message.content);
+          if (sentFromHereRef.current) {
+            sentFromHereRef.current = false;
+            voice.speak(msg.message.content);
+          }
           break;
         case "chat.error":
+          sentFromHereRef.current = false;
           setIsStreaming(false);
           setErrorText(msg.error);
           break;
@@ -272,6 +324,7 @@ export function OverlayView({ config, sendWs, subscribeWs, wsConnected }: Overla
     const text = raw.trim();
     if ((!text && attachments.length === 0) || !sessionId || isStreaming || !wsConnected) return;
     voice.stopSpeaking();
+    sentFromHereRef.current = true;
     const currentAttachments = [...attachments];
     setLastUserPrompt(
       text || currentAttachments.map((a) => `[Adjunto: ${a.name}]`).join(" ")
@@ -339,8 +392,30 @@ export function OverlayView({ config, sendWs, subscribeWs, wsConnected }: Overla
                   }`}
                 />
               </div>
-              <div className="text-[10px] font-mono text-slate-400 truncate">
-                {config.defaultModel} · Alt+Space · Kill: Ctrl+Shift+Esc
+              <div className="text-[10px] font-mono text-slate-400 truncate flex items-center gap-1.5">
+                <span className="truncate">{config.defaultModel}</span>
+                {wakeNotice ? (
+                  <span className="text-[#00c8ff] font-semibold truncate">· {wakeNotice}</span>
+                ) : wakeWord.active ? (
+                  <span
+                    className={`truncate ${
+                      wakeWord.capturing
+                        ? "text-[#00c8ff]"
+                        : wakeWord.checking
+                          ? "text-[#ff8c1a]"
+                          : "text-emerald-400"
+                    }`}
+                  >
+                    ·{" "}
+                    {wakeWord.capturing
+                      ? "Oyendo voz…"
+                      : wakeWord.checking
+                        ? "Verificando…"
+                        : "Oye GLaDOS"}
+                  </span>
+                ) : (
+                  <span>· Alt+Space</span>
+                )}
               </div>
             </div>
           </div>
@@ -369,6 +444,25 @@ export function OverlayView({ config, sendWs, subscribeWs, wsConnected }: Overla
 
             <button
               type="button"
+              onClick={() => voice.setWakeWordEnabled((v) => !v)}
+              className={`p-1.5 rounded-md border cursor-pointer ${
+                voice.wakeWordEnabled
+                  ? wakeWord.checking
+                    ? "bg-amber-950/60 border-[#ff8c1a] text-[#ff8c1a]"
+                    : "bg-cyan-950/60 border-[#00c8ff]/70 text-[#00c8ff]"
+                  : "bg-[#171c28] border-[#252e40] text-slate-400 hover:text-slate-200"
+              }`}
+              title={
+                voice.wakeWordEnabled
+                  ? 'Wake Word activo ("Hey GLaDOS" / "Oye GLaDOS") — clic para pausar'
+                  : 'Activar Wake Word ("Hey GLaDOS" / "Oye GLaDOS")'
+              }
+            >
+              <Ear className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              type="button"
               onClick={() =>
                 voice.speaking ? voice.stopSpeaking() : voice.setVoiceOutputEnabled((v) => !v)
               }
@@ -384,6 +478,19 @@ export function OverlayView({ config, sendWs, subscribeWs, wsConnected }: Overla
               ) : (
                 <VolumeX className="w-3.5 h-3.5" />
               )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowVoicePanel((v) => !v)}
+              className={`p-1.5 rounded-md border cursor-pointer ${
+                showVoicePanel || voice.handsFreeMode || voice.gladosEffect
+                  ? "bg-[#1a2232] border-[#ff8c1a]/60 text-[#ff8c1a]"
+                  : "bg-[#171c28] border-[#252e40] text-slate-400 hover:text-slate-200"
+              }`}
+              title="Controles rápidos de voz, manos libres y filtro GLaDOS"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
             </button>
 
             <button
@@ -425,6 +532,148 @@ export function OverlayView({ config, sendWs, subscribeWs, wsConnected }: Overla
 
         {!collapsed && (
           <>
+            {/* Quick Voice, Hands-Free & Wake Word Drawer */}
+            {showVoicePanel && (
+              <div className="px-3 py-2.5 border-b border-[#252e40] bg-[#0b0f17] space-y-2 text-[11px]">
+                <div className="grid grid-cols-3 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => voice.setWakeWordEnabled((v) => !v)}
+                    className={`px-2 py-1.5 rounded-lg border font-medium flex items-center justify-center gap-1 cursor-pointer ${
+                      voice.wakeWordEnabled
+                        ? "bg-cyan-950/60 border-[#00c8ff]/70 text-cyan-200"
+                        : "bg-[#141925] border-[#252e40] text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    <Ear className="w-3 h-3" />
+                    Wake Word
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = !voice.handsFreeMode;
+                      voice.setHandsFreeMode(next);
+                      if (next && !voice.voiceOutputEnabled) {
+                        voice.setVoiceOutputEnabled(true);
+                      }
+                    }}
+                    className={`px-2 py-1.5 rounded-lg border font-medium flex items-center justify-center gap-1 cursor-pointer ${
+                      voice.handsFreeMode
+                        ? "bg-emerald-950/60 border-emerald-500/70 text-emerald-200"
+                        : "bg-[#141925] border-[#252e40] text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    <Radio className="w-3 h-3" />
+                    Manos libres
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => voice.setGladosEffect((v) => !v)}
+                    className={`px-2 py-1.5 rounded-lg border font-medium flex items-center justify-center gap-1 cursor-pointer ${
+                      voice.gladosEffect
+                        ? "bg-amber-950/60 border-[#ff8c1a]/70 text-amber-200"
+                        : "bg-[#141925] border-[#252e40] text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    <Sparkles className="w-3 h-3" />
+                    Filtro GLaDOS
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <select
+                    value={voice.ttsEngine}
+                    onChange={(e) => voice.setTtsEngine(e.target.value as TtsEngine)}
+                    className="px-2 py-1 rounded-md bg-[#141925] border border-[#252e40] text-[11px] text-slate-200 focus:outline-none"
+                  >
+                    <option value="edge-neural">TTS: Neuronal (Edge)</option>
+                    <option value="browser">TTS: Navegador (Offline)</option>
+                  </select>
+
+                  <select
+                    value={voice.neuralVoice}
+                    disabled={voice.ttsEngine !== "edge-neural"}
+                    onChange={(e) => voice.setNeuralVoice(e.target.value)}
+                    className="px-2 py-1 rounded-md bg-[#141925] border border-[#252e40] text-[11px] text-slate-200 focus:outline-none disabled:opacity-40"
+                  >
+                    {voice.neuralVoices.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="flex items-center gap-2 text-[10px] text-slate-400">
+                  <span>Vel: {voice.rate.toFixed(2)}x</span>
+                  <input
+                    type="range"
+                    min={0.7}
+                    max={1.45}
+                    step={0.05}
+                    value={voice.rate}
+                    onChange={(e) => voice.setRate(Number(e.target.value))}
+                    className="flex-1 accent-[#ff8c1a]"
+                  />
+                  {voice.wakeWordEnabled && (
+                    <button
+                      type="button"
+                      onClick={() => void playApertureWakeChime()}
+                      className="text-cyan-300 hover:text-white font-mono shrink-0 underline cursor-pointer"
+                      title="Probar el sonido de activación"
+                    >
+                      Probar tono
+                    </button>
+                  )}
+                </div>
+
+                {voice.wakeWordEnabled && (
+                  <div className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg bg-[#111622] border border-[#222b3e] text-[10px]">
+                    <span className="text-slate-400 truncate">
+                      {voice.acousticTemplates.length > 0 && (
+                        <span className="text-emerald-300 font-mono mr-1.5">
+                          🎙️{voice.acousticTemplates.length}
+                          {wakeWord.lastAcousticDist !== null
+                            ? ` (${wakeWord.lastAcousticDist.toFixed(2)}/${voice.acousticThreshold.toFixed(2)})`
+                            : ""}
+                        </span>
+                      )}
+                      Oído:{" "}
+                      <span className="font-mono text-slate-200">
+                        {wakeWord.lastHeard ?? "(esperando voz…)"}
+                      </span>
+                    </span>
+                    {wakeWord.lastHeard && wakeWord.lastHeard !== "(silencio)" && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const cleanPhrase = wakeWord.lastHeard!
+                            .replace(/^[¡¿"'.,!?\s]+|[¡¿"'.,!?\s]+$/g, "")
+                            .trim();
+                          if (cleanPhrase.length < 3) return;
+                          const existing = voice.wakeWordPhrases
+                            .split(",")
+                            .map((p) => p.trim())
+                            .filter(Boolean);
+                          if (!existing.some((p) => p.toLowerCase() === cleanPhrase.toLowerCase())) {
+                            voice.setWakeWordPhrases([...existing, cleanPhrase].join(", "));
+                          }
+                          setWakeNotice(`Aprendido: "${cleanPhrase}"`);
+                          setTimeout(() => setWakeNotice(null), 2600);
+                        }}
+                        className="px-2 py-0.5 rounded bg-cyan-950/70 hover:bg-cyan-900 border border-[#00c8ff]/60 text-cyan-200 font-semibold shrink-0 cursor-pointer"
+                        title="Añade esta transcripción a tus frases de activación para que siempre dispare"
+                      >
+                        + Aprender
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Command Input Row */}
             <div className="p-2.5 flex items-center gap-1.5 bg-[#11151e]">
               <input
@@ -444,7 +693,13 @@ export function OverlayView({ config, sendWs, subscribeWs, wsConnected }: Overla
               <button
                 type="button"
                 disabled={!voice.sttSupported || voice.transcribing || isStreaming || !wsConnected}
-                onClick={voice.toggleListening}
+                onClick={() => {
+                  if (!voice.listening) {
+                    void playApertureWakeChime().then(() => voice.startListening());
+                  } else {
+                    voice.stopListening();
+                  }
+                }}
                 className={`h-9 w-9 shrink-0 rounded-lg border flex items-center justify-center cursor-pointer disabled:opacity-40 ${
                   voice.transcribing
                     ? "bg-amber-500/20 border-[#ff8c1a] text-[#ff8c1a]"
@@ -511,7 +766,11 @@ export function OverlayView({ config, sendWs, subscribeWs, wsConnected }: Overla
                     dispatchMessage(input);
                   }
                 }}
-                placeholder="Pídele algo a GLaDOS, pega captura (Ctrl+V) o pulsa el micro…"
+                placeholder={
+                  wakeWord.active && wakeWord.lastHeard
+                    ? `Di "Oye GLaDOS"… (último oído: "${wakeWord.lastHeard.slice(0, 36)}")`
+                    : 'Pídele algo a GLaDOS, pega captura (Ctrl+V) o pulsa el micro…'
+                }
                 className="flex-1 h-9 px-3 rounded-lg bg-[#090b10] border border-[#252e40] focus:border-[#ff8c1a] text-xs text-white placeholder-slate-500 focus:outline-none select-text"
               />
 
@@ -631,9 +890,9 @@ export function OverlayView({ config, sendWs, subscribeWs, wsConnected }: Overla
                   </div>
                 )}
 
-                {(errorText || voice.voiceError) && (
+                {(errorText || voice.voiceError || wakeWord.error) && (
                   <div className="p-2 rounded-lg bg-red-950/50 border border-red-700/60 text-red-200 text-xs">
-                    {errorText ?? voice.voiceError}
+                    {errorText ?? voice.voiceError ?? wakeWord.error}
                   </div>
                 )}
 

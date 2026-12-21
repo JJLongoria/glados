@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+export * from "./acoustic-wake.js";
+
 // ============================================================================
 // Providers & Models
 // ============================================================================
@@ -540,6 +542,10 @@ export const ServerWsMessageSchema = z.discriminatedUnion("type", [
     action: z.enum(["show", "hide", "quit"]),
   }),
   z.object({
+    type: z.literal("voice.prefs_updated"),
+    prefs: z.record(z.string(), z.unknown()),
+  }),
+  z.object({
     type: z.literal("cron.notification"),
     jobId: z.string(),
     runId: z.string(),
@@ -697,4 +703,141 @@ export const SystemTelemetrySchema = z.object({
   pendingMemoryMessages: z.number(),
 });
 export type SystemTelemetry = z.infer<typeof SystemTelemetrySchema>;
+
+// ============================================================================
+// Wake Word Matching ("Hey GLaDOS" / "Oye GLaDOS") — shared pure helper
+// ============================================================================
+
+export interface WakeWordMatchResult {
+  matched: boolean;
+  trigger: string | null;
+  command: string;
+}
+
+function stripDiacritics(input: string): string {
+  return input.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function levenshtein(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  const dp: number[] = Array.from({ length: n + 1 }, (_, j) => j);
+  for (let i = 1; i <= m; i++) {
+    let prev = dp[0]!;
+    dp[0] = i;
+    for (let j = 1; j <= n; j++) {
+      const temp = dp[j]!;
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      dp[j] = Math.min(dp[j]! + 1, dp[j - 1]! + 1, prev + cost);
+      prev = temp;
+    }
+  }
+  return dp[n]!;
+}
+
+const WAKE_PREFIX_FUZZY_REGEX =
+  /(?:^|[\s,¡!¿?.:;])(?:hey|hei|ey|oye|oyes|hoy|oiga|olla|hola|ok|okay|despierta|escucha)\s*,?\s*([a-z]{3,10})(?:\s+([a-z]{2,4}))?/gi;
+
+const DEFAULT_WAKE_PATTERNS: Array<{ label: string; regex: RegExp }> = [
+  // Explicit trigger prefixes + GLaDOS (including real fast-speech whisper-base ES phonetic fusions)
+  {
+    label: "oye/hey glados",
+    regex:
+      /(?:^|[\s,¡!¿?.:;])(?:hey|hei|ey|oye|oyes|hoy|oiga|olla|hola|ok|okay|despierta|escucha)\s*,?\s*(?:gla\s*dos|glados|gladus|gladys|gladis|glatos|glado|clados|claudos|blados|grados|la\s*dos|el\s*lado|lados|helados|hablados|alados|llegados|llega\s*dos|dados|glaubos|glaucos|glador|claros)\b/i,
+  },
+  // Common full-phrase ES fusion when saying "Oye GLaDOS" fast: "a llegados" / "llega dos"
+  {
+    label: "oye glados (es)",
+    regex: /^\s*[¡¿]?\s*(?:a\s+llegados|a\s+llega\s+dos|llega\s+dos|allegados)\b/i,
+  },
+  // Direct "GLaDOS, ..." at start of utterance (exact/close phonetic only, never common words like "grados"/"lados")
+  {
+    label: "glados",
+    regex: /^\s*[¡¿]?\s*(?:gla\s*dos|glados|gladus|gladys|gladis|clados|claudos|glatos)\b/i,
+  },
+];
+
+/**
+ * Checks whether a Whisper/WebSpeech transcript contains a GLaDOS wake phrase
+ * and extracts any trailing spoken command from the same utterance.
+ */
+export function matchWakeWord(
+  rawTranscript: string,
+  customPhrases?: string[]
+): WakeWordMatchResult {
+  const cleaned = rawTranscript.trim();
+  if (!cleaned) {
+    return { matched: false, trigger: null, command: "" };
+  }
+
+  const normalized = stripDiacritics(cleaned);
+
+  // Build candidate regexes: user custom phrases first, then built-in Aperture wake triggers
+  const candidates: Array<{ label: string; regex: RegExp }> = [];
+  if (customPhrases && customPhrases.length > 0) {
+    for (const rawPhrase of customPhrases) {
+      const phrase = stripDiacritics(rawPhrase.trim()).toLowerCase();
+      if (phrase.length < 3) continue;
+      const pattern = phrase
+        .split(/\s+/)
+        .map((tok) => escapeRegExp(tok))
+        .join("\\s+");
+      candidates.push({
+        label: rawPhrase.trim(),
+        regex: new RegExp(`(?:^|[\\s,¡!¿?.:;])${pattern}\\b`, "i"),
+      });
+    }
+  }
+  candidates.push(...DEFAULT_WAKE_PATTERNS);
+
+  for (const cand of candidates) {
+    const m = cand.regex.exec(normalized);
+    if (!m) continue;
+    const matchEnd = m.index + m[0].length;
+    // Slice trailing command from the original text (preserving accents/casing)
+    const afterNorm = normalized.slice(matchEnd).replace(/^[\s,.:;!?¡¿-]+/, "").trim();
+    const afterOrig = cleaned.slice(Math.min(cleaned.length, matchEnd)).replace(/^[\s,.:;!?¡¿-]+/, "").trim();
+    const command = afterOrig.length >= afterNorm.length - 2 ? afterOrig : afterNorm;
+    return {
+      matched: true,
+      trigger: cand.label,
+      command,
+    };
+  }
+
+  // Fuzzy phonetic fallback ONLY after an explicit wake prefix ("Oye <word>" with edit distance <= 2 from "glados")
+  WAKE_PREFIX_FUZZY_REGEX.lastIndex = 0;
+  let fm: RegExpExecArray | null;
+  while ((fm = WAKE_PREFIX_FUZZY_REGEX.exec(normalized)) !== null) {
+    const w1 = (fm[1] ?? "").toLowerCase();
+    const w2 = (fm[2] ?? "").toLowerCase();
+    const combined = w2 ? `${w1}${w2}` : "";
+    const matchSingle = w1.length >= 4 && levenshtein(w1, "glados") <= 2;
+    const matchCombined =
+      combined.length >= 5 && combined.length <= 8 && levenshtein(combined, "glados") <= 2;
+    if (matchSingle || matchCombined) {
+      const consumedLen = matchSingle
+        ? fm[0].length - (fm[2] ? fm[0].slice(fm[0].lastIndexOf(fm[2])).length : 0)
+        : fm[0].length;
+      const matchEnd = fm.index + consumedLen;
+      const afterOrig = cleaned
+        .slice(Math.min(cleaned.length, matchEnd))
+        .replace(/^[\s,.:;!?¡¿-]+/, "")
+        .trim();
+      return {
+        matched: true,
+        trigger: "oye/hey glados (fuzzy)",
+        command: afterOrig,
+      };
+    }
+  }
+
+  return { matched: false, trigger: null, command: "" };
+}
 

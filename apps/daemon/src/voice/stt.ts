@@ -100,16 +100,37 @@ export function cleanWhisperTranscript(raw: string): string {
   return cleaned;
 }
 
+export const AVAILABLE_WHISPER_MODELS = [
+  {
+    id: "onnx-community/whisper-base",
+    label: "Whisper Base (Rápido · ~74M q8)",
+    description: "Muy rápido (~0.4s), ideal para hardware ligero.",
+  },
+  {
+    id: "Xenova/whisper-small",
+    label: "Whisper Small (Alta precisión español · ~244M q8)",
+    description: "Mucho más preciso en español rápido y nombres propios (~0.9s).",
+  },
+] as const;
+
 export class LocalWhisperStt {
-  private readonly modelId: string;
+  private modelId: string;
   private readonly cacheDir: string;
+  private readonly modelPrefFile: string;
   private pipelineInstance: AsrPipeline | null = null;
   private loadingPromise: Promise<AsrPipeline> | null = null;
   private lastError: string | null = null;
 
   constructor(homeDir: string, modelId?: string) {
-    this.modelId = modelId ?? process.env.GLADOS_WHISPER_MODEL ?? "onnx-community/whisper-base";
     this.cacheDir = path.join(homeDir, "models");
+    this.modelPrefFile = path.join(homeDir, "whisper-model.txt");
+    let persisted: string | undefined;
+    if (!modelId && fs.existsSync(this.modelPrefFile)) {
+      const raw = fs.readFileSync(this.modelPrefFile, "utf8").trim();
+      if (raw) persisted = raw;
+    }
+    this.modelId =
+      modelId ?? process.env.GLADOS_WHISPER_MODEL ?? persisted ?? "onnx-community/whisper-base";
   }
 
   getStatus(): SttStatus {
@@ -120,6 +141,50 @@ export class LocalWhisperStt {
       cacheDir: this.cacheDir,
       error: this.lastError,
     };
+  }
+
+  async setModel(nextModelId: string): Promise<SttStatus> {
+    const clean = nextModelId.trim();
+    if (!clean) throw new Error("Model ID cannot be empty.");
+    const prevModelId = this.modelId;
+    const prevPipeline = this.pipelineInstance;
+
+    if (clean !== this.modelId) {
+      this.modelId = clean;
+      this.pipelineInstance = null;
+      this.loadingPromise = null;
+      this.lastError = null;
+    }
+
+    try {
+      await this.ensureLoaded();
+      fs.mkdirSync(path.dirname(this.modelPrefFile), { recursive: true });
+      fs.writeFileSync(this.modelPrefFile, clean + "\n", "utf8");
+      return this.getStatus();
+    } catch (err) {
+      // Roll back to previous working model so we never persist a broken selection
+      this.modelId = prevModelId;
+      this.pipelineInstance = prevPipeline;
+      this.loadingPromise = null;
+      throw err;
+    }
+  }
+
+  private getDtypeCandidates(): Array<
+    "q8" | "fp32" | { encoder_model: "fp32" | "q8"; decoder_model_merged: "q4" | "q8" | "fp32" }
+  > {
+    if (this.modelId.startsWith("Xenova/")) {
+      return ["q8", "fp32"];
+    }
+    if (this.modelId.includes("whisper-small") || this.modelId.includes("whisper-medium")) {
+      return [
+        { encoder_model: "fp32", decoder_model_merged: "q4" },
+        { encoder_model: "fp32", decoder_model_merged: "q8" },
+        "q8",
+        "fp32",
+      ];
+    }
+    return ["q8", { encoder_model: "fp32", decoder_model_merged: "q4" }, "fp32"];
   }
 
   async ensureLoaded(): Promise<AsrPipeline> {
@@ -133,19 +198,32 @@ export class LocalWhisperStt {
       try {
         const transformers = await import("@huggingface/transformers");
         transformers.env.cacheDir = this.cacheDir;
+        transformers.env.useFSCache = true;
+        transformers.env.useBrowserCache = false;
         transformers.env.allowLocalModels = true;
+        transformers.env.allowRemoteModels = true;
 
-        const asr = (await transformers.pipeline(
-          "automatic-speech-recognition",
-          this.modelId,
-          {
-            dtype: "q8",
-            device: "cpu",
+        const candidates = this.getDtypeCandidates();
+        let lastErr: unknown = null;
+        for (const dtype of candidates) {
+          try {
+            const asr = (await transformers.pipeline(
+              "automatic-speech-recognition",
+              this.modelId,
+              {
+                dtype: dtype as never,
+                device: "cpu",
+                cache_dir: this.cacheDir,
+              }
+            )) as unknown as AsrPipeline;
+
+            this.pipelineInstance = asr;
+            return asr;
+          } catch (err) {
+            lastErr = err;
           }
-        )) as unknown as AsrPipeline;
-
-        this.pipelineInstance = asr;
-        return asr;
+        }
+        throw lastErr ?? new Error(`No se pudo cargar el modelo Whisper ${this.modelId}`);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         this.lastError = message;
