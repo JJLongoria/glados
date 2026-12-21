@@ -9,11 +9,29 @@ import type {
   CronJob,
   CronRun,
   CronScheduleType,
+  FileCheckpoint,
   GlobalSearchChatHit,
   SessionCompaction,
   SubagentActivity,
   ToolCallRecord,
 } from "@glados/shared";
+
+interface FileCheckpointRow {
+  id: string;
+  session_id: string;
+  message_id: string;
+  tool_name: string;
+  file_path: string;
+  existed_before: number;
+  before_content: string | null;
+  after_content: string | null;
+  created_at: string;
+}
+
+export interface StoredFileCheckpoint extends FileCheckpoint {
+  beforeContent: string | null;
+  afterContent: string | null;
+}
 
 interface CompactionRow {
   id: string;
@@ -70,6 +88,7 @@ interface SessionRow {
   title: string;
   agent_name: string;
   model_override: string | null;
+  project_id: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -216,7 +235,30 @@ export class GladosDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_session_compactions_session_created
         ON session_compactions(session_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS file_checkpoints (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        message_id TEXT NOT NULL,
+        tool_name TEXT NOT NULL,
+        file_path TEXT NOT NULL,
+        existed_before INTEGER NOT NULL,
+        before_content TEXT,
+        after_content TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_file_checkpoints_session_created
+        ON file_checkpoints(session_id, created_at ASC);
     `);
+
+    // Idempotent column migration for existing SQLite databases: add sessions.project_id
+    const cols = this.db
+      .prepare(`PRAGMA table_info(sessions)`)
+      .all() as unknown as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === "project_id")) {
+      this.db.exec(`ALTER TABLE sessions ADD COLUMN project_id TEXT;`);
+    }
   }
 
   close(): void {
@@ -235,25 +277,28 @@ export class GladosDatabase {
     title?: string;
     agentName?: string;
     modelOverride?: string;
+    projectId?: string | null;
   }): ChatSession {
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
     const title = params?.title?.trim() || "Nueva prueba";
     const agentName = params?.agentName || "glados";
     const modelOverride = params?.modelOverride ?? null;
+    const projectId = params?.projectId ?? null;
 
     this.db
       .prepare(
-        `INSERT INTO sessions (id, title, agent_name, model_override, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?)`
+        `INSERT INTO sessions (id, title, agent_name, model_override, project_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
       )
-      .run(id, title, agentName, modelOverride, now, now);
+      .run(id, title, agentName, modelOverride, projectId, now, now);
 
     return {
       id,
       title,
       agentName,
       modelOverride: modelOverride ?? undefined,
+      projectId,
       createdAt: now,
       updatedAt: now,
     };
@@ -268,6 +313,7 @@ export class GladosDatabase {
       title: row.title,
       agentName: row.agent_name,
       modelOverride: row.model_override ?? undefined,
+      projectId: row.project_id ?? null,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     }));
@@ -283,6 +329,7 @@ export class GladosDatabase {
       title: row.title,
       agentName: row.agent_name,
       modelOverride: row.model_override ?? undefined,
+      projectId: row.project_id ?? null,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -290,7 +337,12 @@ export class GladosDatabase {
 
   updateSession(
     id: string,
-    patch: { title?: string; agentName?: string; modelOverride?: string | null }
+    patch: {
+      title?: string;
+      agentName?: string;
+      modelOverride?: string | null;
+      projectId?: string | null;
+    }
   ): ChatSession | undefined {
     const existing = this.getSession(id);
     if (!existing) return undefined;
@@ -301,13 +353,15 @@ export class GladosDatabase {
       patch.modelOverride === undefined
         ? existing.modelOverride ?? null
         : patch.modelOverride;
+    const projectId =
+      patch.projectId === undefined ? existing.projectId ?? null : patch.projectId;
 
     this.db
       .prepare(
-        `UPDATE sessions SET title = ?, agent_name = ?, model_override = ?, updated_at = ?
+        `UPDATE sessions SET title = ?, agent_name = ?, model_override = ?, project_id = ?, updated_at = ?
          WHERE id = ?`
       )
-      .run(title, agentName, modelOverride, now, id);
+      .run(title, agentName, modelOverride, projectId, now, id);
 
     return this.getSession(id);
   }
@@ -893,6 +947,95 @@ export class GladosDatabase {
       .prepare(`SELECT * FROM session_compactions WHERE session_id = ? ORDER BY created_at ASC`)
       .all(sessionId) as unknown as CompactionRow[];
     return rows.map((r) => this.mapCompactionRow(r));
+  }
+
+  // ==========================================================================
+  // File Checkpoints & Session Truncation (Phase 12 — Claude Code Rewind)
+  // ==========================================================================
+
+  private mapCheckpointRow(row: FileCheckpointRow): StoredFileCheckpoint {
+    return {
+      id: row.id,
+      sessionId: row.session_id,
+      messageId: row.message_id,
+      toolName: row.tool_name,
+      filePath: row.file_path,
+      existedBefore: row.existed_before === 1,
+      sizeBefore: row.before_content ? Buffer.byteLength(row.before_content, "utf8") : 0,
+      sizeAfter: row.after_content ? Buffer.byteLength(row.after_content, "utf8") : 0,
+      beforeContent: row.before_content,
+      afterContent: row.after_content,
+      createdAt: row.created_at,
+    };
+  }
+
+  recordFileCheckpoint(input: {
+    sessionId: string;
+    messageId: string;
+    toolName: string;
+    filePath: string;
+    existedBefore: boolean;
+    beforeContent: string | null;
+    afterContent: string | null;
+  }): StoredFileCheckpoint {
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO file_checkpoints (
+          id, session_id, message_id, tool_name, file_path, existed_before,
+          before_content, after_content, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.sessionId,
+        input.messageId,
+        input.toolName,
+        input.filePath,
+        input.existedBefore ? 1 : 0,
+        input.beforeContent,
+        input.afterContent,
+        now
+      );
+    const row = this.db
+      .prepare(`SELECT * FROM file_checkpoints WHERE id = ?`)
+      .get(id) as unknown as FileCheckpointRow;
+    return this.mapCheckpointRow(row);
+  }
+
+  listFileCheckpoints(sessionId: string): StoredFileCheckpoint[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM file_checkpoints WHERE session_id = ? ORDER BY created_at ASC`)
+      .all(sessionId) as unknown as FileCheckpointRow[];
+    return rows.map((r) => this.mapCheckpointRow(r));
+  }
+
+  deleteFileCheckpointsByIds(ids: string[]): void {
+    const stmt = this.db.prepare(`DELETE FROM file_checkpoints WHERE id = ?`);
+    for (const id of ids) {
+      stmt.run(id);
+    }
+  }
+
+  truncateMessagesByIds(sessionId: string, messageIds: string[]): number {
+    if (messageIds.length === 0) return 0;
+    const delMsg = this.db.prepare(`DELETE FROM messages WHERE session_id = ? AND id = ?`);
+    const delFts = this.db.prepare(`DELETE FROM messages_fts WHERE session_id = ? AND message_id = ?`);
+    const delComp = this.db.prepare(
+      `DELETE FROM session_compactions WHERE session_id = ? AND cutoff_message_id = ?`
+    );
+    let removed = 0;
+    for (const id of messageIds) {
+      const res = delMsg.run(sessionId, id);
+      delFts.run(sessionId, id);
+      delComp.run(sessionId, id);
+      removed += Number(res.changes);
+    }
+    this.db
+      .prepare(`UPDATE sessions SET updated_at = ? WHERE id = ?`)
+      .run(new Date().toISOString(), sessionId);
+    return removed;
   }
 }
 

@@ -8,7 +8,9 @@ import {
   ChevronRight,
   Cpu,
   FileArchive,
+  FileCode2,
   FileText,
+  FolderKanban,
   GitBranch,
   Image as ImageIcon,
   Loader2,
@@ -18,6 +20,7 @@ import {
   Monitor,
   Paperclip,
   Plus,
+  RotateCcw,
   Send,
   Shield,
   ShieldAlert,
@@ -38,7 +41,10 @@ import type {
   GladosConfig,
   HitlDecision,
   PermissionMode,
+  ProjectDefinition,
   PublicProviderStatus,
+  RewindMode,
+  RewindPreview,
   ServerWsMessage,
   SessionCompaction,
   SessionContextStatus,
@@ -61,12 +67,18 @@ interface ChatViewProps {
   config: GladosConfig;
   providers: PublicProviderStatus[];
   agents: AgentDefinition[];
+  projects: ProjectDefinition[];
+  projectScope?: ProjectDefinition;
+  isVisible?: boolean;
   onRefreshConfig: () => Promise<void>;
+  onOpenProjects?: (projectId?: string) => void;
   sendWs: (payload: unknown) => void;
   subscribeWs: (handler: (msg: ServerWsMessage) => void) => () => void;
   wsConnected: boolean;
   externalSelectSession?: { id: string; nonce: number } | null;
   externalNewSessionNonce?: number;
+  externalNewProjectChat?: { project: ProjectDefinition; nonce: number } | null;
+  externalInjectText?: { text: string; nonce: number } | null;
 }
 
 function ToolCallCard({ item }: { item: ToolCallRecord }) {
@@ -164,12 +176,18 @@ export function ChatView({
   config,
   providers,
   agents,
+  projects,
+  projectScope,
+  isVisible = true,
   onRefreshConfig,
+  onOpenProjects,
   sendWs,
   subscribeWs,
   wsConnected,
   externalSelectSession,
   externalNewSessionNonce,
+  externalNewProjectChat,
+  externalInjectText,
 }: ChatViewProps) {
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
@@ -190,8 +208,16 @@ export function ChatView({
   const [uploadingAttachment, setUploadingAttachment] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const [selectedAgent, setSelectedAgent] = useState<string>("glados");
-  const [modelOverride, setModelOverride] = useState<string>("");
+  const [selectedAgent, setSelectedAgent] = useState<string>(projectScope?.defaultAgent || "glados");
+  const [modelOverride, setModelOverride] = useState<string>(projectScope?.defaultModel || "");
+  const [selectedProjectId, setSelectedProjectId] = useState<string>(projectScope?.id || "");
+  const [sessionFilter, setSessionFilter] = useState<"all" | "global" | "projects">("all");
+  const [rewindModal, setRewindModal] = useState<{
+    targetMessage: ChatMessage;
+    preview: RewindPreview;
+  } | null>(null);
+  const [rewinding, setRewinding] = useState(false);
+  const [rewindNotice, setRewindNotice] = useState<string | null>(null);
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(config.permissionMode);
   const [desktopMode, setDesktopMode] = useState<DesktopMode>("off");
   const [voiceSettingsOpen, setVoiceSettingsOpen] = useState(false);
@@ -252,22 +278,47 @@ export function ChatView({
 
   const loadSessions = async (selectId?: string) => {
     const res = await api.listSessions();
-    if (res.sessions.length === 0) {
-      const created = await api.createSession({ title: "Nueva prueba" });
+    const scoped = projectScope
+      ? res.sessions.filter((s) => s.projectId === projectScope.id)
+      : res.sessions;
+
+    if (scoped.length === 0) {
+      const created = await api.createSession({
+        title: projectScope ? `${projectScope.name} · Hilo 1` : "Nueva prueba",
+        agentName: projectScope?.defaultAgent || "glados",
+        modelOverride: projectScope?.defaultModel || undefined,
+        projectId: projectScope ? projectScope.id : null,
+      });
       setSessions([created.session]);
       setActiveSessionId(created.session.id);
       setMessages([]);
+      setCompactions([]);
       return;
     }
-    setSessions(res.sessions);
-    const targetId = selectId ?? activeSessionId ?? res.sessions[0]!.id;
+    setSessions(scoped);
+    const keepCurrent = activeSessionId && scoped.some((s) => s.id === activeSessionId);
+    const targetId =
+      selectId && scoped.some((s) => s.id === selectId)
+        ? selectId
+        : keepCurrent
+          ? activeSessionId
+          : scoped[0]!.id;
     setActiveSessionId(targetId);
   };
 
   useEffect(() => {
     void loadSessions();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [projectScope?.id, isVisible]);
+
+  useEffect(() => {
+    if (externalInjectText?.text) {
+      setInput((prev) => {
+        const trimmed = prev.trimEnd();
+        return trimmed ? `${trimmed} ${externalInjectText.text}` : externalInjectText.text;
+      });
+    }
+  }, [externalInjectText]);
 
   useEffect(() => {
     if (externalSelectSession?.id) {
@@ -276,15 +327,60 @@ export function ChatView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [externalSelectSession]);
 
+  const activeProject = useMemo(
+    () => projectScope ?? projects.find((p) => p.id === selectedProjectId) ?? null,
+    [projectScope, projects, selectedProjectId]
+  );
+
+  const visibleSessions = useMemo(() => {
+    if (projectScope) return sessions;
+    if (sessionFilter === "global") return sessions.filter((s) => !s.projectId);
+    if (sessionFilter === "projects") return sessions.filter((s) => Boolean(s.projectId));
+    return sessions;
+  }, [projectScope, sessions, sessionFilter]);
+
+  const projectById = useMemo(() => {
+    const map = new Map<string, ProjectDefinition>();
+    for (const p of projects) map.set(p.id, p);
+    return map;
+  }, [projects]);
+
   useEffect(() => {
     if (externalNewSessionNonce && externalNewSessionNonce > 0) {
-      void api.createSession({ title: "Nueva prueba" }).then((created) => {
+      void api
+        .createSession({
+          title: "Nueva prueba",
+          projectId: selectedProjectId || null,
+        })
+        .then((created) => {
+          setSessions((prev) => [created.session, ...prev]);
+          setActiveSessionId(created.session.id);
+          setMessages([]);
+        });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [externalNewSessionNonce]);
+
+  useEffect(() => {
+    if (!externalNewProjectChat) return;
+    const { project } = externalNewProjectChat;
+    void api
+      .createSession({
+        title: `${project.name} · Nueva prueba`,
+        agentName: project.defaultAgent || "glados",
+        modelOverride: project.defaultModel || undefined,
+        projectId: project.id,
+      })
+      .then((created) => {
         setSessions((prev) => [created.session, ...prev]);
         setActiveSessionId(created.session.id);
+        setSelectedProjectId(project.id);
+        setSelectedAgent(project.defaultAgent || "glados");
+        setModelOverride(project.defaultModel || "");
         setMessages([]);
+        setCompactions([]);
       });
-    }
-  }, [externalNewSessionNonce]);
+  }, [externalNewProjectChat]);
 
   const refreshContext = async (sessionId: string, model?: string) => {
     try {
@@ -301,10 +397,12 @@ export function ChatView({
     void api.getSessionMessages(activeSessionId).then((res) => {
       setMessages(res.messages);
       setCompactions(res.compactions ?? []);
-      const nextModel = res.session.modelOverride ?? "";
+      const nextModel = res.session.modelOverride ?? projectScope?.defaultModel ?? "";
       setModelOverride(nextModel);
-      setSelectedAgent(res.session.agentName || "glados");
+      setSelectedAgent(res.session.agentName || projectScope?.defaultAgent || "glados");
+      setSelectedProjectId(projectScope ? projectScope.id : (res.session.projectId ?? ""));
       setStreamError(null);
+      setRewindNotice(null);
       void refreshContext(activeSessionId, nextModel || config.defaultModel);
     });
   }, [activeSessionId, config.defaultModel]);
@@ -432,7 +530,13 @@ export function ChatView({
             sentFromHereRef.current = false;
             voice.speak(msg.message.content);
           }
-          void api.listSessions().then((r) => setSessions(r.sessions));
+          void api.listSessions().then((r) => {
+            setSessions(
+              projectScope
+                ? r.sessions.filter((s) => s.projectId === projectScope.id)
+                : r.sessions
+            );
+          });
           if (activeSessionId) {
             void refreshContext(activeSessionId, modelOverride || config.defaultModel);
           }
@@ -448,15 +552,73 @@ export function ChatView({
   }, [activeSessionId, subscribeWs]);
 
   const handleNewSession = async () => {
+    const targetProject = projectScope ?? activeProject;
     const created = await api.createSession({
-      title: "Nueva prueba",
-      agentName: selectedAgent,
-      modelOverride: modelOverride || undefined,
+      title: targetProject ? `${targetProject.name} · Hilo ${sessions.length + 1}` : "Nueva prueba",
+      agentName: projectScope?.defaultAgent || selectedAgent,
+      modelOverride: (projectScope?.defaultModel || modelOverride) || undefined,
+      projectId: projectScope ? projectScope.id : (selectedProjectId || null),
     });
     setSessions((prev) => [created.session, ...prev]);
     setActiveSessionId(created.session.id);
     setMessages([]);
+    setCompactions([]);
     setStreamError(null);
+  };
+
+  const handleProjectChange = (nextProjectId: string) => {
+    setSelectedProjectId(nextProjectId);
+    if (activeSessionId) {
+      void api.updateSession(activeSessionId, { projectId: nextProjectId || null }).then((r) => {
+        setSessions((prev) => prev.map((s) => (s.id === r.session.id ? r.session : s)));
+      });
+    }
+  };
+
+  const handleOpenRewind = async (targetMessage: ChatMessage) => {
+    if (!activeSessionId || isStreaming || targetMessage.id.startsWith("local-")) return;
+    setStreamError(null);
+    try {
+      const res = await api.previewRewind(activeSessionId, targetMessage.id);
+      setRewindModal({ targetMessage, preview: res.preview });
+    } catch (err) {
+      setStreamError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleConfirmRewind = async (mode: RewindMode) => {
+    if (!activeSessionId || !rewindModal || rewinding) return;
+    setRewinding(true);
+    setStreamError(null);
+    try {
+      const res = await api.executeRewind(activeSessionId, rewindModal.targetMessage.id, mode);
+      setMessages(res.messages);
+      setCompactions(res.compactions);
+      setRewindModal(null);
+      const parts: string[] = [];
+      if (res.result.removedMessages > 0) {
+        parts.push(`${res.result.removedMessages} mensaje(s) revertido(s)`);
+      }
+      if (res.result.restoredFiles.length > 0) {
+        parts.push(`${res.result.restoredFiles.length} fichero(s) restaurado(s)`);
+      }
+      if (res.result.deletedFiles.length > 0) {
+        parts.push(`${res.result.deletedFiles.length} fichero(s) nuevo(s) eliminado(s)`);
+      }
+      if (res.result.errors.length > 0) {
+        parts.push(`${res.result.errors.length} aviso(s): ${res.result.errors[0]}`);
+      }
+      setRewindNotice(
+        parts.length > 0
+          ? `Rewind completado: ${parts.join(" · ")}.`
+          : "Rewind ejecutado (sin cambios pendientes después de ese punto)."
+      );
+      void refreshContext(activeSessionId, modelOverride || config.defaultModel);
+    } catch (err) {
+      setStreamError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRewinding(false);
+    }
   };
 
   const handleAgentChange = (nextAgent: string) => {
@@ -622,21 +784,47 @@ export function ChatView({
   return (
     <div className="flex h-full min-h-0">
       {/* Sessions Sidebar */}
-      <aside className="w-60 shrink-0 border-r border-[#252e40] bg-[#0e121a] flex flex-col">
-        <div className="p-3 border-b border-[#252e40]">
+      <aside className={`${projectScope ? "w-52" : "w-60"} shrink-0 border-r border-[#252e40] bg-[#0e121a] flex flex-col`}>
+        <div className="p-3 border-b border-[#252e40] space-y-2">
           <button
             type="button"
             onClick={() => void handleNewSession()}
             className="w-full py-2 px-3 rounded-lg bg-[#171c28] hover:bg-[#1e2636] border border-[#252e40] hover:border-[#ff8c1a]/70 text-xs font-medium text-slate-200 flex items-center justify-center gap-2 cursor-pointer"
           >
             <Plus className="w-3.5 h-3.5 text-[#ff8c1a]" />
-            Nueva conversación
+            {projectScope ? "Nuevo hilo" : "Nueva conversación"}
           </button>
+
+          {!projectScope && (
+            <div className="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-[#090b10] border border-[#1d2536] text-[10px]">
+              {(
+                [
+                  { id: "all", label: "Todos" },
+                  { id: "global", label: "Global" },
+                  { id: "projects", label: "Proyectos" },
+                ] as const
+              ).map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setSessionFilter(f.id)}
+                  className={`py-1 rounded-md font-medium transition cursor-pointer ${
+                    sessionFilter === f.id
+                      ? "bg-[#1a2232] text-white"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
         <div className="flex-1 overflow-y-auto p-2 space-y-1">
-          {sessions.map((session) => {
+          {visibleSessions.map((session) => {
             const active = session.id === activeSessionId;
+            const sessProject = !projectScope && session.projectId ? projectById.get(session.projectId) : undefined;
             return (
               <div
                 key={session.id}
@@ -647,14 +835,30 @@ export function ChatView({
                     : "text-slate-400 hover:bg-[#151a25] hover:text-slate-200 border border-transparent"
                 }`}
               >
-                <span className="truncate">{session.title}</span>
+                <div className="min-w-0 flex-1 pr-1">
+                  <div className="truncate">{session.title}</div>
+                  {sessProject && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenProjects?.(sessProject.id);
+                      }}
+                      title={`Abrir espacio de trabajo de ${sessProject.name}`}
+                      className="text-[10px] text-cyan-300/80 hover:text-cyan-200 font-mono truncate flex items-center gap-1 mt-0.5 cursor-pointer"
+                    >
+                      <FolderKanban className="w-2.5 h-2.5 shrink-0" />
+                      {sessProject.name}
+                    </button>
+                  )}
+                </div>
                 <button
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation();
                     void handleDeleteSession(session.id);
                   }}
-                  className="opacity-0 group-hover:opacity-100 text-slate-500 hover:text-red-400 p-0.5 cursor-pointer"
+                  className="opacity-0 group-hover:opacity-100 text-slate-500 hover:text-red-400 p-0.5 cursor-pointer shrink-0"
                   title="Eliminar sesión"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
@@ -669,7 +873,60 @@ export function ChatView({
       <div className="flex-1 flex flex-col min-w-0">
         {/* Session Controls Header */}
         <header className="px-5 py-3 border-b border-[#252e40] bg-[#11151e]/90 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3 flex-wrap">
+            {/* Active Project / Workspace selector (only in global Console mode) */}
+            {!projectScope && (
+              <div className="flex items-center gap-1.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => onOpenProjects?.(selectedProjectId || undefined)}
+                  title={
+                    activeProject
+                      ? `Abrir el espacio de trabajo completo de ${activeProject.name}`
+                      : "Gestionar proyectos y workspaces"
+                  }
+                  className="text-emerald-400 hover:text-emerald-300 cursor-pointer"
+                >
+                  <FolderKanban className="w-4 h-4" />
+                </button>
+                <select
+                  value={selectedProjectId}
+                  onChange={(e) => handleProjectChange(e.target.value)}
+                  title={
+                    activeProject
+                      ? `Proyecto activo: ${activeProject.rootPath}`
+                      : `Workspace global: ${config.workspacePath}`
+                  }
+                  className="bg-[#171c28] border border-[#252e40] rounded-lg px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-emerald-400 max-w-44"
+                >
+                  <option value="">Workspace global</option>
+                  {projects.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+                {activeProject?.stack?.isGitRepo && activeProject.stack.gitBranch && (
+                  <span
+                    className="hidden xl:inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-950/50 border border-emerald-700/50 text-[10px] font-mono text-emerald-200"
+                    title={`Rama Git activa en ${activeProject.name}`}
+                  >
+                    <GitBranch className="w-3 h-3" />
+                    {activeProject.stack.gitBranch}
+                  </span>
+                )}
+                {activeProject?.stack?.instructionsFile && (
+                  <span
+                    className="hidden xl:inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[#162030] border border-cyan-700/50 text-[10px] font-mono text-cyan-200"
+                    title={`Instrucciones locales cargadas desde ${activeProject.stack.instructionsFile}`}
+                  >
+                    <FileCode2 className="w-3 h-3" />
+                    {activeProject.stack.instructionsFile}
+                  </span>
+                )}
+              </div>
+            )}
+
             <div className="flex items-center gap-1.5 text-xs">
               <Bot className="w-4 h-4 text-[#ff8c1a]" />
               <select
@@ -677,11 +934,13 @@ export function ChatView({
                 onChange={(e) => handleAgentChange(e.target.value)}
                 className="bg-[#171c28] border border-[#252e40] rounded-lg px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-[#ff8c1a]"
               >
-                {agents.map((a) => (
-                  <option key={a.name} value={a.name}>
-                    {a.name === "glados" ? "GLaDOS (Orquestadora)" : `@${a.name} — ${a.displayName}`}
-                  </option>
-                ))}
+                {agents
+                  .filter((a) => a.kind !== "system_worker")
+                  .map((a) => (
+                    <option key={a.name} value={a.name}>
+                      {a.name === "glados" ? "GLaDOS (Orquestadora)" : `@${a.name} — ${a.displayName}`}
+                    </option>
+                  ))}
               </select>
             </div>
 
@@ -1049,21 +1308,40 @@ export function ChatView({
                 <div className="w-6 h-6 rounded-full bg-[#ff8c1a]" />
               </div>
               <h2 className="text-lg font-semibold text-white">
-                "Oh. Eres tú. Qué sorpresa."
+                {projectScope ? projectScope.name : '"Oh. Eres tú. Qué sorpresa."'}
               </h2>
               <p className="text-sm text-slate-400 mt-2">
-                Soy <span className="text-[#ff8c1a] font-medium">GLaDOS</span>. Puedo trabajar en tu
-                workspace, recordar cosas en tu Vault Obsidian, lanzar subagentes en paralelo o
-                delegar en <code className="text-cyan-300">@coder</code> y{" "}
-                <code className="text-cyan-300">@researcher</code>.
+                {projectScope ? (
+                  <>
+                    Espacio de trabajo aislado en{" "}
+                    <code className="text-cyan-300 text-xs">{projectScope.rootPath}</code>. Haz clic
+                    en cualquier archivo del explorador para verlo o citarlo con{" "}
+                    <code className="text-amber-300">@ruta</code>.
+                  </>
+                ) : (
+                  <>
+                    Soy <span className="text-[#ff8c1a] font-medium">GLaDOS</span>. Puedo trabajar en tu
+                    workspace, recordar cosas en tu Vault Obsidian, lanzar subagentes en paralelo o
+                    delegar en <code className="text-cyan-300">@coder</code> y{" "}
+                    <code className="text-cyan-300">@researcher</code>.
+                  </>
+                )}
               </p>
               <div className="grid grid-cols-2 gap-2 mt-5 w-full text-left">
-                {[
-                  "Inspecciona el workspace actual y dime qué proyecto hay aquí",
-                  "Recuerda en mi Vault que prefiero respuestas concisas en español",
-                  "Usa @researcher para resumir las notas que hay en el Vault",
-                  "Lanza un subagente para listar todos los archivos TypeScript",
-                ].map((prompt) => (
+                {(projectScope
+                  ? [
+                      "Analiza la arquitectura y estructura de carpetas de este proyecto",
+                      "Revisa git_status y git_diff y dime qué cambios hay pendientes",
+                      "Propón o actualiza las reglas del proyecto en GLADOS.md",
+                      "Busca posibles mejoras, deuda técnica o bugs en el código principal",
+                    ]
+                  : [
+                      "Inspecciona el workspace actual y dime qué proyecto hay aquí",
+                      "Recuerda en mi Vault que prefiero respuestas concisas en español",
+                      "Usa @researcher para resumir las notas que hay en el Vault",
+                      "Lanza un subagente para listar todos los archivos TypeScript",
+                    ]
+                ).map((prompt) => (
                   <button
                     key={prompt}
                     type="button"
@@ -1085,12 +1363,26 @@ export function ChatView({
                   className={`flex ${msg.role === "user" ? "justify-end" : "justify-start"}`}
                 >
                   <div
-                    className={`max-w-3xl rounded-2xl px-4 py-3 text-sm ${
+                    className={`group max-w-3xl rounded-2xl px-4 py-3 text-sm ${
                       msg.role === "user"
                         ? "bg-[#1c2436] border border-[#2e3b54] text-slate-100"
                         : "bg-[#11151e] border border-[#252e40] text-slate-200 w-full"
                     }`}
                   >
+                    {msg.role === "user" && !isStreaming && !msg.id.startsWith("local-") && (
+                      <div className="flex items-center justify-end gap-1.5 mb-1 -mt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => void handleOpenRewind(msg)}
+                          className="opacity-45 group-hover:opacity-100 text-[10px] text-slate-300 hover:text-[#ff8c1a] flex items-center gap-1 cursor-pointer transition"
+                          title="Rewind estilo Claude Code hasta este mensaje (deshace respuesta y/o ficheros posteriores)"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          Rewind
+                        </button>
+                      </div>
+                    )}
+
                     {msg.role === "assistant" && (
                       <div className="flex items-center justify-between text-[11px] text-slate-400 mb-2 pb-1.5 border-b border-[#1d2433]">
                         <span className="font-semibold text-[#ff8c1a] uppercase tracking-wider">
@@ -1098,6 +1390,16 @@ export function ChatView({
                         </span>
                         <div className="flex items-center gap-2">
                           {msg.model && <span className="font-mono text-slate-500">{msg.model}</span>}
+                          {!isStreaming && !msg.id.startsWith("local-") && (
+                            <button
+                              type="button"
+                              onClick={() => void handleOpenRewind(msg)}
+                              className="text-slate-400 hover:text-[#ff8c1a] cursor-pointer"
+                              title="Rewind estilo Claude Code hasta este punto"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                           {voice.ttsSupported && (
                             <button
                               type="button"
@@ -1240,6 +1542,22 @@ export function ChatView({
             </div>
           )}
 
+          {rewindNotice && (
+            <div className="max-w-3xl p-3.5 rounded-xl bg-cyan-950/40 border border-cyan-700/60 text-cyan-200 text-xs flex items-center justify-between gap-2">
+              <span className="flex items-center gap-2">
+                <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                {rewindNotice}
+              </span>
+              <button
+                type="button"
+                onClick={() => setRewindNotice(null)}
+                className="text-cyan-300 hover:text-white cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {streamError && (
             <div className="max-w-3xl p-3.5 rounded-xl bg-red-950/50 border border-red-700/60 text-red-200 text-xs">
               <strong>Error:</strong> {streamError}
@@ -1248,6 +1566,139 @@ export function ChatView({
 
           <div ref={bottomRef} />
         </div>
+
+        {/* Claude Code-style 3-Mode Rewind Modal */}
+        {rewindModal && (
+          <div
+            className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+            onClick={() => !rewinding && setRewindModal(null)}
+          >
+            <div
+              className="w-full max-w-xl rounded-2xl bg-[#11151e] border border-[#ff8c1a]/70 shadow-2xl overflow-hidden"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="px-5 py-4 bg-[#171310] border-b border-[#ff8c1a]/30 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <RotateCcw className="w-5 h-5 text-[#ff8c1a] shrink-0" />
+                  <div className="min-w-0">
+                    <h3 className="text-sm font-semibold text-white">
+                      Rewind hasta este punto
+                    </h3>
+                    <p className="text-[11px] text-amber-200/80 truncate">
+                      {rewindModal.targetMessage.role === "user" ? "Mensaje tuyo" : "Respuesta de GLaDOS"}:{" "}
+                      {rewindModal.targetMessage.content.replace(/\s+/g, " ").slice(0, 95)}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={rewinding}
+                  onClick={() => setRewindModal(null)}
+                  className="p-1.5 rounded-lg bg-[#1c2230] text-slate-300 hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-5 space-y-4 text-xs">
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div className="p-3 rounded-xl bg-[#0b0e15] border border-[#252e40]">
+                    <div className="text-[10px] uppercase tracking-wider text-slate-500">
+                      Mensajes posteriores
+                    </div>
+                    <div className="text-base font-semibold text-white mt-0.5">
+                      {rewindModal.preview.messagesToRemove}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-[#0b0e15] border border-[#252e40]">
+                    <div className="text-[10px] uppercase tracking-wider text-slate-500">
+                      Ficheros modificados
+                    </div>
+                    <div className="text-base font-semibold text-[#00c8ff] mt-0.5">
+                      {rewindModal.preview.filesAffected.length}
+                    </div>
+                  </div>
+                </div>
+
+                {rewindModal.preview.filesAffected.length > 0 ? (
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] text-slate-400 font-medium">
+                      Checkpoints de disco afectados:
+                    </div>
+                    <div className="max-h-36 overflow-y-auto space-y-1 pr-1">
+                      {rewindModal.preview.filesAffected.map((f) => (
+                        <div
+                          key={f.filePath}
+                          className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[#090b10] border border-[#1f2839] font-mono text-[11px]"
+                        >
+                          <span className="truncate text-slate-200">{f.filePath}</span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] shrink-0 ${
+                              f.action === "delete"
+                                ? "bg-red-950/60 text-red-300 border border-red-700/60"
+                                : "bg-cyan-950/60 text-cyan-200 border border-cyan-700/60"
+                            }`}
+                          >
+                            {f.action === "delete" ? "Eliminar nuevo" : "Restaurar"}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-slate-400">
+                    No hay ficheros modificados por <code className="text-slate-300">fs_write</code> / <code className="text-slate-300">fs_edit</code> después de este punto.
+                  </p>
+                )}
+
+                <div className="space-y-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={rewinding}
+                    onClick={() => void handleConfirmRewind("conversation_and_files")}
+                    className="w-full p-3 rounded-xl bg-[#ff8c1a]/15 hover:bg-[#ff8c1a]/25 border border-[#ff8c1a]/70 text-left transition cursor-pointer disabled:opacity-50"
+                  >
+                    <div className="font-semibold text-amber-200 flex items-center justify-between">
+                      <span>1. Conversación y ficheros</span>
+                      {rewinding && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    </div>
+                    <p className="text-[11px] text-slate-300 mt-0.5">
+                      Recorta el chat hasta este mensaje y devuelve los ficheros en disco al estado exacto de ese checkpoint.
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={rewinding}
+                    onClick={() => void handleConfirmRewind("conversation_only")}
+                    className="w-full p-3 rounded-xl bg-[#151b27] hover:bg-[#1c2434] border border-[#2c3850] text-left transition cursor-pointer disabled:opacity-50"
+                  >
+                    <div className="font-semibold text-slate-100">
+                      2. Solo conversación (mantener ficheros)
+                    </div>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      Limpia el historial posterior para reintentar otro enfoque sin tocar los cambios que ya están en disco.
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={rewinding || rewindModal.preview.filesAffected.length === 0}
+                    onClick={() => void handleConfirmRewind("files_only")}
+                    className="w-full p-3 rounded-xl bg-[#151b27] hover:bg-cyan-950/30 border border-[#2c3850] hover:border-cyan-700/60 text-left transition cursor-pointer disabled:opacity-40"
+                  >
+                    <div className="font-semibold text-cyan-200">
+                      3. Solo ficheros (mantener conversación)
+                    </div>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      Deshace los cambios en disco hasta este punto conservando toda la conversación como referencia.
+                    </p>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Archived Transcript Modal */}
         {transcriptModal && (

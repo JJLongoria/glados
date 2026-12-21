@@ -16,6 +16,7 @@ export interface GladosPaths {
   toolResultsDir: string;
   transcriptsDir: string;
   modelsCatalogFile: string;
+  projectsFile: string;
 }
 
 export function resolveGladosPaths(customHomeDir?: string): GladosPaths {
@@ -36,6 +37,7 @@ export function resolveGladosPaths(customHomeDir?: string): GladosPaths {
     toolResultsDir: path.join(homeDir, "tool-results"),
     transcriptsDir: path.join(homeDir, "transcripts"),
     modelsCatalogFile: path.join(homeDir, "models-catalog.json"),
+    projectsFile: path.join(homeDir, "projects.json"),
   };
 }
 

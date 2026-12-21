@@ -185,6 +185,7 @@ export const ChatSessionSchema = z.object({
   title: z.string(),
   agentName: z.string().default("glados"),
   modelOverride: z.string().optional(),
+  projectId: z.string().nullable().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -603,6 +604,7 @@ export const ToolDescriptorSchema = z.object({
     "desktop",
     "orchestration",
     "session",
+    "git",
   ]),
   readOnly: z.boolean(),
   requiresApproval: z.boolean(),
@@ -671,6 +673,119 @@ export const SessionContextStatusSchema = z.object({
   latestCompaction: SessionCompactionSchema.nullable(),
 });
 export type SessionContextStatus = z.infer<typeof SessionContextStatusSchema>;
+
+// ============================================================================
+// Multi-Workspace / Projects & File Checkpoints / Rewind (Phase 12)
+// ============================================================================
+
+export const ProjectTypeSchema = z.enum(["software", "personal", "research"]);
+export type ProjectType = z.infer<typeof ProjectTypeSchema>;
+
+export const ProjectStackInfoSchema = z.object({
+  languages: z.array(z.string()).default([]),
+  frameworks: z.array(z.string()).default([]),
+  packageManager: z.string().nullable().default(null),
+  isGitRepo: z.boolean().default(false),
+  gitBranch: z.string().nullable().default(null),
+  instructionsFile: z.string().nullable().default(null),
+});
+export type ProjectStackInfo = z.infer<typeof ProjectStackInfoSchema>;
+
+export const ProjectDefinitionSchema = z.object({
+  id: z.string(),
+  name: z.string().min(1),
+  rootPath: z.string().min(1),
+  description: z.string().default(""),
+  type: ProjectTypeSchema.default("software"),
+  defaultModel: z.string().nullable().default(null),
+  defaultAgent: z.string().nullable().default(null),
+  stack: ProjectStackInfoSchema.optional(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type ProjectDefinition = z.infer<typeof ProjectDefinitionSchema>;
+
+export const ProjectTreeEntrySchema = z.object({
+  name: z.string(),
+  path: z.string(),
+  kind: z.enum(["dir", "file"]),
+  size: z.number().int().nonnegative().optional(),
+  extension: z.string().optional(),
+});
+export type ProjectTreeEntry = z.infer<typeof ProjectTreeEntrySchema>;
+
+export const ProjectFilePreviewSchema = z.object({
+  path: z.string(),
+  name: z.string(),
+  size: z.number().int().nonnegative(),
+  truncated: z.boolean(),
+  isBinary: z.boolean(),
+  content: z.string(),
+});
+export type ProjectFilePreview = z.infer<typeof ProjectFilePreviewSchema>;
+
+export const ProjectGitSummarySchema = z.object({
+  isGitRepo: z.boolean(),
+  branch: z.string().nullable(),
+  changes: z.array(
+    z.object({
+      status: z.string(),
+      path: z.string(),
+    })
+  ),
+  commits: z.array(
+    z.object({
+      hash: z.string(),
+      subject: z.string(),
+      relativeDate: z.string(),
+      author: z.string(),
+    })
+  ),
+});
+export type ProjectGitSummary = z.infer<typeof ProjectGitSummarySchema>;
+
+export const FileCheckpointSchema = z.object({
+  id: z.string(),
+  sessionId: z.string(),
+  messageId: z.string(),
+  toolName: z.string(),
+  filePath: z.string(),
+  existedBefore: z.boolean(),
+  sizeBefore: z.number().int().nonnegative(),
+  sizeAfter: z.number().int().nonnegative(),
+  createdAt: z.string(),
+});
+export type FileCheckpoint = z.infer<typeof FileCheckpointSchema>;
+
+export const RewindModeSchema = z.enum([
+  "conversation_and_files",
+  "conversation_only",
+  "files_only",
+]);
+export type RewindMode = z.infer<typeof RewindModeSchema>;
+
+export const RewindFileActionSchema = z.object({
+  filePath: z.string(),
+  action: z.enum(["restore", "delete"]),
+});
+export type RewindFileAction = z.infer<typeof RewindFileActionSchema>;
+
+export const RewindPreviewSchema = z.object({
+  sessionId: z.string(),
+  targetMessageId: z.string(),
+  messagesToRemove: z.number().int().nonnegative(),
+  filesAffected: z.array(RewindFileActionSchema),
+});
+export type RewindPreview = z.infer<typeof RewindPreviewSchema>;
+
+export const RewindResultSchema = z.object({
+  mode: RewindModeSchema,
+  removedMessages: z.number().int().nonnegative(),
+  restoredFiles: z.array(z.string()),
+  deletedFiles: z.array(z.string()),
+  errors: z.array(z.string()),
+});
+export type RewindResult = z.infer<typeof RewindResultSchema>;
 
 // ============================================================================
 // Windows Desktop Integration (Zero-Terminal Launcher & Autostart)

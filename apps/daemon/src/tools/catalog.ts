@@ -1,7 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { promisify } from "node:util";
 import { z } from "zod";
+
+const execFileAsync = promisify(execFile);
 import type { DesktopMode, PermissionMode, ServerWsMessage, ToolDescriptor } from "@glados/shared";
 import type { VaultService } from "../memory/vault.js";
 import type { AgentRegistry } from "../agents/loader.js";
@@ -51,6 +54,13 @@ export interface ToolExecutionContext {
   desktopMode: DesktopMode;
   readFiles: Map<string, ReadFileRecord>;
   pendingImages?: PendingImageAttachment[];
+  recordFileCheckpoint?: (params: {
+    toolName: string;
+    filePath: string;
+    existedBefore: boolean;
+    beforeContent: string | null;
+    afterContent: string | null;
+  }) => void;
   emit: (event: ServerWsMessage) => void;
   signal?: AbortSignal;
   depth: number;
@@ -469,6 +479,13 @@ export class ToolCatalog {
           : original.replace(args.oldString, args.newString);
 
         fs.writeFileSync(target, updated, "utf8");
+        ctx.recordFileCheckpoint?.({
+          toolName: "fs_edit",
+          filePath: target,
+          existedBefore: true,
+          beforeContent: original,
+          afterContent: updated,
+        });
         const newStat = fs.statSync(target);
         ctx.readFiles.set(target, { mtimeMs: newStat.mtimeMs, readAt: Date.now() });
         return `Successfully edited ${target} (${args.replaceAll ? count : 1} replacement(s)).`;
@@ -493,7 +510,9 @@ export class ToolCatalog {
       summarizeApproval: (args) => `Write file ${args.path} (${args.content.length} chars)`,
       execute: async (args, ctx) => {
         const target = resolveWorkspacePath(ctx.workspaceRoot, args.path);
-        if (fs.existsSync(target)) {
+        const existedBefore = fs.existsSync(target);
+        let beforeContent: string | null = null;
+        if (existedBefore) {
           const readRec = ctx.readFiles.get(target);
           if (!readRec) {
             throw new Error(`Read-before-write guard: call fs_read on existing "${target}" before overwriting.`);
@@ -502,9 +521,17 @@ export class ToolCatalog {
           if (Math.abs(stat.mtimeMs - readRec.mtimeMs) > 5) {
             throw new Error(`File "${target}" changed on disk since your last fs_read. Read it again first.`);
           }
+          beforeContent = fs.readFileSync(target, "utf8");
         }
         fs.mkdirSync(path.dirname(target), { recursive: true });
         fs.writeFileSync(target, args.content, "utf8");
+        ctx.recordFileCheckpoint?.({
+          toolName: "fs_write",
+          filePath: target,
+          existedBefore,
+          beforeContent,
+          afterContent: args.content,
+        });
         const newStat = fs.statSync(target);
         ctx.readFiles.set(target, { mtimeMs: newStat.mtimeMs, readAt: Date.now() });
         return `Wrote ${args.content.length} characters to ${target}.`;
@@ -1818,6 +1845,86 @@ export class ToolCatalog {
           return `No matches for "${args.query}" in ${path.basename(res.filePath)}.`;
         }
         return `Matches in ${path.basename(res.filePath)} (${res.matches.length}):\n${res.matches.join("\n")}`;
+      },
+    });
+
+    // ---- Safe Read-Only Git Project Tools ----
+
+    const runGitReadOnly = async (gitArgs: string[], cwd: string): Promise<string> => {
+      try {
+        const { stdout, stderr } = await execFileAsync("git", gitArgs, {
+          cwd,
+          windowsHide: true,
+          timeout: 12_000,
+          maxBuffer: 2 * 1024 * 1024,
+        });
+        return (stdout || stderr || "(sin salida)").trim();
+      } catch (err) {
+        const e = err as { stderr?: string; message?: string };
+        throw new Error(e.stderr?.trim() || e.message || "Error ejecutando git");
+      }
+    };
+
+    this.register({
+      descriptor: {
+        name: "git_status",
+        description:
+          "Inspect the current Git branch, ahead/behind state, and modified/staged/untracked files in the active project workspace.",
+        category: "git",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        cwd: z.string().optional().describe("Optional subfolder inside the active project"),
+      }),
+      execute: async (args, ctx) => {
+        const dir = args.cwd ? resolveWorkspacePath(ctx.workspaceRoot, args.cwd) : ctx.workspaceRoot;
+        return runGitReadOnly(["status", "--short", "--branch"], dir);
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "git_diff",
+        description:
+          "Show unified Git diff of working tree changes (or staged changes with staged=true) in the active project workspace.",
+        category: "git",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        staged: z.boolean().optional().describe("Show staged diff (--staged)"),
+        filePath: z.string().optional().describe("Optional relative file path to limit diff"),
+      }),
+      execute: async (args, ctx) => {
+        const gitArgs = ["diff"];
+        if (args.staged) gitArgs.push("--staged");
+        if (args.filePath?.trim()) gitArgs.push("--", args.filePath.trim());
+        const out = await runGitReadOnly(gitArgs, ctx.workspaceRoot);
+        return out || "(Sin cambios en git diff)";
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "git_log",
+        description: "Show recent Git commits in the active project workspace.",
+        category: "git",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        limit: z.number().int().min(1).max(50).optional().describe("Max commits to show (default 15)"),
+      }),
+      execute: async (args, ctx) => {
+        const limit = args.limit ?? 15;
+        return runGitReadOnly(
+          ["log", `-n${limit}`, "--pretty=format:%h %ad %an — %s", "--date=short"],
+          ctx.workspaceRoot
+        );
       },
     });
   }

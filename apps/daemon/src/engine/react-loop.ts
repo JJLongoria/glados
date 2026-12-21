@@ -8,6 +8,7 @@ import type {
   DesktopMode,
   McpServerStatus,
   PermissionMode,
+  ProjectDefinition,
   ServerWsMessage,
   SkillDefinition,
   SkillSummary,
@@ -29,6 +30,8 @@ import type {
 } from "../tools/catalog.js";
 import type { ToolResultStore } from "./tool-result-store.js";
 import { isContextOverflowError, type SessionCompactor } from "./compactor.js";
+import type { ProjectManager } from "../projects/manager.js";
+import type { CheckpointManager } from "./checkpoints.js";
 
 const MAX_MAIN_TURNS = 14;
 const MAX_CHILD_TURNS = 8;
@@ -99,6 +102,8 @@ function buildSystemPrompt(params: {
   enabledSkills: SkillSummary[];
   connectedMcpServers: McpServerStatus[];
   preloadedSkill?: SkillDefinition;
+  activeProject?: ProjectDefinition;
+  projectInstructions?: { fileName: string; content: string } | null;
   workspaceRoot: string;
   vaultRoot: string;
   permissionMode: PermissionMode;
@@ -170,6 +175,34 @@ function buildSystemPrompt(params: {
     "Interfaz de voz: la consola web de GLaDOS incluye micrófono (STT) y síntesis de voz (TTS) integrada; cuando el usuario activa 'Voz: ON', tus respuestas se leen en voz alta automáticamente, así que no digas que careces de salida de voz.",
   ];
 
+  if (params.activeProject) {
+    const stack = params.activeProject.stack;
+    const stackSummary = stack
+      ? [
+          stack.languages.length > 0 ? `Lenguajes: ${stack.languages.join(", ")}` : null,
+          stack.frameworks.length > 0 ? `Frameworks: ${stack.frameworks.join(", ")}` : null,
+          stack.packageManager ? `Gestor: ${stack.packageManager}` : null,
+          stack.gitBranch ? `Rama Git: ${stack.gitBranch}` : null,
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      : "";
+    dynamicParts.push(
+      "",
+      `## Proyecto Activo: ${params.activeProject.name} (${params.activeProject.type})`,
+      `Raíz del proyecto: ${params.activeProject.rootPath}`,
+      ...(params.activeProject.description ? [`Descripción: ${params.activeProject.description}`] : []),
+      ...(stackSummary ? [`Stack detectado: ${stackSummary}`] : [])
+    );
+    if (params.projectInstructions) {
+      dynamicParts.push(
+        "",
+        `### Instrucciones locales del proyecto (${params.projectInstructions.fileName})`,
+        params.projectInstructions.content
+      );
+    }
+  }
+
   if (params.desktopMode !== "off") {
     dynamicParts.push(
       [
@@ -193,6 +226,8 @@ function buildSystemPrompt(params: {
 export class ReactEngine {
   private readonly sessionReadFiles = new Map<string, Map<string, ReadFileRecord>>();
   private sessionCompactor?: SessionCompactor;
+  private projectManager?: ProjectManager;
+  private checkpointManager?: CheckpointManager;
 
   constructor(
     private readonly configStore: ConfigStore,
@@ -208,6 +243,14 @@ export class ReactEngine {
 
   setSessionCompactor(compactor: SessionCompactor): void {
     this.sessionCompactor = compactor;
+  }
+
+  setProjectManager(manager: ProjectManager): void {
+    this.projectManager = manager;
+  }
+
+  setCheckpointManager(manager: CheckpointManager): void {
+    this.checkpointManager = manager;
   }
 
   private getSessionReadMap(sessionId: string): Map<string, ReadFileRecord> {
@@ -342,11 +385,17 @@ export class ReactEngine {
     const persistedContent = `${attachmentBadges}${params.userContent.trim()}`.trim() || "[Adjuntos]";
 
     // Persist user message first
-    this.database.appendMessage({
+    const userMessage = this.database.appendMessage({
       sessionId: params.sessionId,
       role: "user",
       content: persistedContent,
     });
+
+    const activeProject =
+      session.projectId && this.projectManager
+        ? this.projectManager.get(session.projectId)
+        : undefined;
+    const activeWorkspaceRoot = activeProject?.rootPath ?? config.workspacePath;
 
     // Auto-title brand new sessions from the first user prompt
     const history = this.database.getMessages(params.sessionId);
@@ -360,6 +409,7 @@ export class ReactEngine {
     const effectiveModelId =
       params.modelOverride?.trim() ||
       session.modelOverride?.trim() ||
+      activeProject?.defaultModel?.trim() ||
       agent.model?.trim() ||
       config.defaultModel;
 
@@ -482,6 +532,9 @@ export class ReactEngine {
         runId,
         agent,
         preloadedSkill,
+        activeProject,
+        workspaceRoot: activeWorkspaceRoot,
+        turnAnchorMessageId: userMessage.id,
         modelId: effectiveModelId,
         messages: buildCoreMessages(),
         permissionMode,
@@ -519,6 +572,9 @@ export class ReactEngine {
           runId,
           agent,
           preloadedSkill,
+          activeProject,
+          workspaceRoot: activeWorkspaceRoot,
+          turnAnchorMessageId: userMessage.id,
           modelId: effectiveModelId,
           messages: buildCoreMessages(),
           permissionMode,
@@ -614,6 +670,9 @@ export class ReactEngine {
     runId: string;
     agent: AgentDefinition;
     preloadedSkill?: SkillDefinition;
+    activeProject?: ProjectDefinition;
+    workspaceRoot?: string;
+    turnAnchorMessageId?: string;
     modelId: string;
     messages: CoreMessage[];
     permissionMode: PermissionMode;
@@ -627,6 +686,11 @@ export class ReactEngine {
     subagentsLog: SubagentActivity[];
   }): Promise<{ text: string; usage: { inputTokens: number; outputTokens: number } }> {
     const config = this.configStore.get();
+    const effectiveWorkspaceRoot = params.workspaceRoot ?? config.workspacePath;
+    const projectInstructions =
+      params.activeProject && this.projectManager
+        ? this.projectManager.readLocalInstructions(params.activeProject)
+        : null;
     const resolved = this.modelResolver.resolve(params.modelId);
     const { user: userProfile } = this.vault.getCorePromptFiles();
     const isChild = params.depth > 0;
@@ -643,7 +707,9 @@ export class ReactEngine {
       enabledSkills: isChild || !this.skillsRegistry ? [] : this.skillsRegistry.listEnabledSummaries(),
       connectedMcpServers,
       preloadedSkill: isChild ? undefined : params.preloadedSkill,
-      workspaceRoot: config.workspacePath,
+      activeProject: params.activeProject,
+      projectInstructions,
+      workspaceRoot: effectiveWorkspaceRoot,
       vaultRoot: this.vault.getRoot(),
       permissionMode: params.permissionMode,
       desktopMode: params.desktopMode,
@@ -728,6 +794,9 @@ export class ReactEngine {
           sessionId: params.sessionId,
           runId: params.runId,
           agent: childAgentDef,
+          activeProject: params.activeProject,
+          workspaceRoot: effectiveWorkspaceRoot,
+          turnAnchorMessageId: params.turnAnchorMessageId,
           modelId: childModelId,
           messages: [{ role: "user", content: childParams.goal }],
           permissionMode: params.permissionMode,
@@ -844,11 +913,25 @@ export class ReactEngine {
       const execCtx: ToolExecutionContext = {
         sessionId: params.sessionId,
         runId: params.runId,
-        workspaceRoot: config.workspacePath,
+        workspaceRoot: effectiveWorkspaceRoot,
         permissionMode: params.permissionMode,
         desktopMode: params.desktopMode,
         readFiles,
         pendingImages,
+        recordFileCheckpoint:
+          this.checkpointManager && params.turnAnchorMessageId
+            ? (cp) => {
+                this.checkpointManager!.recordMutation({
+                  sessionId: params.sessionId,
+                  messageId: params.turnAnchorMessageId!,
+                  toolName: cp.toolName,
+                  filePath: cp.filePath,
+                  existedBefore: cp.existedBefore,
+                  beforeContent: cp.beforeContent,
+                  afterContent: cp.afterContent,
+                });
+              }
+            : undefined,
         emit: params.emit,
         signal: params.signal,
         depth: params.depth,

@@ -41,6 +41,8 @@ import { MemoryConsolidator } from "../memory/consolidator.js";
 import { ModelCatalogService, parseModelsDevPayload } from "../models/catalog.js";
 import { SessionCompactor, isContextOverflowError } from "../engine/compactor.js";
 import { ToolResultStore, stripAnsiCodes } from "../engine/tool-result-store.js";
+import { ProjectManager, detectProjectStack } from "../projects/manager.js";
+import { CheckpointManager } from "../engine/checkpoints.js";
 import {
   buildApertureIcoBuffer,
   WindowsIntegrationService,
@@ -1527,6 +1529,223 @@ await server.connect(transport);
     expect(offloaded).toContain("START_HEADER");
     expect(offloaded).toContain("FINAL_CRITICAL_ERROR_LINE");
     expect(offloaded).toContain("saved to ");
+  });
+
+  it("manages Multi-Workspace projects, GLADOS.md injection, safe git_* tools, and 3-mode Claude Code Rewind", async () => {
+    const paths = resolveGladosPaths(tmpDir);
+    const secrets = new SecretsStore(paths.secretsFile);
+    const oauthManager = new OAuthManager(secrets);
+    const configStore = new ConfigStore(paths, secrets, oauthManager);
+    db = new GladosDatabase(paths.dbFile);
+    vault = new VaultService(configStore.get().vaultPath, db);
+    const registry = new AgentRegistry(paths.agentsDir, vault, configStore);
+    const hitl = new HitlGate();
+    const toolCatalog = new ToolCatalog(vault, registry, hitl);
+    const modelResolver = new ModelResolver(configStore, secrets, oauthManager);
+
+    // 1. Create a fake project directory with package.json, tsconfig.json, .git/HEAD, and GLADOS.md
+    const projDir = path.join(tmpDir, "portal-app");
+    fs.mkdirSync(path.join(projDir, ".git"), { recursive: true });
+    fs.writeFileSync(
+      path.join(projDir, "package.json"),
+      JSON.stringify({ name: "portal-app", dependencies: { react: "^19.0.0", vite: "^6.0.0" } })
+    );
+    fs.writeFileSync(path.join(projDir, "tsconfig.json"), "{}");
+    fs.writeFileSync(path.join(projDir, ".git", "HEAD"), "ref: refs/heads/feat/portal-gun\n");
+    fs.writeFileSync(
+      path.join(projDir, "GLADOS.md"),
+      "# Portal App Rules\nAlways test portals before firing.\n",
+      "utf8"
+    );
+    const targetFile = path.join(projDir, "notes.txt");
+    fs.writeFileSync(targetFile, "ORIGINAL_CONTENT_V1", "utf8");
+
+    const stack = detectProjectStack(projDir);
+    expect(stack.languages).toContain("TypeScript");
+    expect(stack.frameworks).toContain("React");
+    expect(stack.frameworks).toContain("Vite");
+    expect(stack.isGitRepo).toBe(true);
+    expect(stack.gitBranch).toBe("feat/portal-gun");
+    expect(stack.instructionsFile).toBe("GLADOS.md");
+
+    const projectManager = new ProjectManager(paths.projectsFile, configStore);
+    const createdProj = projectManager.create({
+      name: "Portal App",
+      rootPath: projDir,
+      description: "Proyecto de prueba multi-workspace",
+      type: "software",
+      defaultAgent: "coder",
+    });
+    expect(createdProj.stack?.gitBranch).toBe("feat/portal-gun");
+    expect(projectManager.readLocalInstructions(createdProj)?.content).toContain("Always test portals");
+
+    // 2. Verify safe read-only git_* tools are registered and require no approval
+    for (const gitToolName of ["git_status", "git_diff", "git_log"]) {
+      const def = toolCatalog.get(gitToolName);
+      expect(def).toBeDefined();
+      expect(def?.descriptor.category).toBe("git");
+      expect(def?.descriptor.readOnly).toBe(true);
+      expect(def?.descriptor.requiresApproval).toBe(false);
+    }
+
+    // 3. Test File Checkpoints + 3-mode Rewind via ToolCatalog + CheckpointManager
+    const checkpointManager = new CheckpointManager(db);
+    const session = db.createSession({
+      title: "Portal App · Rewind Test",
+      projectId: createdProj.id,
+    });
+    expect(session.projectId).toBe(createdProj.id);
+
+    const u1 = db.appendMessage({ sessionId: session.id, role: "user", content: "Paso 1: inicial" });
+    const a1 = db.appendMessage({ sessionId: session.id, role: "assistant", content: "Listo paso 1" });
+    const u2 = db.appendMessage({ sessionId: session.id, role: "user", content: "Paso 2: edita notes.txt y crea extra.txt" });
+
+    const readFiles: ToolExecutionContext["readFiles"] = new Map();
+    const makeCtx = (anchorMessageId: string): ToolExecutionContext => ({
+      sessionId: session.id,
+      runId: "run-rewind",
+      workspaceRoot: projDir,
+      permissionMode: "auto",
+      desktopMode: "off",
+      readFiles,
+      depth: 0,
+      emit: () => {},
+      runChildAgent: async () => "ok",
+      recordFileCheckpoint: (cp) => {
+        checkpointManager.recordMutation({
+          sessionId: session.id,
+          messageId: anchorMessageId,
+          ...cp,
+        });
+      },
+    });
+
+    // Read then edit notes.txt, and write a new file extra.txt during turn u2
+    await toolCatalog.invokeWithGuards(
+      toolCatalog.get("fs_read")!,
+      { path: "notes.txt" },
+      makeCtx(u2.id)
+    );
+    const editRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("fs_edit")!,
+      { path: "notes.txt", oldString: "ORIGINAL_CONTENT_V1", newString: "MODIFIED_V2" },
+      makeCtx(u2.id)
+    );
+    expect(editRes.isError).toBe(false);
+
+    const writeRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("fs_write")!,
+      { path: "extra.txt", content: "BRAND_NEW_FILE" },
+      makeCtx(u2.id)
+    );
+    expect(writeRes.isError).toBe(false);
+    expect(fs.readFileSync(targetFile, "utf8")).toBe("MODIFIED_V2");
+    expect(fs.existsSync(path.join(projDir, "extra.txt"))).toBe(true);
+
+    const a2 = db.appendMessage({ sessionId: session.id, role: "assistant", content: "Editado en paso 2" });
+    expect(checkpointManager.listSessionCheckpoints(session.id)).toHaveLength(2);
+
+    // Preview rewind to a1 (should affect u2 & a2 messages + both files)
+    const preview = checkpointManager.previewRewind(session.id, a1.id);
+    expect(preview.messagesToRemove).toBe(2);
+    expect(preview.filesAffected).toHaveLength(2);
+    expect(preview.filesAffected.find((f) => f.filePath.endsWith("notes.txt"))?.action).toBe("restore");
+    expect(preview.filesAffected.find((f) => f.filePath.endsWith("extra.txt"))?.action).toBe("delete");
+
+    // Mode A: files_only -> restores notes.txt & deletes extra.txt, keeps all 4 messages
+    const filesOnlyRes = checkpointManager.executeRewind(session.id, a1.id, "files_only");
+    expect(filesOnlyRes.removedMessages).toBe(0);
+    expect(filesOnlyRes.restoredFiles).toHaveLength(1);
+    expect(filesOnlyRes.deletedFiles).toHaveLength(1);
+    expect(fs.readFileSync(targetFile, "utf8")).toBe("ORIGINAL_CONTENT_V1");
+    expect(fs.existsSync(path.join(projDir, "extra.txt"))).toBe(false);
+    expect(db.getMessages(session.id)).toHaveLength(4);
+
+    // Re-apply an edit on u3 to test conversation_only & conversation_and_files via REST API
+    const u3 = db.appendMessage({ sessionId: session.id, role: "user", content: "Paso 3: cambia notes.txt" });
+    await toolCatalog.invokeWithGuards(
+      toolCatalog.get("fs_read")!,
+      { path: "notes.txt" },
+      makeCtx(u3.id)
+    );
+    await toolCatalog.invokeWithGuards(
+      toolCatalog.get("fs_edit")!,
+      { path: "notes.txt", oldString: "ORIGINAL_CONTENT_V1", newString: "MODIFIED_V3" },
+      makeCtx(u3.id)
+    );
+    db.appendMessage({ sessionId: session.id, role: "assistant", content: "Hecho paso 3" });
+
+    const app = createHonoApp({
+      configStore,
+      secrets,
+      oauthManager,
+      database: db,
+      vault,
+      modelResolver,
+      agentRegistry: registry,
+      projectManager,
+      checkpointManager,
+      toolCatalog,
+      hitlGate: hitl,
+    });
+
+    // REST /api/projects + tree + file preview + instructions editor
+    const listProjRes = await app.request("/api/projects");
+    expect(listProjRes.status).toBe(200);
+    const listProjJson = (await listProjRes.json()) as { projects: Array<{ id: string }> };
+    expect(listProjJson.projects.some((p) => p.id === createdProj.id)).toBe(true);
+
+    const treeRes = await app.request(`/api/projects/${createdProj.id}/tree`);
+    expect(treeRes.status).toBe(200);
+    const treeJson = (await treeRes.json()) as { entries: Array<{ name: string }> };
+    expect(treeJson.entries.some((e) => e.name === "GLADOS.md")).toBe(true);
+    expect(treeJson.entries.some((e) => e.name === ".git")).toBe(false);
+
+    const fileRes = await app.request(`/api/projects/${createdProj.id}/file?path=GLADOS.md`);
+    expect(fileRes.status).toBe(200);
+    const fileJson = (await fileRes.json()) as { file: { content: string; isBinary: boolean } };
+    expect(fileJson.file.isBinary).toBe(false);
+    expect(fileJson.file.content).toContain("Always test portals");
+
+    const saveInstrRes = await app.request(`/api/projects/${createdProj.id}/instructions`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ content: "# Updated Portal Rules\nKeep tests green.\n" }),
+    });
+    expect(saveInstrRes.status).toBe(200);
+    expect(fs.readFileSync(path.join(projDir, "GLADOS.md"), "utf8")).toContain("Keep tests green.");
+
+    // REST conversation_only rewind to a2: trims u3 & a3, keeps MODIFIED_V3 on disk
+    const convOnlyRes = await app.request(`/api/sessions/${session.id}/rewind`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ targetMessageId: a2.id, mode: "conversation_only" }),
+    });
+    expect(convOnlyRes.status).toBe(200);
+    const convOnlyJson = (await convOnlyRes.json()) as {
+      result: { removedMessages: number; restoredFiles: string[] };
+      messages: unknown[];
+    };
+    expect(convOnlyJson.result.removedMessages).toBe(2);
+    expect(convOnlyJson.result.restoredFiles).toHaveLength(0);
+    expect(convOnlyJson.messages).toHaveLength(4);
+    expect(fs.readFileSync(targetFile, "utf8")).toBe("MODIFIED_V3");
+
+    // REST conversation_and_files rewind to u1: trims a1..a2 and restores notes.txt back to ORIGINAL_CONTENT_V1
+    const bothRes = await app.request(`/api/sessions/${session.id}/rewind`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ targetMessageId: u1.id, mode: "conversation_and_files" }),
+    });
+    expect(bothRes.status).toBe(200);
+    const bothJson = (await bothRes.json()) as {
+      result: { removedMessages: number; restoredFiles: string[] };
+      messages: unknown[];
+    };
+    expect(bothJson.result.removedMessages).toBe(3);
+    expect(bothJson.result.restoredFiles).toHaveLength(1);
+    expect(bothJson.messages).toHaveLength(1);
+    expect(fs.readFileSync(targetFile, "utf8")).toBe("ORIGINAL_CONTENT_V1");
   });
 });
 

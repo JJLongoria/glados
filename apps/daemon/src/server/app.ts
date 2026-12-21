@@ -13,7 +13,9 @@ import {
   McpServerConfigSchema,
   OAuthFlowMethodSchema,
   PermissionModeSchema,
+  ProjectTypeSchema,
   ProviderEntrySchema,
+  RewindModeSchema,
   type SystemTelemetry,
 } from "@glados/shared";
 import type { ConfigStore } from "../config/store.js";
@@ -25,6 +27,8 @@ import type { ModelResolver } from "../models/resolver.js";
 import type { ModelCatalogService } from "../models/catalog.js";
 import { detectInstalledClis } from "../models/cli-language-model.js";
 import type { SessionCompactor } from "../engine/compactor.js";
+import type { ProjectManager } from "../projects/manager.js";
+import type { CheckpointManager } from "../engine/checkpoints.js";
 import type { AgentRegistry } from "../agents/loader.js";
 import type { SkillsRegistry } from "../skills/loader.js";
 import { searchSkillsSh } from "../skills/skills-sh.js";
@@ -57,6 +61,8 @@ export interface AppDependencies {
   channelManager?: ChannelManager;
   memoryConsolidator?: MemoryConsolidator;
   sessionCompactor?: SessionCompactor;
+  projectManager?: ProjectManager;
+  checkpointManager?: CheckpointManager;
   windowsIntegration?: WindowsIntegrationService;
   toolCatalog: ToolCatalog;
   hitlGate: HitlGate;
@@ -113,12 +119,30 @@ const SessionCreateSchema = z.object({
   title: z.string().optional(),
   agentName: z.string().optional(),
   modelOverride: z.string().optional(),
+  projectId: z.string().nullable().optional(),
 });
 
 const SessionPatchSchema = z.object({
   title: z.string().min(1).optional(),
   agentName: z.string().min(1).optional(),
   modelOverride: z.string().nullable().optional(),
+  projectId: z.string().nullable().optional(),
+});
+
+const ProjectCreateSchema = z.object({
+  name: z.string().min(1),
+  rootPath: z.string().min(1),
+  description: z.string().optional(),
+  type: ProjectTypeSchema.optional(),
+  defaultModel: z.string().nullable().optional(),
+  defaultAgent: z.string().nullable().optional(),
+});
+
+const ProjectPatchSchema = ProjectCreateSchema.partial();
+
+const RewindExecuteSchema = z.object({
+  targetMessageId: z.string().min(1),
+  mode: RewindModeSchema,
 });
 
 const VaultWriteSchema = z.object({
@@ -529,6 +553,151 @@ export function createHonoApp(deps: AppDependencies): Hono {
       limit,
     });
     return c.json(res);
+  });
+
+  app.get("/api/sessions/:id/checkpoints", (c) => {
+    const id = c.req.param("id");
+    const session = deps.database.getSession(id);
+    if (!session) return c.json({ error: "Session not found" }, 404);
+    if (!deps.checkpointManager) {
+      return c.json({ checkpoints: [] });
+    }
+    return c.json({ checkpoints: deps.checkpointManager.listSessionCheckpoints(id) });
+  });
+
+  app.get("/api/sessions/:id/rewind/preview", (c) => {
+    const id = c.req.param("id");
+    const messageId = c.req.query("messageId");
+    if (!messageId) return c.json({ error: "Missing ?messageId= query param" }, 400);
+    const session = deps.database.getSession(id);
+    if (!session) return c.json({ error: "Session not found" }, 404);
+    if (!deps.checkpointManager) {
+      return c.json({ error: "Checkpoint manager not initialized" }, 503);
+    }
+    const preview = deps.checkpointManager.previewRewind(id, messageId);
+    return c.json({ preview });
+  });
+
+  app.post("/api/sessions/:id/rewind", async (c) => {
+    const id = c.req.param("id");
+    const session = deps.database.getSession(id);
+    if (!session) return c.json({ error: "Session not found" }, 404);
+    if (!deps.checkpointManager) {
+      return c.json({ error: "Checkpoint manager not initialized" }, 503);
+    }
+    const body = RewindExecuteSchema.parse(await c.req.json());
+    const result = deps.checkpointManager.executeRewind(id, body.targetMessageId, body.mode);
+    return c.json({
+      result,
+      messages: deps.database.getMessages(id),
+      compactions: deps.database.listCompactions(id),
+      checkpoints: deps.checkpointManager.listSessionCheckpoints(id),
+    });
+  });
+
+  // --------------------------------------------------------------------------
+  // Multi-Workspace / Projects
+  // --------------------------------------------------------------------------
+
+  app.get("/api/projects", (c) => {
+    if (!deps.projectManager) {
+      return c.json({ projects: [] });
+    }
+    return c.json({ projects: deps.projectManager.list() });
+  });
+
+  app.post("/api/projects", async (c) => {
+    if (!deps.projectManager) {
+      return c.json({ error: "Project manager not initialized" }, 503);
+    }
+    const body = ProjectCreateSchema.parse(await c.req.json());
+    const project = deps.projectManager.create(body);
+    return c.json({ project }, 201);
+  });
+
+  app.post("/api/projects/pick-folder", async (c) => {
+    if (!deps.projectManager) {
+      return c.json({ error: "Project manager not initialized" }, 503);
+    }
+    const raw = (await c.req.json().catch(() => ({}))) as { initialDir?: string };
+    const result = await deps.projectManager.pickFolderNative(
+      typeof raw.initialDir === "string" ? raw.initialDir : undefined
+    );
+    return c.json(result);
+  });
+
+  app.patch("/api/projects/:id", async (c) => {
+    if (!deps.projectManager) {
+      return c.json({ error: "Project manager not initialized" }, 503);
+    }
+    const id = c.req.param("id");
+    const body = ProjectPatchSchema.parse(await c.req.json());
+    const project = deps.projectManager.update(id, body);
+    return c.json({ project });
+  });
+
+  app.delete("/api/projects/:id", (c) => {
+    if (!deps.projectManager) {
+      return c.json({ error: "Project manager not initialized" }, 503);
+    }
+    const id = c.req.param("id");
+    const ok = deps.projectManager.delete(id);
+    if (!ok) return c.json({ error: "Project not found" }, 404);
+    return c.json({ ok: true });
+  });
+
+  app.get("/api/projects/:id/tree", (c) => {
+    if (!deps.projectManager) {
+      return c.json({ error: "Project manager not initialized" }, 503);
+    }
+    const id = c.req.param("id");
+    const relPath = c.req.query("path") ?? "";
+    const showHidden = c.req.query("hidden") === "1" || c.req.query("hidden") === "true";
+    const result = deps.projectManager.listDirectory(id, relPath, showHidden);
+    return c.json(result);
+  });
+
+  app.get("/api/projects/:id/file", (c) => {
+    if (!deps.projectManager) {
+      return c.json({ error: "Project manager not initialized" }, 503);
+    }
+    const id = c.req.param("id");
+    const relPath = c.req.query("path");
+    if (!relPath) return c.json({ error: "Missing ?path= query param" }, 400);
+    const file = deps.projectManager.readFilePreview(id, relPath);
+    return c.json({ file });
+  });
+
+  app.get("/api/projects/:id/instructions", (c) => {
+    if (!deps.projectManager) {
+      return c.json({ error: "Project manager not initialized" }, 503);
+    }
+    const id = c.req.param("id");
+    return c.json(deps.projectManager.getInstructionsFile(id));
+  });
+
+  app.put("/api/projects/:id/instructions", async (c) => {
+    if (!deps.projectManager) {
+      return c.json({ error: "Project manager not initialized" }, 503);
+    }
+    const id = c.req.param("id");
+    const body = z
+      .object({
+        content: z.string(),
+        fileName: z.string().optional(),
+      })
+      .parse(await c.req.json());
+    const saved = deps.projectManager.saveInstructionsFile(id, body.content, body.fileName);
+    return c.json(saved);
+  });
+
+  app.get("/api/projects/:id/git", async (c) => {
+    if (!deps.projectManager) {
+      return c.json({ error: "Project manager not initialized" }, 503);
+    }
+    const id = c.req.param("id");
+    const git = await deps.projectManager.getGitSummary(id);
+    return c.json({ git });
   });
 
   // --------------------------------------------------------------------------

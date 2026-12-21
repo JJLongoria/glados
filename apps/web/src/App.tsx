@@ -5,6 +5,7 @@ import {
   Bot,
   CalendarClock,
   Cpu,
+  FolderKanban,
   Layers,
   Loader2,
   MessageSquare,
@@ -21,6 +22,7 @@ import {
 import type {
   AgentDefinition,
   GladosConfig,
+  ProjectDefinition,
   PublicProviderStatus,
   ServerWsMessage,
   ToolDescriptor,
@@ -33,6 +35,7 @@ import {
 } from "./hooks/useVoice.js";
 import { SetupWizard } from "./pages/SetupWizard.js";
 import { ChatView } from "./pages/ChatView.js";
+import { ProjectsView } from "./pages/ProjectsView.js";
 import { VaultView } from "./pages/VaultView.js";
 import { AgentsView } from "./pages/AgentsView.js";
 import { SkillsView } from "./pages/SkillsView.js";
@@ -46,6 +49,7 @@ import { CommandPalette, type PaletteAction } from "./components/CommandPalette.
 
 type NavTab =
   | "chat"
+  | "projects"
   | "vault"
   | "agents"
   | "skills"
@@ -68,6 +72,7 @@ export function App() {
   const [config, setConfig] = useState<GladosConfig | null>(null);
   const [providers, setProviders] = useState<PublicProviderStatus[]>([]);
   const [agents, setAgents] = useState<AgentDefinition[]>([]);
+  const [projects, setProjects] = useState<ProjectDefinition[]>([]);
   const [tools, setTools] = useState<ToolDescriptor[]>([]);
   const [bootError, setBootError] = useState<string | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
@@ -79,6 +84,9 @@ export function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [chatSelectRequest, setChatSelectRequest] = useState<{ id: string; nonce: number } | null>(null);
   const [newChatNonce, setNewChatNonce] = useState(0);
+  const [openProjectRequest, setOpenProjectRequest] = useState<{ id: string; nonce: number } | null>(
+    null
+  );
   const [vaultNoteRequest, setVaultNoteRequest] = useState<{ path: string; nonce: number } | null>(null);
   const [vaultModeRequest, setVaultModeRequest] = useState<{
     mode: "editor" | "graph" | "split";
@@ -103,6 +111,11 @@ export function App() {
   const refreshAgents = useCallback(async () => {
     const res = await api.listAgents();
     setAgents(res.agents);
+  }, []);
+
+  const refreshProjects = useCallback(async () => {
+    const res = await api.listProjects();
+    setProjects(res.projects);
   }, []);
 
   const refreshOverlayStatus = useCallback(async () => {
@@ -134,15 +147,17 @@ export function App() {
   const bootstrap = useCallback(async () => {
     try {
       setBootError(null);
-      const [cfgRes, agentsRes, toolsRes] = await Promise.all([
+      const [cfgRes, agentsRes, toolsRes, projectsRes] = await Promise.all([
         api.getConfig(),
         api.listAgents(),
         api.getTools(),
+        api.listProjects().catch(() => ({ projects: [] as ProjectDefinition[] })),
       ]);
       setConfig(cfgRes.config);
       setProviders(cfgRes.providers);
       setAgents(agentsRes.agents);
       setTools(toolsRes.tools);
+      setProjects(projectsRes.projects);
     } catch (err) {
       setBootError(err instanceof Error ? err.message : String(err));
     }
@@ -367,6 +382,7 @@ export function App() {
 
   const navItems: Array<{ id: NavTab; label: string; icon: typeof MessageSquare }> = [
     { id: "chat", label: "Consola", icon: MessageSquare },
+    { id: "projects", label: "Proyectos", icon: FolderKanban },
     { id: "vault", label: "Vault", icon: BookOpen },
     { id: "agents", label: "Agentes", icon: Bot },
     { id: "skills", label: "Skills", icon: Sparkles },
@@ -495,12 +511,34 @@ export function App() {
             config={config}
             providers={providers}
             agents={agents}
+            projects={projects}
+            isVisible={tab === "chat"}
             onRefreshConfig={refreshConfig}
+            onOpenProjects={(projectId) => {
+              setTab("projects");
+              if (projectId) {
+                setOpenProjectRequest({ id: projectId, nonce: Date.now() });
+              }
+            }}
             sendWs={sendWs}
             subscribeWs={subscribeWs}
             wsConnected={wsConnected}
             externalSelectSession={chatSelectRequest}
             externalNewSessionNonce={newChatNonce}
+          />
+        </div>
+        <div className={tab === "projects" ? "h-full" : "hidden"}>
+          <ProjectsView
+            config={config}
+            providers={providers}
+            agents={agents}
+            projects={projects}
+            onRefreshProjects={refreshProjects}
+            onRefreshConfig={refreshConfig}
+            sendWs={sendWs}
+            subscribeWs={subscribeWs}
+            wsConnected={wsConnected}
+            externalOpenProject={openProjectRequest}
           />
         </div>
         {tab === "vault" && (

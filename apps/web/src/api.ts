@@ -11,6 +11,7 @@ import type {
   CronJob,
   CronRun,
   CronScheduleType,
+  FileCheckpoint,
   GladosConfig,
   GlobalSearchResponse,
   LocalModelDiscovery,
@@ -22,8 +23,16 @@ import type {
   OAuthFlowMethod,
   OAuthFlowState,
   PermissionMode,
+  ProjectDefinition,
+  ProjectFilePreview,
+  ProjectGitSummary,
+  ProjectTreeEntry,
+  ProjectType,
   ProviderEntry,
   PublicProviderStatus,
+  RewindMode,
+  RewindPreview,
+  RewindResult,
   SessionCompaction,
   SessionContextStatus,
   SkillDefinition,
@@ -160,7 +169,12 @@ export const api = {
 
   listSessions: () => requestJson<{ sessions: ChatSession[] }>("/api/sessions"),
 
-  createSession: (params?: { title?: string; agentName?: string; modelOverride?: string }) =>
+  createSession: (params?: {
+    title?: string;
+    agentName?: string;
+    modelOverride?: string;
+    projectId?: string | null;
+  }) =>
     requestJson<{ session: ChatSession }>("/api/sessions", {
       method: "POST",
       body: JSON.stringify(params ?? {}),
@@ -168,7 +182,12 @@ export const api = {
 
   updateSession: (
     id: string,
-    patch: { title?: string; agentName?: string; modelOverride?: string | null }
+    patch: {
+      title?: string;
+      agentName?: string;
+      modelOverride?: string | null;
+      projectId?: string | null;
+    }
   ) =>
     requestJson<{ session: ChatSession }>(`/api/sessions/${encodeURIComponent(id)}`, {
       method: "PATCH",
@@ -209,6 +228,98 @@ export const api = {
       `/api/sessions/${encodeURIComponent(id)}/transcript?offset=${offset}&limit=${limit}${
         transcriptPath ? `&path=${encodeURIComponent(transcriptPath)}` : ""
       }`
+    ),
+
+  listSessionCheckpoints: (id: string) =>
+    requestJson<{ checkpoints: FileCheckpoint[] }>(
+      `/api/sessions/${encodeURIComponent(id)}/checkpoints`
+    ),
+
+  previewRewind: (id: string, messageId: string) =>
+    requestJson<{ preview: RewindPreview }>(
+      `/api/sessions/${encodeURIComponent(id)}/rewind/preview?messageId=${encodeURIComponent(messageId)}`
+    ),
+
+  executeRewind: (id: string, targetMessageId: string, mode: RewindMode) =>
+    requestJson<{
+      result: RewindResult;
+      messages: ChatMessage[];
+      compactions: SessionCompaction[];
+      checkpoints: FileCheckpoint[];
+    }>(`/api/sessions/${encodeURIComponent(id)}/rewind`, {
+      method: "POST",
+      body: JSON.stringify({ targetMessageId, mode }),
+    }),
+
+  listProjects: () => requestJson<{ projects: ProjectDefinition[] }>("/api/projects"),
+
+  createProject: (payload: {
+    name: string;
+    rootPath: string;
+    description?: string;
+    type?: ProjectType;
+    defaultModel?: string | null;
+    defaultAgent?: string | null;
+  }) =>
+    requestJson<{ project: ProjectDefinition }>("/api/projects", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  updateProject: (
+    id: string,
+    patch: Partial<{
+      name: string;
+      rootPath: string;
+      description: string;
+      type: ProjectType;
+      defaultModel: string | null;
+      defaultAgent: string | null;
+    }>
+  ) =>
+    requestJson<{ project: ProjectDefinition }>(`/api/projects/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+
+  deleteProject: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/projects/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+
+  pickProjectFolder: (initialDir?: string) =>
+    requestJson<{ path: string | null; error?: string }>("/api/projects/pick-folder", {
+      method: "POST",
+      body: JSON.stringify(initialDir ? { initialDir } : {}),
+    }),
+
+  getProjectTree: (id: string, relPath = "", showHidden = false) =>
+    requestJson<{ path: string; entries: ProjectTreeEntry[] }>(
+      `/api/projects/${encodeURIComponent(id)}/tree?path=${encodeURIComponent(relPath)}&hidden=${showHidden ? "1" : "0"}`
+    ),
+
+  readProjectFile: (id: string, relPath: string) =>
+    requestJson<{ file: ProjectFilePreview }>(
+      `/api/projects/${encodeURIComponent(id)}/file?path=${encodeURIComponent(relPath)}`
+    ),
+
+  getProjectInstructions: (id: string) =>
+    requestJson<{ fileName: string; exists: boolean; content: string }>(
+      `/api/projects/${encodeURIComponent(id)}/instructions`
+    ),
+
+  saveProjectInstructions: (id: string, content: string, fileName?: string) =>
+    requestJson<{ fileName: string; exists: boolean; content: string }>(
+      `/api/projects/${encodeURIComponent(id)}/instructions`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ content, fileName }),
+      }
+    ),
+
+  getProjectGit: (id: string) =>
+    requestJson<{ git: ProjectGitSummary }>(
+      `/api/projects/${encodeURIComponent(id)}/git`
     ),
 
   listVaultNotes: () =>

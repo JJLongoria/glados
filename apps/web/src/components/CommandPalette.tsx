@@ -7,6 +7,7 @@ import {
   CalendarClock,
   Cpu,
   FileText,
+  FolderKanban,
   Layers,
   Loader2,
   MessageSquare,
@@ -23,7 +24,7 @@ import type { GlobalSearchResponse, SystemTelemetry } from "@glados/shared";
 import { api } from "../api.js";
 
 export type PaletteAction =
-  | { kind: "navigate"; tab: "chat" | "vault" | "agents" | "skills" | "mcp" | "cron" | "channels" | "models" | "settings" }
+  | { kind: "navigate"; tab: "chat" | "projects" | "vault" | "agents" | "skills" | "mcp" | "cron" | "channels" | "models" | "settings" }
   | { kind: "open_vault_note"; path: string }
   | { kind: "open_vault_graph" }
   | { kind: "open_chat_session"; sessionId: string }
@@ -169,12 +170,13 @@ export function CommandPalette({
 
     const navTargets: Array<{
       id: string;
-      tab: "chat" | "vault" | "agents" | "skills" | "mcp" | "cron" | "channels" | "models" | "settings";
+      tab: "chat" | "projects" | "vault" | "agents" | "skills" | "mcp" | "cron" | "channels" | "models" | "settings";
       title: string;
       subtitle: string;
       icon: typeof Search;
     }> = [
       { id: "nav-chat", tab: "chat", title: "Ir a Consola", subtitle: "Chat principal y voz", icon: MessageSquare },
+      { id: "nav-projects", tab: "projects", title: "Ir a Proyectos", subtitle: "Multi-workspace, GLADOS.md y Git", icon: FolderKanban },
       { id: "nav-vault", tab: "vault", title: "Ir a Vault", subtitle: "Notas Markdown y carpetas", icon: BookOpen },
       { id: "nav-agents", tab: "agents", title: "Ir a Agentes", subtitle: "Personalidades y agentes del sistema", icon: Bot },
       { id: "nav-skills", tab: "skills", title: "Ir a Skills", subtitle: "SKILL.md y directorio skills.sh", icon: Sparkles },

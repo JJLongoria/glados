@@ -19,6 +19,8 @@ import { HitlGate } from "./engine/hitl.js";
 import { ToolResultStore } from "./engine/tool-result-store.js";
 import { ToolCatalog } from "./tools/catalog.js";
 import { SessionCompactor } from "./engine/compactor.js";
+import { ProjectManager } from "./projects/manager.js";
+import { CheckpointManager } from "./engine/checkpoints.js";
 import { ReactEngine } from "./engine/react-loop.js";
 import { LocalWhisperStt } from "./voice/stt.js";
 import { NeuralTtsService } from "./voice/tts.js";
@@ -71,6 +73,8 @@ export function startGladosDaemon(options?: {
     modelCatalog,
     agentRegistry
   );
+  const projectManager = new ProjectManager(paths.projectsFile, configStore);
+  const checkpointManager = new CheckpointManager(database);
   const reactEngine = new ReactEngine(
     configStore,
     database,
@@ -84,6 +88,8 @@ export function startGladosDaemon(options?: {
   );
   sessionCompactor.setReactEngine(reactEngine);
   reactEngine.setSessionCompactor(sessionCompactor);
+  reactEngine.setProjectManager(projectManager);
+  reactEngine.setCheckpointManager(checkpointManager);
   toolCatalog.setSessionCompactor(sessionCompactor);
 
   // Locate compiled web SPA (works in both src/ and dist/ execution)
@@ -170,6 +176,8 @@ export function startGladosDaemon(options?: {
     channelManager,
     memoryConsolidator,
     sessionCompactor,
+    projectManager,
+    checkpointManager,
     windowsIntegration,
     toolCatalog,
     hitlGate,
