@@ -10,6 +10,7 @@ import { OAuthManager } from "./auth/oauth-manager.js";
 import { ConfigStore } from "./config/store.js";
 import { GladosDatabase } from "./db/database.js";
 import { VaultService } from "./memory/vault.js";
+import { VaultEmbeddingService } from "./memory/embeddings.js";
 import { ModelResolver } from "./models/resolver.js";
 import { ModelCatalogService } from "./models/catalog.js";
 import { AgentRegistry } from "./agents/loader.js";
@@ -21,6 +22,7 @@ import { ToolCatalog } from "./tools/catalog.js";
 import { SessionCompactor } from "./engine/compactor.js";
 import { ProjectManager } from "./projects/manager.js";
 import { CheckpointManager } from "./engine/checkpoints.js";
+import { PrivacyShield } from "./engine/privacy-shield.js";
 import { ReactEngine } from "./engine/react-loop.js";
 import { LocalWhisperStt } from "./voice/stt.js";
 import { NeuralTtsService } from "./voice/tts.js";
@@ -29,6 +31,7 @@ import { CronScheduler } from "./cron/scheduler.js";
 import { ChannelManager } from "./channels/manager.js";
 import { MemoryConsolidator } from "./memory/consolidator.js";
 import { WindowsIntegrationService } from "./system/windows-integration.js";
+import { JanitorService } from "./system/janitor.js";
 import { createHonoApp } from "./server/app.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -51,6 +54,10 @@ export function startGladosDaemon(options?: {
 
   const database = new GladosDatabase(paths.dbFile);
   const vault = new VaultService(config.vaultPath, database);
+  const vaultEmbeddings = new VaultEmbeddingService(paths.homeDir, database, {
+    isEnabled: () => configStore.get().vaultSemanticSearchEnabled,
+  });
+  vault.setEmbeddingService(vaultEmbeddings);
   const indexedNotes = vault.reindexAll();
   vault.startWatching();
 
@@ -78,6 +85,9 @@ export function startGladosDaemon(options?: {
   );
   const projectManager = new ProjectManager(paths.projectsFile, configStore);
   const checkpointManager = new CheckpointManager(database);
+  const privacyShield = new PrivacyShield(configStore);
+  const janitor = new JanitorService(paths, configStore, database, projectManager);
+  janitor.startAutoSchedule();
   const reactEngine = new ReactEngine(
     configStore,
     database,
@@ -94,6 +104,7 @@ export function startGladosDaemon(options?: {
   reactEngine.setModelCatalog(modelCatalog);
   reactEngine.setProjectManager(projectManager);
   reactEngine.setCheckpointManager(checkpointManager);
+  reactEngine.setPrivacyShield(privacyShield);
   toolCatalog.setSessionCompactor(sessionCompactor);
 
   // Locate compiled web SPA (works in both src/ and dist/ execution)
@@ -183,6 +194,8 @@ export function startGladosDaemon(options?: {
     projectManager,
     checkpointManager,
     windowsIntegration,
+    privacyShield,
+    janitor,
     toolCatalog,
     hitlGate,
     stt,
@@ -197,6 +210,9 @@ export function startGladosDaemon(options?: {
     fetch: app.fetch,
     port,
     hostname: host,
+    // Keep Node's native global Request/Response intact so `fetch() instanceof Response`
+    // stays true for @huggingface/transformers FileCache (Whisper + semantic embeddings).
+    overrideGlobalObjects: false,
   });
 
   const wss = new WebSocketServer({ noServer: true });
@@ -301,6 +317,7 @@ export function startGladosDaemon(options?: {
   return {
     port,
     close: async () => {
+      janitor.stopAutoSchedule();
       cronScheduler.stop();
       await channelManager.stopAll();
       for (const controller of activeRuns.values()) {

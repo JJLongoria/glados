@@ -17,6 +17,7 @@ import {
   RefreshCw,
   Save,
   Search,
+  Sparkles,
   Tag,
   Trash2,
   X,
@@ -28,6 +29,7 @@ import type {
   VaultNote,
   VaultNoteSummary,
   VaultSearchResult,
+  VaultSemanticStatus,
 } from "@glados/shared";
 import { api } from "../api.js";
 import { VaultGraphCanvas } from "../components/VaultGraphCanvas.js";
@@ -125,6 +127,8 @@ export function VaultView({
   const [consolidating, setConsolidating] = useState(false);
   const [togglingNightly, setTogglingNightly] = useState(false);
   const [showConsolidationReport, setShowConsolidationReport] = useState(false);
+  const [semanticStatus, setSemanticStatus] = useState<VaultSemanticStatus | null>(null);
+  const [indexingSemantic, setIndexingSemantic] = useState(false);
 
   const [expandedFolders, setExpandedFolders] = useState<Record<string, boolean>>({
     Knowledge: true,
@@ -204,12 +208,35 @@ export function VaultView({
 
   const loadConsolidationStatus = useCallback(async () => {
     try {
-      const res = await api.getConsolidationStatus();
-      setConsolidation(res.status);
+      const [cRes, sRes] = await Promise.all([
+        api.getConsolidationStatus(),
+        api.getVaultSemanticStatus().catch(() => null),
+      ]);
+      setConsolidation(cRes.status);
+      if (sRes) setSemanticStatus(sRes.status);
     } catch {
       // ignore
     }
   }, []);
+
+  const handleIndexSemantic = async () => {
+    if (indexingSemantic) return;
+    setIndexingSemantic(true);
+    setErrorMsg(null);
+    try {
+      const res = await api.indexVaultSemantic(false);
+      setSemanticStatus(res.status);
+      flashStatus(
+        res.embedded > 0
+          ? `Índice semántico actualizado: ${res.embedded} nota(s) vectorizadas (${res.status.indexedNotes}/${res.status.totalNotes}).`
+          : `Índice semántico al día (${res.status.indexedNotes}/${res.status.totalNotes} notas).`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIndexingSemantic(false);
+    }
+  };
 
   const handleConsolidateNow = useCallback(
     async (force = false) => {
@@ -542,7 +569,11 @@ export function VaultView({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Buscar en el cerebro (FTS5)…"
+              placeholder={
+                semanticStatus?.indexedNotes
+                  ? "Buscar por texto o significado (Híbrida)…"
+                  : "Buscar en el cerebro (FTS5)…"
+              }
               className="w-full pl-8 pr-2.5 py-1.5 rounded-lg bg-[#090b10] border border-[#252e40] focus:border-[#00c8ff] text-xs text-white placeholder-slate-500 focus:outline-none"
             />
           </div>
@@ -603,7 +634,7 @@ export function VaultView({
           {searchResults ? (
             <>
               <div className="px-2 py-1 text-[10px] uppercase tracking-wider text-[#00c8ff]">
-                Resultados FTS5 ({searchResults.length})
+                Resultados ({searchResults.length})
               </div>
               {searchResults.map((hit) => (
                 <button
@@ -616,7 +647,26 @@ export function VaultView({
                       : "bg-[#121621] border-transparent hover:border-[#252e40]"
                   }`}
                 >
-                  <div className="text-xs font-medium text-white truncate">{hit.title}</div>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-xs font-medium text-white truncate">{hit.title}</div>
+                    {hit.matchMode && (
+                      <span
+                        className={`text-[9px] px-1.5 py-0.5 rounded font-mono shrink-0 border ${
+                          hit.matchMode === "hybrid"
+                            ? "bg-emerald-950/60 border-emerald-700/60 text-emerald-300"
+                            : hit.matchMode === "semantic"
+                              ? "bg-purple-950/60 border-purple-700/60 text-purple-200"
+                              : "bg-cyan-950/50 border-cyan-800/60 text-cyan-300"
+                        }`}
+                      >
+                        {hit.matchMode === "hybrid"
+                          ? "Híbrida"
+                          : hit.matchMode === "semantic"
+                            ? "Semántica"
+                            : "FTS5"}
+                      </span>
+                    )}
+                  </div>
                   <div className="text-[10px] font-mono text-slate-500 truncate">{hit.path}</div>
                   <div className="text-[11px] text-slate-400 mt-1 line-clamp-2">{hit.snippet}</div>
                 </button>
@@ -707,6 +757,36 @@ export function VaultView({
           <div className="flex items-center gap-2 text-xs min-w-0">
             {errorMsg && <span className="text-red-300 truncate max-w-60">{errorMsg}</span>}
             {statusMsg && <span className="text-emerald-400 truncate max-w-60">{statusMsg}</span>}
+
+            {semanticStatus && semanticStatus.enabled && (
+              <button
+                type="button"
+                disabled={indexingSemantic}
+                onClick={() => void handleIndexSemantic()}
+                title={`Búsqueda por significado con IA local (${semanticStatus.model}) · ${semanticStatus.indexedNotes} de ${semanticStatus.totalNotes} notas indexadas. Haz clic para indexar o actualizar.`}
+                className={`px-2.5 py-1.5 rounded-lg text-[11px] font-medium flex items-center gap-1.5 border transition cursor-pointer shrink-0 disabled:opacity-60 ${
+                  semanticStatus.indexedNotes >= semanticStatus.totalNotes &&
+                  semanticStatus.totalNotes > 0
+                    ? "bg-purple-950/50 border-purple-600/50 text-purple-200 hover:bg-purple-900/50"
+                    : "bg-[#151a25] border-[#252e40] text-slate-300 hover:border-purple-500/60 hover:text-purple-200"
+                }`}
+              >
+                {indexingSemantic ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-purple-300" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5 text-purple-300" />
+                )}
+                <span>
+                  {indexingSemantic
+                    ? "Indexando búsqueda IA…"
+                    : semanticStatus.indexedNotes === 0
+                      ? `Activar búsqueda IA (0/${semanticStatus.totalNotes})`
+                      : semanticStatus.indexedNotes >= semanticStatus.totalNotes
+                        ? `Búsqueda IA lista (${semanticStatus.indexedNotes}/${semanticStatus.totalNotes})`
+                        : `Actualizar búsqueda IA (${semanticStatus.indexedNotes}/${semanticStatus.totalNotes})`}
+                </span>
+              </button>
+            )}
 
             {consolidation && (
               <button

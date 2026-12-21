@@ -35,6 +35,7 @@ import type { ToolResultStore } from "./tool-result-store.js";
 import { isContextOverflowError, type SessionCompactor } from "./compactor.js";
 import type { ProjectManager } from "../projects/manager.js";
 import type { CheckpointManager } from "./checkpoints.js";
+import type { PrivacyShield } from "./privacy-shield.js";
 
 const MAX_MAIN_TURNS = 14;
 const MAX_CHILD_TURNS = 8;
@@ -254,6 +255,7 @@ export class ReactEngine {
   private modelCatalog?: ModelCatalogService;
   private projectManager?: ProjectManager;
   private checkpointManager?: CheckpointManager;
+  private privacyShield?: PrivacyShield;
 
   constructor(
     private readonly configStore: ConfigStore,
@@ -281,6 +283,10 @@ export class ReactEngine {
 
   setCheckpointManager(manager: CheckpointManager): void {
     this.checkpointManager = manager;
+  }
+
+  setPrivacyShield(shield: PrivacyShield): void {
+    this.privacyShield = shield;
   }
 
   private getSessionReadMap(sessionId: string): Map<string, ReadFileRecord> {
@@ -954,10 +960,21 @@ export class ReactEngine {
         );
         return saved.filePath;
       });
+      const providerId = params.modelId.includes("/")
+        ? params.modelId.slice(0, params.modelId.indexOf("/"))
+        : "unknown";
+      const shielded = this.privacyShield
+        ? this.privacyShield.sanitizeForCloudTurn({
+            providerId,
+            modelId: params.modelId,
+            systemPrompt,
+            messages: compacted,
+          })
+        : { systemPrompt, messages: compacted, totalRedactions: 0, categories: {} };
       const stream = streamText({
         model: resolved.languageModel,
-        system: systemPrompt,
-        messages: compacted,
+        system: shielded.systemPrompt,
+        messages: shielded.messages,
         tools: Object.keys(aiTools).length > 0 ? aiTools : undefined,
         temperature: params.agent.temperature ?? 0.3,
         abortSignal: params.signal,

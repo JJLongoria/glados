@@ -44,6 +44,9 @@ import { ToolResultStore, stripAnsiCodes } from "../engine/tool-result-store.js"
 import { ProjectManager, detectProjectStack, parseGitRepoUrl } from "../projects/manager.js";
 import { CheckpointManager } from "../engine/checkpoints.js";
 import { parseBingRssXml, parseDuckDuckGoHtml, unwrapDuckDuckGoUrl } from "../tools/web-search.js";
+import { VaultEmbeddingService } from "../memory/embeddings.js";
+import { PrivacyShield } from "../engine/privacy-shield.js";
+import { JanitorService } from "../system/janitor.js";
 import {
   buildApertureIcoBuffer,
   WindowsIntegrationService,
@@ -2257,6 +2260,212 @@ await server.connect(transport);
       body: JSON.stringify({ undoId: rewindJson.result.undoId }),
     });
     expect(reuseRes.status).toBe(410);
+  });
+
+  it("supports hybrid semantic Vault search (RRF), PrivacyShield cloud redaction, and Janitor maintenance + VACUUM", async () => {
+    const paths = resolveGladosPaths(tmpDir);
+    const secrets = new SecretsStore(paths.secretsFile);
+    const oauthManager = new OAuthManager(secrets);
+    const configStore = new ConfigStore(paths, secrets, oauthManager);
+    db = new GladosDatabase(paths.dbFile);
+    vault = new VaultService(configStore.get().vaultPath, db);
+
+    vault.writeNote(
+      "Personal/Coche.md",
+      "---\ntitle: Mantenimiento del coche\ntags: [personal]\n---\nCambiar aceite y filtros en el taller oficial."
+    );
+    vault.writeNote(
+      "Finanzas/Casa.md",
+      "---\ntitle: Presupuesto mensual\ntags: [finanzas]\n---\nControl de gastos y ahorro familiar."
+    );
+
+    // Deterministic offline semantic embedder attached after initial notes (no network download in unit tests)
+    const mockEmbedder = new VaultEmbeddingService(paths.homeDir, db, {
+      modelId: "mock/multilingual-mini",
+      isEnabled: () => configStore.get().vaultSemanticSearchEnabled,
+      embedFn: async (text: string) => {
+        const lower = text.toLowerCase();
+        const v = new Float32Array([0.01, 0.01, 0.01, 0.01]);
+        if (/(coche|automóvil|vehículo|motor|taller)/.test(lower)) v[0] = 1;
+        if (/(finanzas|presupuesto|hipoteca|banco|euro)/.test(lower)) v[1] = 1;
+        if (/(receta|cocina|pasta|ingredientes)/.test(lower)) v[2] = 1;
+        if (/(servidor|docker|nginx|despliegue)/.test(lower)) v[3] = 1;
+        return v;
+      },
+    });
+    vault.setEmbeddingService(mockEmbedder);
+
+    const privacyShield = new PrivacyShield(configStore);
+    const janitor = new JanitorService(paths, configStore, db);
+    const registry = new AgentRegistry(paths.agentsDir, vault, configStore);
+    const hitl = new HitlGate();
+    const toolCatalog = new ToolCatalog(vault, registry, hitl);
+    const modelResolver = new ModelResolver(configStore, secrets, oauthManager);
+
+    const app = createHonoApp({
+      configStore,
+      secrets,
+      oauthManager,
+      database: db,
+      vault,
+      modelResolver,
+      agentRegistry: registry,
+      privacyShield,
+      janitor,
+      toolCatalog,
+      hitlGate: hitl,
+    });
+
+    // 1. Index semantic embeddings and verify caching skips unchanged notes
+    const idx1 = await app.request("/api/vault/semantic/index", { method: "POST" });
+    expect(idx1.status).toBe(200);
+    const idx1Json = (await idx1.json()) as {
+      embedded: number;
+      skipped: number;
+      status: { indexedNotes: number; totalNotes: number };
+    };
+    expect(idx1Json.embedded).toBeGreaterThanOrEqual(2);
+    expect(idx1Json.status.indexedNotes).toBe(idx1Json.status.totalNotes);
+
+    const idx2 = await app.request("/api/vault/semantic/index", { method: "POST" });
+    const idx2Json = (await idx2.json()) as { embedded: number; skipped: number };
+    expect(idx2Json.embedded).toBe(0);
+    expect(idx2Json.skipped).toBeGreaterThanOrEqual(2);
+
+    // Pure semantic query with ZERO lexical overlap ("automóvil" -> matches "Mantenimiento del coche")
+    const semRes = await app.request("/api/vault/search?q=" + encodeURIComponent("automóvil"));
+    expect(semRes.status).toBe(200);
+    const semJson = (await semRes.json()) as {
+      results: Array<{ path: string; matchMode?: string }>;
+    };
+    expect(semJson.results[0]?.path).toBe("Personal/Coche.md");
+    expect(semJson.results[0]?.matchMode).toBe("semantic");
+
+    // Hybrid query matching both FTS5 + semantic ("coche")
+    const hybRes = await app.request("/api/vault/search?q=coche");
+    const hybJson = (await hybRes.json()) as {
+      results: Array<{ path: string; matchMode?: string }>;
+    };
+    expect(hybJson.results[0]?.path).toBe("Personal/Coche.md");
+    expect(hybJson.results[0]?.matchMode).toBe("hybrid");
+
+    // 2. PrivacyShield: redacts secrets for cloud turns, bypasses local Ollama/LM Studio
+    const fakeSecretText =
+      "Key sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456 and postgres://admin:supersecret99@db.local:5432/prod";
+    const cloudOut = privacyShield.sanitizeForCloudTurn({
+      providerId: "anthropic",
+      modelId: "anthropic/claude-sonnet-4",
+      systemPrompt: "System prompt",
+      messages: [{ role: "user", content: fakeSecretText }],
+    });
+    expect(cloudOut.totalRedactions).toBe(2);
+    expect(String(cloudOut.messages[0]?.content)).not.toContain("supersecret99");
+    expect(String(cloudOut.messages[0]?.content)).toContain("[REDACTED:ANTHROPIC_KEY#1]");
+    expect(String(cloudOut.messages[0]?.content)).toContain("[REDACTED:DB_CREDENTIALS_URI#1]");
+
+    const localOut = privacyShield.sanitizeForCloudTurn({
+      providerId: "ollama",
+      modelId: "ollama/qwen3:8b",
+      systemPrompt: "System prompt",
+      messages: [{ role: "user", content: fakeSecretText }],
+    });
+    expect(localOut.totalRedactions).toBe(0);
+    expect(String(localOut.messages[0]?.content)).toContain("supersecret99");
+
+    // Interactive /api/privacy/test with optional PII enabled
+    const piiRes = await app.request("/api/privacy/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        text: "Mi DNI es 12345678Z y mi email test@aperture.org",
+        redactPii: true,
+      }),
+    });
+    expect(piiRes.status).toBe(200);
+    const piiJson = (await piiRes.json()) as {
+      result: { sanitized: string; totalRedactions: number };
+    };
+    expect(piiJson.result.totalRedactions).toBe(2);
+    expect(piiJson.result.sanitized).toContain("[REDACTED:SPANISH_DNI_NIE#1]");
+    expect(piiJson.result.sanitized).toContain("[REDACTED:EMAIL_PII#1]");
+
+    // 3. Janitor: cleans expired screenshots, tool-results & unreferenced transcripts while preserving active ones
+    const oldMs = Date.now() - 120 * 24 * 60 * 60 * 1000;
+    const oldDate = new Date(oldMs);
+    const shotsDir = path.join(configStore.get().workspacePath, ".glados-screenshots");
+    fs.mkdirSync(shotsDir, { recursive: true });
+    const oldShot = path.join(shotsDir, "old.png");
+    const freshShot = path.join(shotsDir, "fresh.png");
+    fs.writeFileSync(oldShot, "OLD_PNG");
+    fs.writeFileSync(freshShot, "FRESH_PNG");
+    fs.utimesSync(oldShot, oldDate, oldDate);
+
+    fs.mkdirSync(paths.toolResultsDir, { recursive: true });
+    const oldToolOut = path.join(paths.toolResultsDir, "old-tool.txt");
+    fs.writeFileSync(oldToolOut, "OLD_TOOL_OUT");
+    fs.utimesSync(oldToolOut, oldDate, oldDate);
+
+    fs.mkdirSync(paths.transcriptsDir, { recursive: true });
+    const staleTranscript = path.join(paths.transcriptsDir, "stale.md");
+    const activeTranscript = path.join(paths.transcriptsDir, "active.md");
+    fs.writeFileSync(staleTranscript, "STALE_TRANSCRIPT");
+    fs.writeFileSync(activeTranscript, "ACTIVE_TRANSCRIPT");
+    fs.utimesSync(staleTranscript, oldDate, oldDate);
+    fs.utimesSync(activeTranscript, oldDate, oldDate);
+
+    // Register activeTranscript on a live session compaction -> Janitor MUST protect it!
+    const sess = db.createSession({ title: "Sesión Activa" });
+    const m = db.appendMessage({ sessionId: sess.id, role: "user", content: "Hola" });
+    db.recordCompaction({
+      sessionId: sess.id,
+      cutoffMessageId: m.id,
+      summary: "Resumen activo",
+      transcriptPath: activeTranscript,
+      tokensBefore: 1000,
+      tokensAfter: 200,
+      compactedCount: 1,
+      trigger: "manual",
+      modelUsed: "google/gemini-2.5-flash",
+    });
+
+    const janStatusRes = await app.request("/api/system/janitor/status");
+    expect(janStatusRes.status).toBe(200);
+    const janStatusJson = (await janStatusRes.json()) as {
+      status: {
+        screenshots: { expiredCount: number };
+        toolResults: { expiredCount: number };
+        transcripts: { expiredCount: number };
+      };
+    };
+    expect(janStatusJson.status.screenshots.expiredCount).toBe(1);
+    expect(janStatusJson.status.toolResults.expiredCount).toBe(1);
+    expect(janStatusJson.status.transcripts.expiredCount).toBe(1);
+
+    const janRunRes = await app.request("/api/system/janitor/run", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ vacuum: true }),
+    });
+    expect(janRunRes.status).toBe(200);
+    const janRunJson = (await janRunRes.json()) as {
+      report: {
+        deletedScreenshots: number;
+        deletedToolResults: number;
+        deletedTranscripts: number;
+        vacuumed: boolean;
+        errors: string[];
+      };
+    };
+    expect(janRunJson.report.deletedScreenshots).toBe(1);
+    expect(janRunJson.report.deletedToolResults).toBe(1);
+    expect(janRunJson.report.deletedTranscripts).toBe(1);
+    expect(janRunJson.report.vacuumed).toBe(true);
+    expect(janRunJson.report.errors).toHaveLength(0);
+    expect(fs.existsSync(oldShot)).toBe(false);
+    expect(fs.existsSync(freshShot)).toBe(true);
+    expect(fs.existsSync(oldToolOut)).toBe(false);
+    expect(fs.existsSync(staleTranscript)).toBe(false);
+    expect(fs.existsSync(activeTranscript)).toBe(true); // Protected!
   });
 });
 

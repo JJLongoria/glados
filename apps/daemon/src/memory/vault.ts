@@ -8,8 +8,13 @@ import type {
   VaultNote,
   VaultNoteSummary,
   VaultSearchResult,
+  VaultSemanticStatus,
 } from "@glados/shared";
 import { GladosDatabase, sanitizeFtsQuery } from "../db/database.js";
+import {
+  reciprocalRankFusion,
+  type VaultEmbeddingService,
+} from "./embeddings.js";
 
 const FRONTMATTER_REGEX = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/;
 const WIKILINK_REGEX = /\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]/g;
@@ -117,12 +122,62 @@ export function parseMarkdownNote(relPath: string, rawContent: string): ParsedNo
 export class VaultService {
   private vaultRoot: string;
   private watcher: fs.FSWatcher | null = null;
+  private embeddingService?: VaultEmbeddingService;
 
   constructor(
     vaultRoot: string,
     private readonly database: GladosDatabase
   ) {
     this.vaultRoot = path.resolve(vaultRoot);
+  }
+
+  setEmbeddingService(service: VaultEmbeddingService): void {
+    this.embeddingService = service;
+  }
+
+  getSemanticStatus(): VaultSemanticStatus {
+    const totalNotes = this.listNotes().length;
+    if (!this.embeddingService) {
+      return {
+        enabled: false,
+        ready: false,
+        loading: false,
+        indexing: false,
+        model: "disabled",
+        indexedNotes: 0,
+        totalNotes,
+        lastIndexedAt: null,
+        error: null,
+      };
+    }
+    return this.embeddingService.getStatus(totalNotes);
+  }
+
+  async indexSemanticAll(forceAll = false): Promise<{
+    embedded: number;
+    skipped: number;
+    total: number;
+    status: VaultSemanticStatus;
+  }> {
+    if (!this.embeddingService) {
+      return { embedded: 0, skipped: 0, total: 0, status: this.getSemanticStatus() };
+    }
+    const rows = this.database.db
+      .prepare(`SELECT path, title, tags_json, content FROM vault_notes`)
+      .all() as unknown as Array<{
+      path: string;
+      title: string;
+      tags_json: string;
+      content: string;
+    }>;
+    const notes = rows.map((r) => ({
+      path: r.path,
+      title: r.title,
+      tags: JSON.parse(r.tags_json) as string[],
+      content: r.content,
+    }));
+    const res = await this.embeddingService.indexNotes(notes, forceAll);
+    return { ...res, status: this.getSemanticStatus() };
   }
 
   getRoot(): string {
@@ -277,12 +332,27 @@ export class VaultService {
     for (const target of parsed.links) {
       insertLink.run(cleanRel, target.replace(/\\/g, "/").replace(/\.md$/i, "").toLowerCase());
     }
+
+    // Keep semantic vector fresh in background when embeddings model is already loaded
+    if (this.embeddingService?.isEnabled() && this.embeddingService.isReady()) {
+      void this.embeddingService
+        .embedSingleNote({
+          path: cleanRel,
+          title: parsed.title,
+          tags: parsed.tags,
+          content,
+        })
+        .catch(() => {
+          // non-fatal background update
+        });
+    }
   }
 
   private removeFromIndex(relPath: string): void {
     this.database.db.prepare(`DELETE FROM vault_notes WHERE path = ?`).run(relPath);
     this.database.db.prepare(`DELETE FROM vault_fts WHERE path = ?`).run(relPath);
     this.database.db.prepare(`DELETE FROM vault_links WHERE source_path = ?`).run(relPath);
+    this.database.deleteVaultEmbedding(relPath);
   }
 
   startWatching(): void {
@@ -430,7 +500,44 @@ export class VaultService {
       tags: JSON.parse(row.tags_json) as string[],
       snippet: row.snippet,
       score: Math.abs(row.rank),
+      matchMode: "fts",
     }));
+  }
+
+  /**
+   * Hybrid Vault search combining SQLite FTS5 (BM25) + local multilingual semantic embeddings
+   * via Reciprocal Rank Fusion (RRF). Gracefully falls back to pure FTS5 if semantic embeddings
+   * are disabled, not yet indexed, or unavailable.
+   */
+  async searchHybrid(
+    query: string,
+    limit = 10,
+    options?: { allowModelLoad?: boolean; minSimilarity?: number }
+  ): Promise<VaultSearchResult[]> {
+    const trimmed = query.trim();
+    if (!trimmed) return [];
+
+    const ftsHits = this.search(trimmed, Math.max(limit * 2, 16));
+    if (!this.embeddingService || !this.embeddingService.isEnabled()) {
+      return ftsHits.slice(0, limit);
+    }
+
+    try {
+      const semanticHits = await this.embeddingService.search(
+        trimmed,
+        Math.max(limit * 2, 16),
+        {
+          allowLoad: options?.allowModelLoad ?? false,
+          minSimilarity: options?.minSimilarity,
+        }
+      );
+      if (semanticHits.length === 0) {
+        return ftsHits.slice(0, limit);
+      }
+      return reciprocalRankFusion(ftsHits, semanticHits, limit);
+    } catch {
+      return ftsHits.slice(0, limit);
+    }
   }
 
   getCorePromptFiles(): { soul: string; user: string } {

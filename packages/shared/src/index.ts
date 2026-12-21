@@ -80,6 +80,13 @@ export const GladosConfigSchema = z.object({
   webSearchProvider: WebSearchProviderSchema.default("auto"),
   webSearchSearxngUrl: z.string().default(""),
   dailyCostAlertUsd: z.number().min(0).default(0),
+  vaultSemanticSearchEnabled: z.boolean().default(true),
+  privacyShieldEnabled: z.boolean().default(true),
+  privacyShieldRedactPii: z.boolean().default(false),
+  janitorAutoEnabled: z.boolean().default(true),
+  janitorScreenshotsDays: z.number().int().min(1).max(365).default(7),
+  janitorToolResultsDays: z.number().int().min(1).max(365).default(14),
+  janitorTranscriptsDays: z.number().int().min(7).max(3650).default(90),
 });
 export type GladosConfig = z.infer<typeof GladosConfigSchema>;
 
@@ -426,8 +433,23 @@ export const VaultSearchResultSchema = z.object({
   snippet: z.string(),
   score: z.number(),
   tags: z.array(z.string()),
+  matchMode: z.enum(["fts", "semantic", "hybrid"]).optional(),
+  semanticScore: z.number().optional(),
 });
 export type VaultSearchResult = z.infer<typeof VaultSearchResultSchema>;
+
+export const VaultSemanticStatusSchema = z.object({
+  enabled: z.boolean(),
+  ready: z.boolean(),
+  loading: z.boolean(),
+  indexing: z.boolean(),
+  model: z.string(),
+  indexedNotes: z.number().int().nonnegative(),
+  totalNotes: z.number().int().nonnegative(),
+  lastIndexedAt: z.string().nullable(),
+  error: z.string().nullable(),
+});
+export type VaultSemanticStatus = z.infer<typeof VaultSemanticStatusSchema>;
 
 export const VaultGraphNodeSchema = z.object({
   id: z.string(),
@@ -949,6 +971,70 @@ export const FinOpsSummarySchema = z.object({
   bySession: z.array(FinOpsSessionBucketSchema),
 });
 export type FinOpsSummary = z.infer<typeof FinOpsSummarySchema>;
+
+// ============================================================================
+// PrivacyShield & Janitor Maintenance (Phase 15)
+// ============================================================================
+
+export const PrivacyShieldEventSchema = z.object({
+  timestamp: z.string(),
+  providerId: z.string(),
+  modelId: z.string(),
+  totalRedactions: z.number().int().nonnegative(),
+  categories: z.record(z.string(), z.number().int().nonnegative()),
+});
+export type PrivacyShieldEvent = z.infer<typeof PrivacyShieldEventSchema>;
+
+export const PrivacyShieldStatusSchema = z.object({
+  enabled: z.boolean(),
+  redactPii: z.boolean(),
+  totalRedactions: z.number().int().nonnegative(),
+  byCategory: z.record(z.string(), z.number().int().nonnegative()),
+  recentEvents: z.array(PrivacyShieldEventSchema),
+});
+export type PrivacyShieldStatus = z.infer<typeof PrivacyShieldStatusSchema>;
+
+export const PrivacyTestResultSchema = z.object({
+  sanitized: z.string(),
+  totalRedactions: z.number().int().nonnegative(),
+  categories: z.record(z.string(), z.number().int().nonnegative()),
+});
+export type PrivacyTestResult = z.infer<typeof PrivacyTestResultSchema>;
+
+export const JanitorBucketStatsSchema = z.object({
+  count: z.number().int().nonnegative(),
+  bytes: z.number().int().nonnegative(),
+  expiredCount: z.number().int().nonnegative(),
+  expiredBytes: z.number().int().nonnegative(),
+  retentionDays: z.number().int().positive(),
+});
+export type JanitorBucketStats = z.infer<typeof JanitorBucketStatsSchema>;
+
+export const JanitorRunReportSchema = z.object({
+  ranAt: z.string(),
+  dryRun: z.boolean(),
+  deletedScreenshots: z.number().int().nonnegative(),
+  deletedToolResults: z.number().int().nonnegative(),
+  deletedTranscripts: z.number().int().nonnegative(),
+  freedBytes: z.number().int().nonnegative(),
+  vacuumed: z.boolean(),
+  dbBytesBefore: z.number().int().nonnegative(),
+  dbBytesAfter: z.number().int().nonnegative(),
+  errors: z.array(z.string()),
+});
+export type JanitorRunReport = z.infer<typeof JanitorRunReportSchema>;
+
+export const JanitorStatusSchema = z.object({
+  autoEnabled: z.boolean(),
+  dbBytes: z.number().int().nonnegative(),
+  screenshots: JanitorBucketStatsSchema,
+  toolResults: JanitorBucketStatsSchema,
+  transcripts: JanitorBucketStatsSchema,
+  totalReclaimableBytes: z.number().int().nonnegative(),
+  lastRunAt: z.string().nullable(),
+  lastReport: JanitorRunReportSchema.nullable(),
+});
+export type JanitorStatus = z.infer<typeof JanitorStatusSchema>;
 
 // ============================================================================
 // Windows Desktop Integration (Zero-Terminal Launcher & Autostart)

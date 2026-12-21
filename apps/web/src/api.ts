@@ -20,6 +20,8 @@ import type {
   ForkResult,
   GladosConfig,
   GlobalSearchResponse,
+  JanitorRunReport,
+  JanitorStatus,
   LocalModelDiscovery,
   McpServerConfig,
   McpServerStatus,
@@ -30,6 +32,8 @@ import type {
   OAuthFlowState,
   PendingRewindUndo,
   PermissionMode,
+  PrivacyShieldStatus,
+  PrivacyTestResult,
   ProjectDefinition,
   ProjectFilePreview,
   ProjectGitSummary,
@@ -52,6 +56,7 @@ import type {
   VaultNote,
   VaultNoteSummary,
   VaultSearchResult,
+  VaultSemanticStatus,
   WebSearchProvider,
   WindowsIntegrationStatus,
 } from "@glados/shared";
@@ -89,6 +94,13 @@ export const api = {
     webSearchProvider?: WebSearchProvider;
     webSearchSearxngUrl?: string;
     dailyCostAlertUsd?: number;
+    vaultSemanticSearchEnabled?: boolean;
+    privacyShieldEnabled?: boolean;
+    privacyShieldRedactPii?: boolean;
+    janitorAutoEnabled?: boolean;
+    janitorScreenshotsDays?: number;
+    janitorToolResultsDays?: number;
+    janitorTranscriptsDays?: number;
   }) =>
     requestJson<{ config: GladosConfig; providers: PublicProviderStatus[] }>("/api/config", {
       method: "PATCH",
@@ -511,6 +523,38 @@ export const api = {
     }),
 
   reindexVault: () => requestJson<{ ok: boolean; count: number }>("/api/vault/reindex", { method: "POST" }),
+
+  getVaultSemanticStatus: () =>
+    requestJson<{ status: VaultSemanticStatus }>("/api/vault/semantic/status"),
+
+  indexVaultSemantic: (force = false) =>
+    requestJson<{
+      embedded: number;
+      skipped: number;
+      total: number;
+      status: VaultSemanticStatus;
+    }>("/api/vault/semantic/index", {
+      method: "POST",
+      body: JSON.stringify({ force }),
+    }),
+
+  getPrivacyStatus: () =>
+    requestJson<{ status: PrivacyShieldStatus }>("/api/privacy/status"),
+
+  testPrivacyShield: (text: string, redactPii?: boolean) =>
+    requestJson<{ result: PrivacyTestResult }>("/api/privacy/test", {
+      method: "POST",
+      body: JSON.stringify({ text, redactPii }),
+    }),
+
+  getJanitorStatus: () =>
+    requestJson<{ status: JanitorStatus }>("/api/system/janitor/status"),
+
+  runJanitor: (opts?: { vacuum?: boolean; dryRun?: boolean }) =>
+    requestJson<{ report: JanitorRunReport; status: JanitorStatus }>("/api/system/janitor/run", {
+      method: "POST",
+      body: JSON.stringify(opts ?? { vacuum: true }),
+    }),
 
   getConsolidationStatus: () =>
     requestJson<{ status: MemoryConsolidationStatus }>("/api/vault/consolidate/status"),

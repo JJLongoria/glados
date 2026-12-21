@@ -138,14 +138,25 @@ interface MessageRow {
   created_at: string;
 }
 
+export interface StoredVaultEmbedding {
+  path: string;
+  model: string;
+  contentHash: string;
+  dim: number;
+  vector: Uint8Array;
+  updatedAt: string;
+}
+
 /**
  * Local SQLite database backed by Node's built-in `node:sqlite` with FTS5.
  * Stores chat sessions, messages (FTS5-indexed), and Obsidian vault search/backlinks index.
  */
 export class GladosDatabase {
   readonly db: DatabaseSync;
+  private readonly dbPath: string;
 
   constructor(dbPath: string) {
+    this.dbPath = dbPath;
     if (dbPath !== ":memory:") {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
@@ -333,6 +344,15 @@ export class GladosDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_usage_events_session
         ON usage_events(session_id);
+
+      CREATE TABLE IF NOT EXISTS vault_embeddings (
+        path TEXT PRIMARY KEY,
+        model TEXT NOT NULL,
+        content_hash TEXT NOT NULL,
+        dim INTEGER NOT NULL,
+        vector_blob BLOB NOT NULL,
+        updated_at TEXT NOT NULL
+      );
     `);
 
     // Idempotent column migrations for existing SQLite databases
@@ -1765,6 +1785,115 @@ export class GladosDatabase {
         requests: Number(r.requests),
       })),
     };
+  }
+
+  // ==========================================================================
+  // Vault Semantic Embeddings & SQLite Maintenance (Phase 15)
+  // ==========================================================================
+
+  upsertVaultEmbedding(input: {
+    path: string;
+    model: string;
+    contentHash: string;
+    dim: number;
+    vector: Uint8Array;
+  }): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO vault_embeddings (path, model, content_hash, dim, vector_blob, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(input.path, input.model, input.contentHash, input.dim, input.vector, now);
+  }
+
+  deleteVaultEmbedding(notePath: string): void {
+    this.db.prepare(`DELETE FROM vault_embeddings WHERE path = ?`).run(notePath);
+  }
+
+  clearVaultEmbeddings(): void {
+    this.db.exec(`DELETE FROM vault_embeddings`);
+  }
+
+  listVaultEmbeddings(model?: string): StoredVaultEmbedding[] {
+    const rows = (model
+      ? this.db
+          .prepare(
+            `SELECT path, model, content_hash, dim, vector_blob, updated_at
+             FROM vault_embeddings
+             WHERE model = ?`
+          )
+          .all(model)
+      : this.db
+          .prepare(
+            `SELECT path, model, content_hash, dim, vector_blob, updated_at
+             FROM vault_embeddings`
+          )
+          .all()) as unknown as Array<{
+      path: string;
+      model: string;
+      content_hash: string;
+      dim: number;
+      vector_blob: Uint8Array;
+      updated_at: string;
+    }>;
+
+    return rows.map((r) => ({
+      path: r.path,
+      model: r.model,
+      contentHash: r.content_hash,
+      dim: Number(r.dim),
+      vector: r.vector_blob instanceof Uint8Array ? r.vector_blob : new Uint8Array(r.vector_blob),
+      updatedAt: r.updated_at,
+    }));
+  }
+
+  countVaultEmbeddings(model?: string): number {
+    const row = (model
+      ? this.db
+          .prepare(`SELECT COUNT(*) AS cnt FROM vault_embeddings WHERE model = ?`)
+          .get(model)
+      : this.db.prepare(`SELECT COUNT(*) AS cnt FROM vault_embeddings`).get()) as unknown as {
+      cnt: number;
+    };
+    return Number(row?.cnt ?? 0);
+  }
+
+  listActiveCompactionTranscriptPaths(): Set<string> {
+    const rows = this.db
+      .prepare(
+        `SELECT transcript_path FROM session_compactions
+         WHERE id IN (
+           SELECT id FROM (
+             SELECT id, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY created_at DESC) AS rn
+             FROM session_compactions
+           ) WHERE rn = 1
+         )`
+      )
+      .all() as unknown as Array<{ transcript_path: string }>;
+    return new Set(rows.map((r) => path.resolve(r.transcript_path)));
+  }
+
+  getDbSizeBytes(): number {
+    if (this.dbPath === ":memory:") return 0;
+    let total = 0;
+    for (const suffix of ["", "-wal", "-shm"]) {
+      const p = `${this.dbPath}${suffix}`;
+      try {
+        if (fs.existsSync(p)) total += fs.statSync(p).size;
+      } catch {
+        // ignore
+      }
+    }
+    return total;
+  }
+
+  vacuum(): { bytesBefore: number; bytesAfter: number } {
+    const bytesBefore = this.getDbSizeBytes();
+    this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    this.db.exec("VACUUM;");
+    const bytesAfter = this.getDbSizeBytes();
+    return { bytesBefore, bytesAfter };
   }
 }
 

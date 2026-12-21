@@ -762,23 +762,25 @@ export class ToolCatalog {
       descriptor: {
         name: "vault_search",
         description:
-          "Search GLaDOS's Obsidian Markdown memory vault using SQLite FTS5 full-text search.",
+          "Search GLaDOS's Obsidian Markdown memory vault using hybrid FTS5 + local semantic search (RRF).",
         category: "vault",
         readOnly: true,
         requiresApproval: false,
       },
       risk: "medium",
       parameters: z.object({
-        query: z.string().min(1).describe("Keywords or topic to search in the vault"),
+        query: z.string().min(1).describe("Keywords, concept, or topic to search in the vault"),
         limit: z.number().int().min(1).max(20).optional().describe("Max results (default 8)"),
       }),
       execute: async (args) => {
-        const results = this.vault.search(args.query, args.limit ?? 8);
+        const results = await this.vault.searchHybrid(args.query, args.limit ?? 8, {
+          allowModelLoad: true,
+        });
         if (results.length === 0) return `No notes matched "${args.query}" in the vault.`;
         return results
           .map(
             (r, idx) =>
-              `${idx + 1}. [[${r.path.replace(/\.md$/, "")}]] — ${r.title}\n   Tags: ${r.tags.join(", ") || "none"}\n   Snippet: ${r.snippet}`
+              `${idx + 1}. [[${r.path.replace(/\.md$/, "")}]] — ${r.title}${r.matchMode ? ` [${r.matchMode}]` : ""}\n   Tags: ${r.tags.join(", ") || "none"}\n   Snippet: ${r.snippet}`
           )
           .join("\n\n");
       },

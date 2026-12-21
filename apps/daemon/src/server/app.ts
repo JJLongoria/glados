@@ -46,6 +46,8 @@ import type { ChannelManager } from "../channels/manager.js";
 import type { TeamsBotActivity } from "../channels/teams.js";
 import type { MemoryConsolidator } from "../memory/consolidator.js";
 import type { WindowsIntegrationService } from "../system/windows-integration.js";
+import type { PrivacyShield } from "../engine/privacy-shield.js";
+import type { JanitorService } from "../system/janitor.js";
 
 export interface AppDependencies {
   configStore: ConfigStore;
@@ -67,6 +69,8 @@ export interface AppDependencies {
   projectManager?: ProjectManager;
   checkpointManager?: CheckpointManager;
   windowsIntegration?: WindowsIntegrationService;
+  privacyShield?: PrivacyShield;
+  janitor?: JanitorService;
   toolCatalog: ToolCatalog;
   hitlGate: HitlGate;
   stt?: LocalWhisperStt;
@@ -102,6 +106,13 @@ const ConfigPatchSchema = z.object({
   webSearchProvider: WebSearchProviderSchema.optional(),
   webSearchSearxngUrl: z.string().optional(),
   dailyCostAlertUsd: z.number().min(0).max(10_000).optional(),
+  vaultSemanticSearchEnabled: z.boolean().optional(),
+  privacyShieldEnabled: z.boolean().optional(),
+  privacyShieldRedactPii: z.boolean().optional(),
+  janitorAutoEnabled: z.boolean().optional(),
+  janitorScreenshotsDays: z.number().int().min(1).max(365).optional(),
+  janitorToolResultsDays: z.number().int().min(1).max(365).optional(),
+  janitorTranscriptsDays: z.number().int().min(7).max(3650).optional(),
 });
 
 const SystemAgentModelPatchSchema = z.object({
@@ -1043,10 +1054,79 @@ export function createHonoApp(deps: AppDependencies): Hono {
     return c.json({ graph });
   });
 
-  app.get("/api/vault/search", (c) => {
+  app.get("/api/vault/search", async (c) => {
     const query = c.req.query("q") ?? "";
-    const results = query.trim() ? deps.vault.search(query, 20) : [];
+    const results = query.trim()
+      ? await deps.vault.searchHybrid(query, 20, { allowModelLoad: false })
+      : [];
     return c.json({ results });
+  });
+
+  app.get("/api/vault/semantic/status", (c) => {
+    return c.json({ status: deps.vault.getSemanticStatus() });
+  });
+
+  app.post("/api/vault/semantic/index", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { force?: boolean };
+    const result = await deps.vault.indexSemanticAll(Boolean(body.force));
+    return c.json(result);
+  });
+
+  // --------------------------------------------------------------------------
+  // PrivacyShield & Janitor Maintenance (Phase 15)
+  // --------------------------------------------------------------------------
+
+  app.get("/api/privacy/status", (c) => {
+    if (!deps.privacyShield) {
+      const cfg = deps.configStore.get();
+      return c.json({
+        status: {
+          enabled: cfg.privacyShieldEnabled,
+          redactPii: cfg.privacyShieldRedactPii,
+          totalRedactions: 0,
+          byCategory: {},
+          recentEvents: [],
+        },
+      });
+    }
+    return c.json({ status: deps.privacyShield.getStatus() });
+  });
+
+  app.post("/api/privacy/test", async (c) => {
+    const body = z
+      .object({
+        text: z.string(),
+        redactPii: z.boolean().optional(),
+      })
+      .parse(await c.req.json());
+    if (!deps.privacyShield) {
+      return c.json({ error: "PrivacyShield not initialized" }, 503);
+    }
+    return c.json({ result: deps.privacyShield.testRedaction(body.text, body.redactPii) });
+  });
+
+  app.get("/api/system/janitor/status", (c) => {
+    if (!deps.janitor) {
+      return c.json({ error: "Janitor service not initialized" }, 503);
+    }
+    return c.json({ status: deps.janitor.getStatus() });
+  });
+
+  app.post("/api/system/janitor/run", async (c) => {
+    if (!deps.janitor) {
+      return c.json({ error: "Janitor service not initialized" }, 503);
+    }
+    const body = z
+      .object({
+        vacuum: z.boolean().optional(),
+        dryRun: z.boolean().optional(),
+      })
+      .parse(await c.req.json().catch(() => ({})));
+    const report = deps.janitor.runCleanup({
+      vacuum: body.vacuum ?? true,
+      dryRun: body.dryRun ?? false,
+    });
+    return c.json({ report, status: deps.janitor.getStatus() });
   });
 
   app.get("/api/vault/note", (c) => {

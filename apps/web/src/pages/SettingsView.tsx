@@ -20,6 +20,7 @@ import {
   Settings,
   ShieldCheck,
   Sparkles,
+  Trash2,
   Volume2,
   XCircle,
 } from "lucide-react";
@@ -27,7 +28,11 @@ import {
   computeAcousticCalibration,
   type FinOpsSummary,
   type GladosConfig,
+  type JanitorRunReport,
+  type JanitorStatus,
   type PermissionMode,
+  type PrivacyShieldStatus,
+  type PrivacyTestResult,
   type WebSearchProvider,
   type WindowsIntegrationStatus,
 } from "@glados/shared";
@@ -98,6 +103,37 @@ export function SettingsView({
   const [finOps, setFinOps] = useState<FinOpsSummary | null>(null);
   const [finOpsDays, setFinOpsDays] = useState<7 | 30 | 90>(30);
   const [loadingFinOps, setLoadingFinOps] = useState(false);
+
+  // Phase 15: Semantic Vault, PrivacyShield & Janitor
+  const [vaultSemanticSearchEnabled, setVaultSemanticSearchEnabled] = useState(
+    config.vaultSemanticSearchEnabled ?? true
+  );
+  const [privacyShieldEnabled, setPrivacyShieldEnabled] = useState(
+    config.privacyShieldEnabled ?? true
+  );
+  const [privacyShieldRedactPii, setPrivacyShieldRedactPii] = useState(
+    config.privacyShieldRedactPii ?? false
+  );
+  const [privacyStatus, setPrivacyStatus] = useState<PrivacyShieldStatus | null>(null);
+  const [privacySample, setPrivacySample] = useState("");
+  const [privacyTestOut, setPrivacyTestOut] = useState<PrivacyTestResult | null>(null);
+  const [testingPrivacy, setTestingPrivacy] = useState(false);
+
+  const [janitorAutoEnabled, setJanitorAutoEnabled] = useState(config.janitorAutoEnabled ?? true);
+  const [janitorScreenshotsDays, setJanitorScreenshotsDays] = useState(
+    config.janitorScreenshotsDays ?? 7
+  );
+  const [janitorToolResultsDays, setJanitorToolResultsDays] = useState(
+    config.janitorToolResultsDays ?? 14
+  );
+  const [janitorTranscriptsDays, setJanitorTranscriptsDays] = useState(
+    config.janitorTranscriptsDays ?? 90
+  );
+  const [janitorStatus, setJanitorStatus] = useState<JanitorStatus | null>(null);
+  const [runningJanitor, setRunningJanitor] = useState(false);
+  const [janitorReport, setJanitorReport] = useState<JanitorRunReport | null>(null);
+  const [savingJanitorCfg, setSavingJanitorCfg] = useState(false);
+
   const [savingGeneral, setSavingGeneral] = useState(false);
   const [generalMsg, setGeneralMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [reindexing, setReindexing] = useState(false);
@@ -134,6 +170,13 @@ export function SettingsView({
     setWebSearchProvider(config.webSearchProvider ?? "auto");
     setWebSearchSearxngUrl(config.webSearchSearxngUrl ?? "");
     setDailyCostAlertUsd(config.dailyCostAlertUsd ?? 0);
+    setVaultSemanticSearchEnabled(config.vaultSemanticSearchEnabled ?? true);
+    setPrivacyShieldEnabled(config.privacyShieldEnabled ?? true);
+    setPrivacyShieldRedactPii(config.privacyShieldRedactPii ?? false);
+    setJanitorAutoEnabled(config.janitorAutoEnabled ?? true);
+    setJanitorScreenshotsDays(config.janitorScreenshotsDays ?? 7);
+    setJanitorToolResultsDays(config.janitorToolResultsDays ?? 14);
+    setJanitorTranscriptsDays(config.janitorTranscriptsDays ?? 90);
   }, [
     config.vaultPath,
     config.workspacePath,
@@ -145,6 +188,13 @@ export function SettingsView({
     config.webSearchProvider,
     config.webSearchSearxngUrl,
     config.dailyCostAlertUsd,
+    config.vaultSemanticSearchEnabled,
+    config.privacyShieldEnabled,
+    config.privacyShieldRedactPii,
+    config.janitorAutoEnabled,
+    config.janitorScreenshotsDays,
+    config.janitorToolResultsDays,
+    config.janitorTranscriptsDays,
   ]);
 
   const loadFinOps = async (days: 7 | 30 | 90 = finOpsDays) => {
@@ -181,6 +231,14 @@ export function SettingsView({
         setHasBraveKey(res.hasBraveKey);
       })
       .catch(() => {});
+    void api
+      .getPrivacyStatus()
+      .then((res) => setPrivacyStatus(res.status))
+      .catch(() => {});
+    void api
+      .getJanitorStatus()
+      .then((res) => setJanitorStatus(res.status))
+      .catch(() => {});
     void loadFinOps(30);
 
     const onVoicePrefsSync = () => setVoicePrefs(loadVoicePrefs());
@@ -208,9 +266,13 @@ export function SettingsView({
         webSearchProvider,
         webSearchSearxngUrl: webSearchSearxngUrl.trim(),
         dailyCostAlertUsd: Math.max(0, Number(dailyCostAlertUsd) || 0),
+        vaultSemanticSearchEnabled,
+        privacyShieldEnabled,
+        privacyShieldRedactPii,
       });
       await onRefreshConfig();
       void loadFinOps(finOpsDays);
+      void api.getPrivacyStatus().then((r) => setPrivacyStatus(r.status)).catch(() => {});
       setGeneralMsg({ ok: true, text: "Ajustes generales guardados correctamente." });
       setTimeout(() => setGeneralMsg(null), 3000);
     } catch (err) {
@@ -218,6 +280,52 @@ export function SettingsView({
     } finally {
       setSavingGeneral(false);
     }
+  };
+
+  const handleTestPrivacy = async () => {
+    if (!privacySample.trim() || testingPrivacy) return;
+    setTestingPrivacy(true);
+    try {
+      const res = await api.testPrivacyShield(privacySample, privacyShieldRedactPii);
+      setPrivacyTestOut(res.result);
+    } finally {
+      setTestingPrivacy(false);
+    }
+  };
+
+  const handleSaveJanitorConfig = async () => {
+    setSavingJanitorCfg(true);
+    try {
+      await api.updateConfig({
+        janitorAutoEnabled,
+        janitorScreenshotsDays: Math.max(1, Math.min(365, Number(janitorScreenshotsDays) || 7)),
+        janitorToolResultsDays: Math.max(1, Math.min(365, Number(janitorToolResultsDays) || 14)),
+        janitorTranscriptsDays: Math.max(7, Math.min(3650, Number(janitorTranscriptsDays) || 90)),
+      });
+      await onRefreshConfig();
+      const st = await api.getJanitorStatus();
+      setJanitorStatus(st.status);
+    } finally {
+      setSavingJanitorCfg(false);
+    }
+  };
+
+  const handleRunJanitor = async () => {
+    if (runningJanitor) return;
+    setRunningJanitor(true);
+    try {
+      const res = await api.runJanitor({ vacuum: true, dryRun: false });
+      setJanitorReport(res.report);
+      setJanitorStatus(res.status);
+    } finally {
+      setRunningJanitor(false);
+    }
+  };
+
+  const formatBytes = (bytes: number): string => {
+    if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+    if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${bytes} B`;
   };
 
   const handleReindexVault = async () => {
@@ -696,6 +804,94 @@ export function SettingsView({
                       >
                         Guardar claves de búsqueda
                       </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Phase 15: PrivacyShield & Hybrid Semantic Vault */}
+                <div className="pt-4 border-t border-[#252e40] space-y-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <div className="text-xs font-semibold text-white flex items-center gap-1.5">
+                        <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                        Escudo de Privacidad (PrivacyShield) y Búsqueda Semántica
+                      </div>
+                      <p className="text-[11px] text-slate-400 mt-0.5">
+                        Redacta automáticamente API keys, tokens, claves privadas y contraseñas antes de enviar contexto a modelos Cloud (no afecta a Ollama / LM Studio).
+                      </p>
+                    </div>
+                    {privacyStatus && privacyStatus.totalRedactions > 0 && (
+                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-950/60 border border-emerald-700/60 text-emerald-300 font-mono shrink-0">
+                        {privacyStatus.totalRedactions} secretos bloqueados
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="space-y-2">
+                    <label className="flex items-center gap-2.5 text-xs text-slate-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={privacyShieldEnabled}
+                        onChange={(e) => setPrivacyShieldEnabled(e.target.checked)}
+                        className="accent-emerald-400"
+                      />
+                      <span>Activar Escudo de Privacidad para modelos Cloud (API keys, JWT, PEM, URIs con contraseña)</span>
+                    </label>
+                    <label className="flex items-center gap-2.5 text-xs text-slate-300 cursor-pointer pl-5">
+                      <input
+                        type="checkbox"
+                        disabled={!privacyShieldEnabled}
+                        checked={privacyShieldRedactPii}
+                        onChange={(e) => setPrivacyShieldRedactPii(e.target.checked)}
+                        className="accent-amber-400"
+                      />
+                      <span>Redactar también PII personal (tarjetas Luhn, IBAN, DNI/NIE y correos electrónicos)</span>
+                    </label>
+                    <label className="flex items-center gap-2.5 text-xs text-slate-200 cursor-pointer pt-1">
+                      <input
+                        type="checkbox"
+                        checked={vaultSemanticSearchEnabled}
+                        onChange={(e) => setVaultSemanticSearchEnabled(e.target.checked)}
+                        className="accent-purple-400"
+                      />
+                      <span>Activar búsqueda semántica híbrida en el Vault (embeddings locales multilingües + FTS5)</span>
+                    </label>
+                  </div>
+
+                  <div className="p-3 rounded-xl bg-[#0e121a] border border-[#20293b] space-y-2">
+                    <div className="text-[11px] text-slate-400">
+                      Probar Escudo de Privacidad (100% local, no envía nada):
+                    </div>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        value={privacySample}
+                        onChange={(e) => setPrivacySample(e.target.value)}
+                        placeholder="Ej: OPENAI_API_KEY=sk-proj-1234567890abcdefghijklmnop postgres://admin:s3cr3t@db/app"
+                        className="flex-1 px-2.5 py-1.5 rounded-lg bg-[#151a25] border border-[#252e40] text-xs font-mono text-white focus:outline-none focus:border-emerald-400"
+                      />
+                      <button
+                        type="button"
+                        disabled={!privacySample.trim() || testingPrivacy}
+                        onClick={() => void handleTestPrivacy()}
+                        className="px-3 py-1.5 rounded-lg bg-[#171c28] hover:bg-[#1f293b] border border-emerald-700/60 text-xs text-emerald-200 cursor-pointer disabled:opacity-40"
+                      >
+                        Probar
+                      </button>
+                    </div>
+                    {privacyTestOut && (
+                      <div className="p-2.5 rounded-lg bg-[#090b10] border border-[#1f293a] space-y-1">
+                        <div className="text-[10px] text-emerald-300 font-mono">
+                          Redacciones detectadas: {privacyTestOut.totalRedactions}
+                          {Object.keys(privacyTestOut.categories).length > 0 &&
+                            ` (${Object.entries(privacyTestOut.categories)
+                              .map(([k, v]) => `${k}: ${v}`)
+                              .join(", ")})`}
+                        </div>
+                        <pre className="text-[11px] font-mono text-slate-300 whitespace-pre-wrap break-all">
+                          {privacyTestOut.sanitized}
+                        </pre>
+                      </div>
                     )}
                   </div>
                 </div>
@@ -1711,6 +1907,160 @@ export function SettingsView({
                 </>
               ) : (
                 <div className="text-xs text-slate-400">Cargando métricas…</div>
+              )}
+            </section>
+
+            {/* Phase 15: Janitor / Automatic Maintenance & SQLite VACUUM */}
+            <section className="p-5 rounded-2xl bg-[#11151e] border border-[#252e40] space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-base font-semibold text-white flex items-center gap-2">
+                    <Trash2 className="w-4 h-4 text-[#00c8ff]" />
+                    Janitor — Mantenimiento Automático y SQLite
+                  </h2>
+                  <p className="text-xs text-slate-400 mt-1">
+                    Limpia capturas antiguas, resultados volcados de tools y transcripciones expiradas (conservando las activas) y compacta SQLite con <code className="text-cyan-300">VACUUM</code>.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={runningJanitor}
+                  onClick={() => void handleRunJanitor()}
+                  className="px-3.5 py-2 rounded-lg bg-[#00c8ff] hover:bg-cyan-300 text-[#0b0d11] text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  {runningJanitor ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Trash2 className="w-3.5 h-3.5" />
+                  )}
+                  Limpiar ahora + VACUUM
+                </button>
+              </div>
+
+              {janitorStatus && (
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                  <div className="p-3 rounded-xl bg-[#151a25] border border-[#252e40]">
+                    <div className="text-[11px] text-slate-500">Base SQLite</div>
+                    <div className="text-sm font-mono font-semibold text-white mt-0.5">
+                      {formatBytes(janitorStatus.dbBytes)}
+                    </div>
+                    <div className="text-[10px] text-slate-500 mt-0.5">glados.db + WAL</div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-[#151a25] border border-[#252e40]">
+                    <div className="text-[11px] text-slate-500">Capturas</div>
+                    <div className="text-sm font-mono font-semibold text-white mt-0.5">
+                      {formatBytes(janitorStatus.screenshots.bytes)}
+                    </div>
+                    <div className="text-[10px] text-amber-300 mt-0.5">
+                      {janitorStatus.screenshots.expiredCount}/{janitorStatus.screenshots.count} expiradas
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-[#151a25] border border-[#252e40]">
+                    <div className="text-[11px] text-slate-500">Tool Results</div>
+                    <div className="text-sm font-mono font-semibold text-white mt-0.5">
+                      {formatBytes(janitorStatus.toolResults.bytes)}
+                    </div>
+                    <div className="text-[10px] text-amber-300 mt-0.5">
+                      {janitorStatus.toolResults.expiredCount}/{janitorStatus.toolResults.count} expirados
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-[#151a25] border border-[#252e40]">
+                    <div className="text-[11px] text-slate-500">Transcripciones</div>
+                    <div className="text-sm font-mono font-semibold text-white mt-0.5">
+                      {formatBytes(janitorStatus.transcripts.bytes)}
+                    </div>
+                    <div className="text-[10px] text-amber-300 mt-0.5">
+                      {janitorStatus.transcripts.expiredCount}/{janitorStatus.transcripts.count} expiradas
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div className="p-3.5 rounded-xl bg-[#0e121a] border border-[#20293b] space-y-3 text-xs">
+                <label className="flex items-center gap-2 text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={janitorAutoEnabled}
+                    onChange={(e) => setJanitorAutoEnabled(e.target.checked)}
+                    className="accent-[#00c8ff]"
+                  />
+                  <span>Ejecutar mantenimiento Janitor automáticamente cada 24h en segundo plano</span>
+                </label>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      Retener capturas (días)
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={365}
+                      value={janitorScreenshotsDays}
+                      onChange={(e) => setJanitorScreenshotsDays(Number(e.target.value))}
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-[#151a25] border border-[#252e40] text-xs font-mono text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      Retener tool-results (días)
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={365}
+                      value={janitorToolResultsDays}
+                      onChange={(e) => setJanitorToolResultsDays(Number(e.target.value))}
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-[#151a25] border border-[#252e40] text-xs font-mono text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      Retener transcripciones (días)
+                    </label>
+                    <input
+                      type="number"
+                      min={7}
+                      max={3650}
+                      value={janitorTranscriptsDays}
+                      onChange={(e) => setJanitorTranscriptsDays(Number(e.target.value))}
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-[#151a25] border border-[#252e40] text-xs font-mono text-white"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] text-slate-500">
+                    {janitorStatus?.lastRunAt
+                      ? `Última limpieza: ${new Date(janitorStatus.lastRunAt).toLocaleString()}`
+                      : "Sin ejecuciones manuales en esta sesión."}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={savingJanitorCfg}
+                    onClick={() => void handleSaveJanitorConfig()}
+                    className="px-3 py-1.5 rounded-lg bg-[#171c28] hover:bg-[#222b3e] border border-[#2c3850] text-xs text-slate-200 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    {savingJanitorCfg ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <Save className="w-3 h-3" />
+                    )}
+                    Guardar retención
+                  </button>
+                </div>
+              </div>
+
+              {janitorReport && (
+                <div className="p-3 rounded-xl bg-emerald-950/35 border border-emerald-700/50 text-xs text-emerald-200 space-y-1">
+                  <div className="font-semibold flex items-center gap-1.5">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                    Mantenimiento completado ({formatBytes(janitorReport.freedBytes)} liberados)
+                  </div>
+                  <div className="text-[11px] text-emerald-200/80 font-mono">
+                    Capturas: -{janitorReport.deletedScreenshots} · Tool results: -{janitorReport.deletedToolResults} · Transcripciones: -{janitorReport.deletedTranscripts} · SQLite: {formatBytes(janitorReport.dbBytesBefore)} → {formatBytes(janitorReport.dbBytesAfter)}
+                  </div>
+                </div>
               )}
             </section>
             </>
