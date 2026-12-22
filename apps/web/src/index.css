@@ -79,18 +79,56 @@
 }
 .glados-md h1,
 .glados-md h2,
-.glados-md h3 {
+.glados-md h3,
+.glados-md h4 {
   font-weight: 600;
   color: #f8fafc;
-  margin-top: 0.9rem;
+  margin-top: 1rem;
   margin-bottom: 0.45rem;
+  line-height: 1.35;
 }
-.glados-md h1 { font-size: 1.25rem; }
-.glados-md h2 { font-size: 1.1rem; }
-.glados-md h3 { font-size: 1rem; }
+.glados-md h1:first-child,
+.glados-md h2:first-child,
+.glados-md h3:first-child {
+  margin-top: 0;
+}
+.glados-md h1 {
+  font-size: 1.25rem;
+  padding-bottom: 0.35rem;
+  border-bottom: 1px solid #1e283b;
+}
+.glados-md h2 {
+  font-size: 1.1rem;
+  padding-bottom: 0.25rem;
+  border-bottom: 1px solid rgba(37, 46, 64, 0.65);
+}
+.glados-md h3 { font-size: 0.98rem; color: #e2e8f0; }
+.glados-md h4 { font-size: 0.9rem; color: #cbd5e1; }
+.glados-md hr {
+  border: 0;
+  border-top: 1px solid #252e40;
+  margin: 0.95rem 0;
+}
 .glados-md a {
   color: #00c8ff;
   text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.glados-md strong {
+  color: #f8fafc;
+  font-weight: 600;
+}
+.glados-md del {
+  color: #94a3b8;
+}
+.glados-md ul.contains-task-list {
+  list-style-type: none;
+  margin-left: 0.25rem;
+}
+.glados-md li.task-list-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
 }
 .glados-md blockquote {
   border-left: 3px solid #ff8c1a;
@@ -101,16 +139,87 @@
 .glados-md table {
   width: 100%;
   border-collapse: collapse;
-  margin: 0.65rem 0;
-  font-size: 0.875rem;
+  margin: 0;
+  font-size: 0.8125rem;
 }
-.glados-md th,
-.glados-md td {
-  border: 1px solid #252e40;
-  padding: 0.4rem 0.6rem;
-  text-align: left;
+.glados-md tbody tr:nth-child(even) {
+  background: rgba(255, 255, 255, 0.015);
 }
-.glados-md th {
-  background: #171c28;
+.glados-md tbody tr:hover {
+  background: rgba(0, 200, 255, 0.045);
+}
+
+/* Aperture One Dark syntax tokens (powered by @lezer/highlight classHighlighter) */
+.glados-syntax .tok-keyword,
+.glados-syntax .tok-modifier,
+.glados-syntax .tok-controlKeyword,
+.glados-syntax .tok-moduleKeyword,
+.glados-syntax .tok-definitionKeyword {
+  color: #c678dd;
+}
+.glados-syntax .tok-operator,
+.glados-syntax .tok-operatorKeyword {
+  color: #56b6c2;
+}
+.glados-syntax .tok-string,
+.glados-syntax .tok-string2,
+.glados-syntax .tok-special {
+  color: #98c379;
+}
+.glados-syntax .tok-number,
+.glados-syntax .tok-bool,
+.glados-syntax .tok-atom,
+.glados-syntax .tok-literal {
+  color: #ff9e4a;
+}
+.glados-syntax .tok-comment,
+.glados-syntax .tok-lineComment,
+.glados-syntax .tok-blockComment,
+.glados-syntax .tok-docComment {
+  color: #64748b;
+  font-style: italic;
+}
+.glados-syntax .tok-variableName,
+.glados-syntax .tok-variableName2 {
+  color: #e2e8f0;
+}
+.glados-syntax .tok-propertyName,
+.glados-syntax .tok-attributeName {
+  color: #7ee8ff;
+}
+.glados-syntax .tok-typeName,
+.glados-syntax .tok-className,
+.glados-syntax .tok-namespace,
+.glados-syntax .tok-tagName {
+  color: #e5c07b;
+}
+.glados-syntax .tok-definition,
+.glados-syntax .tok-function {
+  color: #61afef;
+}
+.glados-syntax .tok-regexp,
+.glados-syntax .tok-escape {
+  color: #56b6c2;
+}
+.glados-syntax .tok-meta,
+.glados-syntax .tok-processingInstruction {
+  color: #ff8c1a;
+}
+.glados-syntax .tok-punctuation,
+.glados-syntax .tok-bracket {
+  color: #94a3b8;
+}
+.glados-syntax .tok-heading {
+  color: #ff8c1a;
+  font-weight: 600;
+}
+.glados-syntax .tok-link,
+.glados-syntax .tok-url {
+  color: #00c8ff;
+  text-decoration: underline;
+}
+.glados-syntax .tok-invalid {
+  color: #f87171;
+  text-decoration: wavy underline;
 }
 

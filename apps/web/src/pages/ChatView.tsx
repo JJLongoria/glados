@@ -75,7 +75,7 @@ import { api } from "../api.js";
 import { useVoice } from "../hooks/useVoice.js";
 import { ArtifactCanvas } from "../components/ArtifactCanvas.js";
 import { PlanCanvas } from "../components/PlanCanvas.js";
-import { RichMarkdown } from "../components/RichMarkdown.js";
+import { RichMarkdown, type OpenInCanvasRequest } from "../components/RichMarkdown.js";
 import { WorkflowsPanel } from "../components/WorkflowsPanel.js";
 
 interface PendingHitl {
@@ -1614,6 +1614,40 @@ export function ChatView({
     }
   };
 
+  const handleOpenBlockInCanvas = async (req: OpenInCanvasRequest) => {
+    if (!activeSessionId) return;
+    // Reuse existing artifact if identical content & type already exists in this session
+    const existing = artifacts.find(
+      (a) => a.type === req.type && a.content === req.content
+    );
+    if (existing) {
+      setSelectedArtifactId(existing.id);
+      setPlanPanelOpen(false);
+      setWorkflowPanelOpen(false);
+      setCanvasOpen(true);
+      return;
+    }
+    try {
+      const res = await api.createArtifact(activeSessionId, {
+        title: req.title,
+        type: req.type,
+        content: req.content,
+        language: req.language ?? null,
+        summary: "Abierto desde un bloque del chat",
+      });
+      setArtifacts((prev) => [
+        res.artifact,
+        ...prev.filter((a) => a.id !== res.artifact.id),
+      ]);
+      setSelectedArtifactId(res.artifact.id);
+      setPlanPanelOpen(false);
+      setWorkflowPanelOpen(false);
+      setCanvasOpen(true);
+    } catch (err) {
+      setStreamError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const handleToggleWorkflowsMode = async () => {
     if (!activeSessionId) return;
     const next = !workflowsEnabled;
@@ -2526,7 +2560,14 @@ export function ChatView({
                             return <ReasoningBlock key={`r-${bIdx}`} text={block.text} />;
                           }
                           if (block.kind === "text") {
-                            return <RichMarkdown key={`t-${bIdx}`}>{block.text}</RichMarkdown>;
+                            return (
+                              <RichMarkdown
+                                key={`t-${bIdx}`}
+                                onOpenInCanvas={(req) => void handleOpenBlockInCanvas(req)}
+                              >
+                                {block.text}
+                              </RichMarkdown>
+                            );
                           }
                           if (block.kind === "tool") {
                             const tc = msg.toolCalls?.find((t) => t.toolCallId === block.toolCallId);
@@ -2602,7 +2643,15 @@ export function ChatView({
                           </div>
                         )}
 
-                        <RichMarkdown>{msg.content}</RichMarkdown>
+                        <RichMarkdown
+                          onOpenInCanvas={
+                            msg.role === "assistant"
+                              ? (req) => void handleOpenBlockInCanvas(req)
+                              : undefined
+                          }
+                        >
+                          {msg.content}
+                        </RichMarkdown>
                       </>
                     )}
                   </div>
@@ -2696,7 +2745,11 @@ export function ChatView({
                         return <ReasoningBlock key={`lr-${bIdx}`} text={block.text} live />;
                       }
                       if (block.kind === "text") {
-                        return <RichMarkdown key={`lt-${bIdx}`}>{block.text}</RichMarkdown>;
+                        return (
+                          <RichMarkdown key={`lt-${bIdx}`} streaming>
+                            {block.text}
+                          </RichMarkdown>
+                        );
                       }
                       if (block.kind === "tool") {
                         const tc = liveTools.find((t) => t.toolCallId === block.toolCallId);
