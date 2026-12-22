@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import crypto from "node:crypto";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -34,6 +35,7 @@ import { SkillsRegistry } from "../skills/loader.js";
 import { parseSkillsShSpec } from "../skills/skills-sh.js";
 import { McpManager, parseMcpServersJsonImport } from "../mcp/manager.js";
 import { CronScheduler, computeNextCronRun } from "../cron/scheduler.js";
+import { ReactiveAutomationService } from "../automation/reactive.js";
 import { ChannelManager } from "../channels/manager.js";
 import { splitTextChunks } from "../channels/types.js";
 import { normalizeWhatsAppJid } from "../channels/whatsapp.js";
@@ -5876,6 +5878,335 @@ process.stdin.on("end", () => {
       expect(browserService.getStatus().activeSessions).toHaveLength(0);
     } finally {
       await new Promise<void>((resolve) => wss.close(() => resolve()));
+    }
+  });
+
+  it("supports Phase 30 Reactive Automations: global & project Webhooks (HMAC/Bearer), File Watchers (OmniDoc+PageIndex), and conditional HEARTBEAT.md", async () => {
+    const paths = resolveGladosPaths(tmpDir);
+    const secrets = new SecretsStore(paths.secretsFile);
+    const oauthManager = new OAuthManager(secrets);
+    const configStore = new ConfigStore(paths, secrets, oauthManager);
+    db = new GladosDatabase(paths.dbFile);
+    vault = new VaultService(configStore.get().vaultPath, db);
+    const projectManager = new ProjectManager(paths.projectsFile, configStore);
+    const registry = new AgentRegistry(paths.agentsDir, vault, configStore);
+    const hitl = new HitlGate();
+    const modelResolver = new ModelResolver(configStore, secrets, oauthManager);
+    const omniDoc = new OmniDocService({ vault, configStore, modelResolver });
+    const pageIndex = new PageIndexService(db, omniDoc, {
+      vault,
+      modelResolver,
+      agentRegistry: registry,
+      configStore,
+    });
+
+    // Create a dedicated project workspace
+    const projRoot = path.join(tmpDir, "project-alpha");
+    fs.mkdirSync(projRoot, { recursive: true });
+    const proj = projectManager.create({
+      name: "Proyecto Alpha",
+      rootPath: projRoot,
+      type: "software",
+    });
+
+    const broadcasted: Array<{ type: string; jobName?: string; summary?: string }> = [];
+    const agentCalls: Array<{ title: string; prompt: string; projectId: string | null }> = [];
+
+    const reactive = new ReactiveAutomationService({
+      configStore,
+      database: db,
+      vault,
+      projectManager,
+      omniDoc,
+      pageIndex,
+      broadcast: (ev) => {
+        if (ev.type === "cron.notification") {
+          broadcasted.push({ type: ev.type, jobName: ev.jobName, summary: ev.summary });
+        }
+      },
+      customAgentExecutor: async ({ title, prompt, projectId }) => {
+        agentCalls.push({ title, prompt, projectId: projectId ?? null });
+        if (prompt.includes("memory_pending")) {
+          return { output: "HEARTBEAT_OK", sessionId: null };
+        }
+        return {
+          output: `Procesado ${title} (proyecto=${projectId ?? "global"})`,
+          sessionId: null,
+        };
+      },
+    });
+
+    const toolCatalog = new ToolCatalog(vault, registry, hitl);
+    toolCatalog.setDatabase(db);
+    toolCatalog.setReactiveAutomation(reactive);
+
+    const app = createHonoApp({
+      configStore,
+      secrets,
+      oauthManager,
+      database: db,
+      vault,
+      modelResolver,
+      agentRegistry: registry,
+      projectManager,
+      omniDoc,
+      pageIndex,
+      reactiveAutomation: reactive,
+      toolCatalog,
+      hitlGate: hitl,
+    });
+
+    try {
+      // 1. Create a GLOBAL webhook and a PROJECT webhook sharing the EXACT same slug ("deploy")
+      const globalWhRes = await app.request("/api/automations/webhooks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Global Deploy Hook",
+          slug: "deploy",
+          actionMode: "agent",
+          promptTemplate: "Evento {{event}} en {{project}}: {{payload}}",
+        }),
+      });
+      expect(globalWhRes.status).toBe(201);
+      const globalWh = (await globalWhRes.json()) as {
+        webhook: { id: string; slug: string; projectId: string | null };
+        secret: string;
+      };
+      expect(globalWh.webhook.projectId).toBeNull();
+      expect(globalWh.secret.startsWith("whsec_")).toBe(true);
+
+      const projWhRes = await app.request("/api/automations/webhooks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Alpha Deploy Hook",
+          slug: "deploy",
+          projectId: proj.id,
+          actionMode: "agent",
+          promptTemplate: "Proyecto {{project}} recibió {{event}}: {{payload}}",
+        }),
+      });
+      expect(projWhRes.status).toBe(201);
+      const projWh = (await projWhRes.json()) as {
+        webhook: { id: string; slug: string; projectId: string | null };
+        secret: string;
+      };
+      expect(projWh.webhook.projectId).toBe(proj.id);
+
+      // Unauthorized request rejected with 401
+      const unauthRes = await app.request("/api/webhooks/deploy", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ok: true }),
+      });
+      expect(unauthRes.status).toBe(401);
+
+      // Global webhook verified via GitHub HMAC-SHA256 (`X-Hub-Signature-256`)
+      const globalBody = JSON.stringify({ event: "release.published", version: "0.6.0" });
+      const hmacSig =
+        "sha256=" +
+        crypto.createHmac("sha256", globalWh.secret).update(globalBody, "utf8").digest("hex");
+      const globalTriggerRes = await app.request("/api/webhooks/deploy", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Hub-Signature-256": hmacSig,
+        },
+        body: globalBody,
+      });
+      expect(globalTriggerRes.status).toBe(200);
+      const globalTriggerJson = (await globalTriggerRes.json()) as {
+        ok: boolean;
+        projectId: string | null;
+        run: { status: string; output: string };
+      };
+      expect(globalTriggerJson.ok).toBe(true);
+      expect(globalTriggerJson.projectId).toBeNull();
+      expect(globalTriggerJson.run.status).toBe("ok");
+
+      // Project webhook triggered via `/api/projects/:id/webhooks/:slug` with Bearer auth
+      const projTriggerRes = await app.request(`/api/projects/${proj.id}/webhooks/deploy`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${projWh.secret}`,
+          "X-GitHub-Event": "push",
+        },
+        body: JSON.stringify({ ref: "refs/heads/main", commits: 3 }),
+      });
+      expect(projTriggerRes.status).toBe(200);
+      const projTriggerJson = (await projTriggerRes.json()) as {
+        ok: boolean;
+        projectId: string | null;
+      };
+      expect(projTriggerJson.ok).toBe(true);
+      expect(projTriggerJson.projectId).toBe(proj.id);
+      expect(agentCalls.some((c) => c.projectId === proj.id && c.prompt.includes("Proyecto Alpha"))).toBe(
+        true
+      );
+
+      // Secret rotation invalidates previous secret
+      const rotRes = await app.request(`/api/automations/webhooks/${projWh.webhook.id}/rotate-secret`, {
+        method: "POST",
+      });
+      expect(rotRes.status).toBe(200);
+      const oldSecAttempt = await app.request(`/api/projects/${proj.id}/webhooks/deploy`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${projWh.secret}` },
+        body: "{}",
+      });
+      expect(oldSecAttempt.status).toBe(401);
+
+      // 2. Reactive File Watcher -> OmniDoc to Vault + PageIndex tree indexing
+      const dropFolder = path.join(projRoot, "inbox-docs");
+      fs.mkdirSync(dropFolder, { recursive: true });
+      fs.writeFileSync(
+        path.join(dropFolder, "factura-2026.md"),
+        "# Factura 2026-01\n\n## Detalle\n\nTotal: 420 EUR para Aperture Labs.\n",
+        "utf8"
+      );
+
+      const fwRes = await app.request("/api/automations/watchers", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Facturas Alpha",
+          watchPath: "inbox-docs",
+          projectId: proj.id,
+          extensions: [".md", ".txt"],
+          actionMode: "omnidoc_vault",
+          vaultFolder: "Inbox/Facturas",
+          indexPageIndex: true,
+        }),
+      });
+      expect(fwRes.status).toBe(201);
+      const fwCreated = (await fwRes.json()) as { watcher: { id: string } };
+
+      const scanRes = await app.request(`/api/automations/watchers/${fwCreated.watcher.id}/scan`, {
+        method: "POST",
+      });
+      expect(scanRes.status).toBe(200);
+      const scanJson = (await scanRes.json()) as {
+        count: number;
+        runs: Array<{ status: string; output: string }>;
+      };
+      expect(scanJson.count).toBe(1);
+      expect(scanJson.runs[0]?.status).toBe("ok");
+      expect(scanJson.runs[0]?.output).toContain("PageIndex");
+      expect(pageIndex.listDocs().length).toBeGreaterThanOrEqual(1);
+
+      // 3. Conditional Environmental Heartbeat (`HEARTBEAT.md`) + `HEARTBEAT_OK` suppression
+      vault.writeNote(
+        "Notas/alerta.md",
+        "# Incidencia\n\nRevisar #urgente servidor de pruebas antes de las 18:00.\n"
+      );
+      db.saveMemoryProposal({
+        id: "mp_hb_1",
+        kind: "memory",
+        category: "preference",
+        title: "Pref test",
+        summary: "Test",
+        targetPath: "_memory/preferences/test.md",
+        content: "# Test\n",
+        tags: [],
+        sourceSessionId: null,
+        sourceRef: null,
+        confidence: 0.9,
+        status: "pending",
+        createdAt: new Date().toISOString(),
+        resolvedAt: null,
+      });
+
+      const hbMarkdown = [
+        "# Heartbeat Test",
+        "",
+        "## Archivo inexistente (0 tokens)",
+        "- check: file_exists",
+        `- target: ${path.join(tmpDir, "no-existe-jamas.txt")}`,
+        "- enabled: true",
+        "",
+        "Nunca deberia llamarse al agente.",
+        "",
+        "## Propuestas memoria (suprimido por HEARTBEAT_OK)",
+        "- check: memory_pending",
+        "- enabled: true",
+        "",
+        "Si hay pocas propuestas memory_pending responde HEARTBEAT_OK.",
+        "",
+        "## Nota urgente en Vault (dispara alerta)",
+        "- check: vault_contains",
+        "- target: urgente",
+        "- enabled: true",
+        "- notify: true",
+        "",
+        "Resume las notas urgentes detectadas.",
+      ].join("\n");
+
+      const hbPut = await app.request("/api/automations/heartbeat", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: true, intervalMinutes: 15, content: hbMarkdown }),
+      });
+      expect(hbPut.status).toBe(200);
+
+      const callsBeforeHb = agentCalls.length;
+      const hbRunRes = await app.request("/api/automations/heartbeat/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ force: true }),
+      });
+      expect(hbRunRes.status).toBe(200);
+      const hbRunJson = (await hbRunRes.json()) as {
+        result: {
+          triggeredCount: number;
+          evaluations: Array<{ title: string; conditionMet: boolean; status: string }>;
+        };
+      };
+      // Only 2 of 3 rules called the LLM (file_exists cost 0 LLM tokens!)
+      expect(agentCalls.length - callsBeforeHb).toBe(2);
+      // Only 1 rule actually notified (memory_pending was suppressed by HEARTBEAT_OK)
+      expect(hbRunJson.result.triggeredCount).toBe(1);
+      expect(
+        hbRunJson.result.evaluations.find((e) => e.title.includes("inexistente"))?.status
+      ).toBe("skipped");
+      expect(
+        hbRunJson.result.evaluations.find((e) => e.title.includes("HEARTBEAT_OK"))?.status
+      ).toBe("skipped");
+      expect(
+        hbRunJson.result.evaluations.find((e) => e.title.includes("urgente"))?.status
+      ).toBe("triggered");
+      expect(broadcasted.some((b) => b.jobName?.includes("Heartbeat: Nota urgente"))).toBe(true);
+
+      // 4. Agent tool `automation_list` returns global + project automations cleanly
+      const listToolRes = await toolCatalog.invokeWithGuards(
+        toolCatalog.get("automation_list")!,
+        {},
+        {
+          sessionId: "sess-30",
+          runId: "run-30",
+          workspaceRoot: configStore.get().workspacePath,
+          permissionMode: "auto",
+          desktopMode: "off",
+          planMode: false,
+          readFiles: new Map(),
+          emit: () => {},
+          depth: 0,
+          runChildAgent: async () => "ok",
+        }
+      );
+      expect(listToolRes.isError).toBe(false);
+      const listJson = JSON.parse(listToolRes.output) as {
+        webhooks: Array<{ slug: string }>;
+        watchers: Array<{ name: string }>;
+        heartbeat: { enabled: boolean; rulesCount: number };
+      };
+      expect(listJson.webhooks).toHaveLength(2);
+      expect(listJson.watchers).toHaveLength(1);
+      expect(listJson.heartbeat.enabled).toBe(true);
+      expect(listJson.heartbeat.rulesCount).toBe(3);
+    } finally {
+      reactive.stop();
     }
   });
 });

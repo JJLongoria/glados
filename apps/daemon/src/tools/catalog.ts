@@ -47,6 +47,7 @@ import type { OmniDocService } from "../docs/omnidoc.js";
 import { formatTreeOutlineForPrompt, type PageIndexService } from "../docs/pageindex.js";
 import type { AutoMemoryService } from "../memory/auto-memory.js";
 import { formatSnapshotMarkdown, type BrowserService } from "../browser/cdp.js";
+import type { ReactiveAutomationService } from "../automation/reactive.js";
 import { editTypeScriptSymbol } from "../code/ast-edit.js";
 import { applyUnifiedPatchAtomic } from "../code/patch.js";
 import { runCodeDiagnostics } from "../code/diagnostics.js";
@@ -304,6 +305,7 @@ export class ToolCatalog {
   private pageIndex?: PageIndexService;
   private autoMemory?: AutoMemoryService;
   private browserService?: BrowserService;
+  private reactiveAutomation?: ReactiveAutomationService;
 
   constructor(
     private readonly vault: VaultService,
@@ -377,6 +379,10 @@ export class ToolCatalog {
 
   setBrowserService(service: BrowserService): void {
     this.browserService = service;
+  }
+
+  setReactiveAutomation(service: ReactiveAutomationService): void {
+    this.reactiveAutomation = service;
   }
 
   listApprovedForgedTools(workspaceRoot?: string): ForgedToolDefinition[] {
@@ -4648,6 +4654,166 @@ export class ToolCatalog {
         return closed
           ? `Sesión de navegador ${args.sessionId ?? "(activa)"} cerrada limpiamente.`
           : "No había ninguna sesión de navegador activa para cerrar.";
+      },
+    });
+
+    // ========================================================================
+    // Phase 30: Reactive Automations — Webhooks (Global & Project), File Watchers, Heartbeat
+    // ========================================================================
+
+    this.register({
+      descriptor: {
+        name: "automation_list",
+        description:
+          "List configured reactive automations: authenticated Webhooks (global & project-scoped), File Watchers, Heartbeat (`HEARTBEAT.md`) status/rules, and recent execution logs.",
+        category: "cron",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        projectId: z.string().optional().describe("Optional projectId to filter project-scoped webhooks/watchers"),
+      }),
+      execute: async (args, ctx) => {
+        if (!this.reactiveAutomation) throw new Error("ReactiveAutomationService not initialized.");
+        const pid = args.projectId ?? undefined;
+        const webhooks = this.reactiveAutomation.listWebhooks(pid ? { projectId: pid } : undefined);
+        const watchers = this.reactiveAutomation.listFileWatchers(pid ? { projectId: pid } : undefined);
+        const heartbeat = this.reactiveAutomation.getHeartbeatStatus();
+        const runs = this.reactiveAutomation.listRuns({ projectId: pid, limit: 15 });
+        return JSON.stringify(
+          {
+            activeProjectId: ctx.projectId ?? null,
+            webhooks,
+            watchers,
+            heartbeat: {
+              enabled: heartbeat.enabled,
+              intervalMinutes: heartbeat.intervalMinutes,
+              activeStart: heartbeat.activeStart,
+              activeEnd: heartbeat.activeEnd,
+              withinActiveHours: heartbeat.withinActiveHours,
+              filePath: heartbeat.filePath,
+              rulesCount: heartbeat.rules.length,
+              enabledRulesCount: heartbeat.rules.filter((r) => r.enabled).length,
+              lastRunAt: heartbeat.lastRunAt,
+              lastTriggeredCount: heartbeat.lastTriggeredCount,
+            },
+            recentRuns: runs,
+          },
+          null,
+          2
+        );
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "webhook_create",
+        description:
+          "Create an authenticated local Webhook endpoint (`POST /api/webhooks/:slug` globally or `POST /api/projects/:projectId/webhooks/:slug` for a specific project) that runs an agent, Workflow template, or saves payload to Vault.",
+        category: "cron",
+        readOnly: false,
+        requiresApproval: true,
+      },
+      risk: "medium",
+      summarizeApproval: (args) =>
+        `Crear webhook "${args.name}" (${args.projectId ? `proyecto ${args.projectId}` : "global"})`,
+      parameters: z.object({
+        name: z.string().min(1),
+        slug: z.string().optional().describe("URL slug (auto-generated from name if omitted)"),
+        description: z.string().optional(),
+        projectId: z
+          .string()
+          .nullable()
+          .optional()
+          .describe("Project ID for a project-scoped webhook, or null/omitted for global"),
+        actionMode: z.enum(["agent", "workflow", "vault_note"]).optional(),
+        promptTemplate: z.string().optional(),
+        agentName: z.string().optional(),
+        workflowTemplateId: z.string().nullable().optional(),
+        vaultFolder: z.string().optional(),
+        indexPageIndex: z.boolean().optional(),
+        allowMutations: z.boolean().optional(),
+        notifyChannels: z.boolean().optional(),
+      }),
+      execute: async (args, ctx) => {
+        if (!this.reactiveAutomation) throw new Error("ReactiveAutomationService not initialized.");
+        const targetProjectId =
+          args.projectId !== undefined ? args.projectId : ctx.projectId ?? null;
+        const { webhook } = this.reactiveAutomation.createWebhook({
+          ...args,
+          projectId: targetProjectId,
+        });
+        const endpoint = webhook.projectId
+          ? `/api/projects/${webhook.projectId}/webhooks/${webhook.slug}`
+          : `/api/webhooks/${webhook.slug}`;
+        return JSON.stringify(
+          {
+            webhook,
+            endpoint,
+            note: "Secreto generado automáticamente (visible/copiable en la interfaz de Rutinas → Webhooks o en el panel Webhooks del proyecto).",
+          },
+          null,
+          2
+        );
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "watcher_create",
+        description:
+          "Create a reactive File Watcher on a local folder (global or project-scoped) to auto-convert new files with OmniDoc + optional PageIndex, invoke an agent, or trigger a Workflow.",
+        category: "cron",
+        readOnly: false,
+        requiresApproval: true,
+      },
+      risk: "medium",
+      summarizeApproval: (args) => `Crear File Watcher "${args.name}" en "${args.watchPath}"`,
+      parameters: z.object({
+        name: z.string().min(1),
+        watchPath: z.string().min(1).describe("Absolute directory path or relative to project/Vault"),
+        projectId: z.string().nullable().optional(),
+        recursive: z.boolean().optional(),
+        extensions: z.array(z.string()).optional(),
+        actionMode: z.enum(["omnidoc_vault", "agent", "workflow"]).optional(),
+        vaultFolder: z.string().optional(),
+        indexPageIndex: z.boolean().optional(),
+        promptTemplate: z.string().optional(),
+        agentName: z.string().optional(),
+        workflowTemplateId: z.string().nullable().optional(),
+      }),
+      execute: async (args, ctx) => {
+        if (!this.reactiveAutomation) throw new Error("ReactiveAutomationService not initialized.");
+        const targetProjectId =
+          args.projectId !== undefined ? args.projectId : ctx.projectId ?? null;
+        const watcher = this.reactiveAutomation.createFileWatcher({
+          ...args,
+          projectId: targetProjectId,
+        });
+        return JSON.stringify(watcher, null, 2);
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "heartbeat_run",
+        description:
+          "Run an on-demand conditional environmental Heartbeat cycle (`HEARTBEAT.md`), evaluating deterministic checks first (0 LLM tokens when clean) and suppressing non-urgent outputs (`HEARTBEAT_OK`).",
+        category: "cron",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        force: z.boolean().optional().describe("Run even outside active hours (default true)"),
+      }),
+      execute: async (args) => {
+        if (!this.reactiveAutomation) throw new Error("ReactiveAutomationService not initialized.");
+        const res = await this.reactiveAutomation.runHeartbeatCycle({
+          force: args.force ?? true,
+        });
+        return JSON.stringify(res, null, 2);
       },
     });
   }

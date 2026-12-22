@@ -69,6 +69,10 @@ import { CodeFileEditor } from "../components/CodeFileEditor.js";
 import { GitDiffViewer } from "../components/GitDiffViewer.js";
 import { CodeGraphCanvas } from "../components/CodeGraphCanvas.js";
 import { WorkflowsPanel } from "../components/WorkflowsPanel.js";
+import {
+  ReactiveAutomationsPanel,
+  type ReactivePanelMode,
+} from "../components/ReactiveAutomationsPanel.js";
 import type { ProjectExplorerTab } from "../router.js";
 
 interface ProjectsViewProps {
@@ -180,9 +184,7 @@ export function ProjectsView({
 
   // Active Project Workspace Explorer state (VSCode-style Activity Bar + single drawer)
   const [explorerOpen, setExplorerOpen] = useState(true);
-  const [explorerTab, setExplorerTab] = useState<
-    "threads" | "files" | "instructions" | "git" | "graph" | "workflows" | "standards"
-  >("files");
+  const [explorerTab, setExplorerTab] = useState<ProjectExplorerTab>("files");
   const [projectSessions, setProjectSessions] = useState<ChatSession[]>([]);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [selectThreadReq, setSelectThreadReq] = useState<{ id: string; nonce: number } | null>(null);
@@ -278,6 +280,11 @@ export function ProjectsView({
   const [selectedProjectWorkflowId, setSelectedProjectWorkflowId] = useState<string | null>(null);
   const [projectWorkflowTemplates, setProjectWorkflowTemplates] = useState<WorkflowTemplate[]>([]);
   const [workflowsDrawerOpen, setWorkflowsDrawerOpen] = useState(false);
+
+  // Phase 30: Project-Scoped Webhooks & File Watchers drawer state
+  const [automationsDrawerOpen, setAutomationsDrawerOpen] = useState(false);
+  const [automationsDrawerMode, setAutomationsDrawerMode] =
+    useState<ReactivePanelMode>("webhooks");
   const [loadingProjectWorkflows, setLoadingProjectWorkflows] = useState(false);
 
   // Inject file mentions / prompts into the embedded project ChatView
@@ -1994,6 +2001,12 @@ export function ProjectsView({
                   badgeCount: projectWorkflowRuns.length,
                 },
                 {
+                  id: "automations",
+                  label: "Webhooks y File Watchers del proyecto",
+                  icon: Webhook,
+                  badgeCount: 0,
+                },
+                {
                   id: "standards",
                   label: "Estándares agénticos, Permisos y Hooks",
                   icon: ShieldCheck,
@@ -2030,6 +2043,7 @@ export function ProjectsView({
                         setPreviewFile(null);
                         setActiveDiff(null);
                         setWorkflowsDrawerOpen(false);
+                        setAutomationsDrawerOpen(false);
                         setCodeGraphOpen(true);
                         if (!codeGraph) {
                           void loadCodeGraph(activeProject.id);
@@ -2038,7 +2052,15 @@ export function ProjectsView({
                         setPreviewFile(null);
                         setActiveDiff(null);
                         setCodeGraphOpen(false);
+                        setAutomationsDrawerOpen(false);
                         setWorkflowsDrawerOpen(true);
+                        void loadProjectWorkflows(activeProject.id);
+                      } else if (item.id === "automations") {
+                        setPreviewFile(null);
+                        setActiveDiff(null);
+                        setCodeGraphOpen(false);
+                        setWorkflowsDrawerOpen(false);
+                        setAutomationsDrawerOpen(true);
                         void loadProjectWorkflows(activeProject.id);
                       }
                     }
@@ -2084,7 +2106,9 @@ export function ProjectsView({
                             ? "Grafo de Código"
                             : explorerTab === "workflows"
                               ? "Workflows · UltraCode"
-                              : "Estándares agénticos"}
+                              : explorerTab === "automations"
+                                ? "Webhooks y Watchers"
+                                : "Estándares agénticos"}
                 </span>
                 <div className="flex items-center gap-0.5 shrink-0">
                   {explorerTab === "files" && (
@@ -3112,6 +3136,60 @@ export function ProjectsView({
                 </div>
               )}
 
+              {/* Tab 3.9: Project-Scoped Webhooks & File Watchers (Phase 30) */}
+              {explorerTab === "automations" && (
+                <div className="flex-1 overflow-y-auto p-3 space-y-3 text-xs">
+                  <div className="p-3 rounded-xl bg-[#11151e] border border-[#252e40] space-y-2">
+                    <div className="font-semibold text-white flex items-center gap-1.5">
+                      <Webhook className="w-3.5 h-3.5 text-[#ff8c1a]" />
+                      Automatización de {activeProject.name}
+                    </div>
+                    <p className="text-[11px] text-slate-400 leading-relaxed">
+                      Los webhooks y watchers creados aquí operan automáticamente sobre la carpeta y contexto de este proyecto (
+                      <code className="text-cyan-300">/api/projects/{activeProject.id}/webhooks/:slug</code>).
+                    </p>
+                    <div className="grid grid-cols-2 gap-1.5 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPreviewFile(null);
+                          setActiveDiff(null);
+                          setCodeGraphOpen(false);
+                          setWorkflowsDrawerOpen(false);
+                          setAutomationsDrawerMode("webhooks");
+                          setAutomationsDrawerOpen(true);
+                        }}
+                        className={`py-1.5 px-2 rounded-lg border text-[11px] font-medium cursor-pointer ${
+                          automationsDrawerOpen && automationsDrawerMode === "webhooks"
+                            ? "bg-[#1e293d] border-[#ff8c1a]/60 text-[#ff8c1a]"
+                            : "bg-[#151c29] border-[#252e40] text-slate-200 hover:border-[#ff8c1a]/50"
+                        }`}
+                      >
+                        Webhooks
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPreviewFile(null);
+                          setActiveDiff(null);
+                          setCodeGraphOpen(false);
+                          setWorkflowsDrawerOpen(false);
+                          setAutomationsDrawerMode("watchers");
+                          setAutomationsDrawerOpen(true);
+                        }}
+                        className={`py-1.5 px-2 rounded-lg border text-[11px] font-medium cursor-pointer ${
+                          automationsDrawerOpen && automationsDrawerMode === "watchers"
+                            ? "bg-[#162336] border-[#00c8ff]/60 text-[#00c8ff]"
+                            : "bg-[#151c29] border-[#252e40] text-slate-200 hover:border-[#00c8ff]/50"
+                        }`}
+                      >
+                        File Watchers
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
               {/* Tab 4: Open Agentic Standards (.glados, .claude, .agents, .gemini, .cursor, .mcp.json, Permissions & Hooks) */}
               {explorerTab === "standards" && (
                 <div className="flex-1 overflow-y-auto p-3 space-y-4 text-xs">
@@ -3570,13 +3648,14 @@ export function ProjectsView({
                   setActiveDiff(null);
                   setCodeGraphOpen(false);
                   setWorkflowsDrawerOpen(false);
+                  setAutomationsDrawerOpen(false);
                 }
               }}
             />
           </div>
 
-          {/* Right Resizable Inspector Drawer: CodeMirror 6 File Editor, Git Diff Viewer, Code Graph OR Workflows */}
-          {(previewFile || loadingFile || activeDiff || loadingDiff || codeGraphOpen || workflowsDrawerOpen) && (
+          {/* Right Resizable Inspector Drawer: CodeMirror 6 File Editor, Git Diff Viewer, Code Graph, Workflows OR Project Automations */}
+          {(previewFile || loadingFile || activeDiff || loadingDiff || codeGraphOpen || workflowsDrawerOpen || automationsDrawerOpen) && (
             <>
               <div
                 onMouseDown={(e) => {
@@ -3603,6 +3682,17 @@ export function ProjectsView({
                     <Loader2 className="w-4 h-4 animate-spin mr-2 text-[#00c8ff]" />
                     {loadingDiff ? "Calculando Git Diff…" : "Abriendo archivo…"}
                   </div>
+                ) : automationsDrawerOpen ? (
+                  <ReactiveAutomationsPanel
+                    mode={automationsDrawerMode}
+                    onChangeMode={(m) => setAutomationsDrawerMode(m)}
+                    agents={agents}
+                    projects={projects}
+                    workflowTemplates={projectWorkflowTemplates}
+                    projectId={activeProject.id}
+                    projectName={activeProject.name}
+                    onClose={() => setAutomationsDrawerOpen(false)}
+                  />
                 ) : workflowsDrawerOpen ? (
                   <WorkflowsPanel
                     runs={projectWorkflowRuns}

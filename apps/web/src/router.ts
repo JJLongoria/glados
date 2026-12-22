@@ -18,6 +18,7 @@ export type ProjectExplorerTab =
   | "git"
   | "graph"
   | "workflows"
+  | "automations"
   | "standards";
 
 export type VaultViewMode = "editor" | "graph" | "split" | "library" | "memory";
@@ -44,6 +45,7 @@ const VALID_PROJECT_TABS = new Set<ProjectExplorerTab>([
   "git",
   "graph",
   "workflows",
+  "automations",
   "standards",
 ]);
 

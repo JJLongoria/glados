@@ -7,6 +7,9 @@ import type {
   ArtifactAuthor,
   ArtifactType,
   ArtifactVersion,
+  AutomationRun,
+  AutomationRunStatus,
+  AutomationSourceType,
   ChatMessage,
   ChatMessageBlock,
   ChatSession,
@@ -15,6 +18,8 @@ import type {
   CronRun,
   CronScheduleType,
   FileCheckpoint,
+  FileWatcherActionMode,
+  FileWatcherDefinition,
   FinOpsSummary,
   GlobalSearchChatHit,
   MemoryProposal,
@@ -35,6 +40,8 @@ import type {
   SessionPlan,
   SubagentActivity,
   ToolCallRecord,
+  WebhookActionMode,
+  WebhookDefinition,
   WorkflowApprovalGate,
   WorkflowRun,
   WorkflowRunStatus,
@@ -572,6 +579,93 @@ export class GladosDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_memory_proposals_status_created
         ON memory_proposals(status, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS webhooks (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        slug TEXT NOT NULL,
+        scope_key TEXT NOT NULL DEFAULT '__global__',
+        description TEXT NOT NULL DEFAULT '',
+        project_id TEXT,
+        secret TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        action_mode TEXT NOT NULL DEFAULT 'agent',
+        prompt_template TEXT NOT NULL DEFAULT '',
+        agent_name TEXT NOT NULL DEFAULT 'glados',
+        model_override TEXT,
+        workflow_template_id TEXT,
+        vault_folder TEXT NOT NULL DEFAULT 'Inbox/Webhooks',
+        index_page_index INTEGER NOT NULL DEFAULT 0,
+        allow_mutations INTEGER NOT NULL DEFAULT 0,
+        notify_channels INTEGER NOT NULL DEFAULT 1,
+        speak_result INTEGER NOT NULL DEFAULT 0,
+        append_to_daily INTEGER NOT NULL DEFAULT 0,
+        last_triggered_at TEXT,
+        last_status TEXT,
+        last_error TEXT,
+        trigger_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_webhooks_scope_slug
+        ON webhooks(scope_key, slug);
+
+      CREATE INDEX IF NOT EXISTS idx_webhooks_project
+        ON webhooks(project_id);
+
+      CREATE TABLE IF NOT EXISTS file_watchers (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        watch_path TEXT NOT NULL,
+        project_id TEXT,
+        recursive INTEGER NOT NULL DEFAULT 0,
+        extensions_json TEXT NOT NULL DEFAULT '[]',
+        debounce_ms INTEGER NOT NULL DEFAULT 1500,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        action_mode TEXT NOT NULL DEFAULT 'omnidoc_vault',
+        vault_folder TEXT NOT NULL DEFAULT 'Inbox/Watched',
+        index_page_index INTEGER NOT NULL DEFAULT 0,
+        prompt_template TEXT NOT NULL DEFAULT '',
+        agent_name TEXT NOT NULL DEFAULT 'glados',
+        model_override TEXT,
+        workflow_template_id TEXT,
+        allow_mutations INTEGER NOT NULL DEFAULT 0,
+        notify_channels INTEGER NOT NULL DEFAULT 0,
+        speak_result INTEGER NOT NULL DEFAULT 0,
+        append_to_daily INTEGER NOT NULL DEFAULT 1,
+        last_triggered_at TEXT,
+        last_file TEXT,
+        last_status TEXT,
+        last_error TEXT,
+        trigger_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_file_watchers_project
+        ON file_watchers(project_id);
+
+      CREATE TABLE IF NOT EXISTS automation_runs (
+        id TEXT PRIMARY KEY,
+        source_type TEXT NOT NULL,
+        source_id TEXT NOT NULL,
+        source_name TEXT NOT NULL,
+        project_id TEXT,
+        trigger_summary TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL,
+        output TEXT NOT NULL DEFAULT '',
+        error TEXT,
+        session_id TEXT,
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_automation_runs_source_created
+        ON automation_runs(source_type, created_at DESC);
+
+      CREATE INDEX IF NOT EXISTS idx_automation_runs_project_created
+        ON automation_runs(project_id, created_at DESC);
     `);
 
     // Idempotent column migrations for existing SQLite databases
@@ -3027,6 +3121,561 @@ export class GladosDatabase {
   deleteMemoryProposal(id: string): boolean {
     const res = this.db.prepare(`DELETE FROM memory_proposals WHERE id = ?`).run(id);
     return Number(res.changes) > 0;
+  }
+
+  // ==========================================================================
+  // Phase 30: Reactive Automations — Webhooks (Global & Project), Watchers, Runs
+  // ==========================================================================
+
+  private maskWebhookSecret(secret: string): string {
+    if (!secret) return "";
+    if (secret.length <= 12) return `${secret.slice(0, 4)}••••`;
+    return `${secret.slice(0, 10)}••••${secret.slice(-4)}`;
+  }
+
+  private mapWebhookRow(row: Record<string, unknown>): {
+    webhook: WebhookDefinition;
+    secret: string;
+  } {
+    const secret = String(row.secret ?? "");
+    return {
+      secret,
+      webhook: {
+        id: String(row.id),
+        name: String(row.name),
+        slug: String(row.slug),
+        description: String(row.description ?? ""),
+        projectId: row.project_id ? String(row.project_id) : null,
+        secretPreview: this.maskWebhookSecret(secret),
+        enabled: Number(row.enabled) === 1,
+        actionMode: (String(row.action_mode ?? "agent") as WebhookActionMode) || "agent",
+        promptTemplate: String(row.prompt_template ?? ""),
+        agentName: String(row.agent_name ?? "glados"),
+        modelOverride: row.model_override ? String(row.model_override) : null,
+        workflowTemplateId: row.workflow_template_id ? String(row.workflow_template_id) : null,
+        vaultFolder: String(row.vault_folder ?? "Inbox/Webhooks"),
+        indexPageIndex: Number(row.index_page_index) === 1,
+        allowMutations: Number(row.allow_mutations) === 1,
+        notifyChannels: Number(row.notify_channels) === 1,
+        speakResult: Number(row.speak_result) === 1,
+        appendToDaily: Number(row.append_to_daily) === 1,
+        lastTriggeredAt: row.last_triggered_at ? String(row.last_triggered_at) : null,
+        lastStatus: row.last_status
+          ? (String(row.last_status) as AutomationRunStatus)
+          : null,
+        lastError: row.last_error ? String(row.last_error) : null,
+        triggerCount: Number(row.trigger_count ?? 0),
+        createdAt: String(row.created_at),
+        updatedAt: String(row.updated_at),
+      },
+    };
+  }
+
+  createWebhook(input: {
+    name: string;
+    slug: string;
+    description?: string;
+    projectId?: string | null;
+    secret?: string;
+    enabled?: boolean;
+    actionMode?: WebhookActionMode;
+    promptTemplate?: string;
+    agentName?: string;
+    modelOverride?: string | null;
+    workflowTemplateId?: string | null;
+    vaultFolder?: string;
+    indexPageIndex?: boolean;
+    allowMutations?: boolean;
+    notifyChannels?: boolean;
+    speakResult?: boolean;
+    appendToDaily?: boolean;
+  }): { webhook: WebhookDefinition; secret: string } {
+    const id = `wh_${crypto.randomUUID().slice(0, 12)}`;
+    const now = new Date().toISOString();
+    const projectId = input.projectId?.trim() || null;
+    const scopeKey = projectId ?? "__global__";
+    const secret = input.secret?.trim() || `whsec_${crypto.randomBytes(24).toString("hex")}`;
+    this.db
+      .prepare(
+        `INSERT INTO webhooks
+         (id, name, slug, scope_key, description, project_id, secret, enabled, action_mode,
+          prompt_template, agent_name, model_override, workflow_template_id, vault_folder,
+          index_page_index, allow_mutations, notify_channels, speak_result, append_to_daily,
+          trigger_count, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
+      )
+      .run(
+        id,
+        input.name.trim(),
+        input.slug.trim().toLowerCase(),
+        scopeKey,
+        input.description?.trim() ?? "",
+        projectId,
+        secret,
+        input.enabled === false ? 0 : 1,
+        input.actionMode ?? "agent",
+        input.promptTemplate ?? "",
+        input.agentName?.trim() || "glados",
+        input.modelOverride?.trim() || null,
+        input.workflowTemplateId?.trim() || null,
+        input.vaultFolder?.trim() || "Inbox/Webhooks",
+        input.indexPageIndex ? 1 : 0,
+        input.allowMutations ? 1 : 0,
+        input.notifyChannels === false ? 0 : 1,
+        input.speakResult ? 1 : 0,
+        input.appendToDaily ? 1 : 0,
+        now,
+        now
+      );
+    return this.getWebhookWithSecret(id)!;
+  }
+
+  getWebhookWithSecret(id: string): { webhook: WebhookDefinition; secret: string } | undefined {
+    const row = this.db
+      .prepare(`SELECT * FROM webhooks WHERE id = ?`)
+      .get(id) as unknown as Record<string, unknown> | undefined;
+    return row ? this.mapWebhookRow(row) : undefined;
+  }
+
+  findWebhookBySlug(
+    slug: string,
+    projectId?: string | null
+  ): { webhook: WebhookDefinition; secret: string } | undefined {
+    const normalized = slug.trim().toLowerCase();
+    if (projectId !== undefined) {
+      const scopeKey = projectId?.trim() || "__global__";
+      const row = this.db
+        .prepare(`SELECT * FROM webhooks WHERE scope_key = ? AND slug = ?`)
+        .get(scopeKey, normalized) as unknown as Record<string, unknown> | undefined;
+      return row ? this.mapWebhookRow(row) : undefined;
+    }
+    // Global lookup first; if none, allow unique project webhook by slug
+    const globalRow = this.db
+      .prepare(`SELECT * FROM webhooks WHERE scope_key = '__global__' AND slug = ?`)
+      .get(normalized) as unknown as Record<string, unknown> | undefined;
+    if (globalRow) return this.mapWebhookRow(globalRow);
+
+    const matches = this.db
+      .prepare(`SELECT * FROM webhooks WHERE slug = ?`)
+      .all(normalized) as unknown as Array<Record<string, unknown>>;
+    if (matches.length === 1 && matches[0]) {
+      return this.mapWebhookRow(matches[0]);
+    }
+    return undefined;
+  }
+
+  listWebhooks(filter?: { projectId?: string | null; scope?: "all" | "global" | "project" }): WebhookDefinition[] {
+    let rows: Array<Record<string, unknown>>;
+    if (filter?.projectId) {
+      rows = this.db
+        .prepare(`SELECT * FROM webhooks WHERE project_id = ? ORDER BY updated_at DESC`)
+        .all(filter.projectId) as unknown as Array<Record<string, unknown>>;
+    } else if (filter?.scope === "global") {
+      rows = this.db
+        .prepare(`SELECT * FROM webhooks WHERE project_id IS NULL ORDER BY updated_at DESC`)
+        .all() as unknown as Array<Record<string, unknown>>;
+    } else if (filter?.scope === "project") {
+      rows = this.db
+        .prepare(`SELECT * FROM webhooks WHERE project_id IS NOT NULL ORDER BY updated_at DESC`)
+        .all() as unknown as Array<Record<string, unknown>>;
+    } else {
+      rows = this.db
+        .prepare(`SELECT * FROM webhooks ORDER BY updated_at DESC`)
+        .all() as unknown as Array<Record<string, unknown>>;
+    }
+    return rows.map((r) => this.mapWebhookRow(r).webhook);
+  }
+
+  updateWebhook(
+    id: string,
+    patch: Partial<{
+      name: string;
+      slug: string;
+      description: string;
+      projectId: string | null;
+      secret: string;
+      enabled: boolean;
+      actionMode: WebhookActionMode;
+      promptTemplate: string;
+      agentName: string;
+      modelOverride: string | null;
+      workflowTemplateId: string | null;
+      vaultFolder: string;
+      indexPageIndex: boolean;
+      allowMutations: boolean;
+      notifyChannels: boolean;
+      speakResult: boolean;
+      appendToDaily: boolean;
+      lastTriggeredAt: string | null;
+      lastStatus: AutomationRunStatus | null;
+      lastError: string | null;
+      incrementTriggerCount: boolean;
+    }>
+  ): { webhook: WebhookDefinition; secret: string } | undefined {
+    const existing = this.getWebhookWithSecret(id);
+    if (!existing) return undefined;
+    const w = existing.webhook;
+    const projectId = patch.projectId !== undefined ? patch.projectId?.trim() || null : w.projectId;
+    const scopeKey = projectId ?? "__global__";
+    const now = new Date().toISOString();
+
+    this.db
+      .prepare(
+        `UPDATE webhooks
+         SET name = ?, slug = ?, scope_key = ?, description = ?, project_id = ?, secret = ?,
+             enabled = ?, action_mode = ?, prompt_template = ?, agent_name = ?, model_override = ?,
+             workflow_template_id = ?, vault_folder = ?, index_page_index = ?, allow_mutations = ?,
+             notify_channels = ?, speak_result = ?, append_to_daily = ?,
+             last_triggered_at = ?, last_status = ?, last_error = ?, trigger_count = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        patch.name !== undefined ? patch.name.trim() : w.name,
+        patch.slug !== undefined ? patch.slug.trim().toLowerCase() : w.slug,
+        scopeKey,
+        patch.description !== undefined ? patch.description.trim() : w.description,
+        projectId,
+        patch.secret !== undefined ? patch.secret.trim() : existing.secret,
+        (patch.enabled !== undefined ? patch.enabled : w.enabled) ? 1 : 0,
+        patch.actionMode ?? w.actionMode,
+        patch.promptTemplate !== undefined ? patch.promptTemplate : w.promptTemplate,
+        patch.agentName !== undefined ? patch.agentName.trim() || "glados" : w.agentName,
+        patch.modelOverride !== undefined ? patch.modelOverride?.trim() || null : w.modelOverride,
+        patch.workflowTemplateId !== undefined
+          ? patch.workflowTemplateId?.trim() || null
+          : w.workflowTemplateId,
+        patch.vaultFolder !== undefined ? patch.vaultFolder.trim() || "Inbox/Webhooks" : w.vaultFolder,
+        (patch.indexPageIndex !== undefined ? patch.indexPageIndex : w.indexPageIndex) ? 1 : 0,
+        (patch.allowMutations !== undefined ? patch.allowMutations : w.allowMutations) ? 1 : 0,
+        (patch.notifyChannels !== undefined ? patch.notifyChannels : w.notifyChannels) ? 1 : 0,
+        (patch.speakResult !== undefined ? patch.speakResult : w.speakResult) ? 1 : 0,
+        (patch.appendToDaily !== undefined ? patch.appendToDaily : w.appendToDaily) ? 1 : 0,
+        patch.lastTriggeredAt !== undefined ? patch.lastTriggeredAt : w.lastTriggeredAt,
+        patch.lastStatus !== undefined ? patch.lastStatus : w.lastStatus,
+        patch.lastError !== undefined ? patch.lastError : w.lastError,
+        w.triggerCount + (patch.incrementTriggerCount ? 1 : 0),
+        now,
+        id
+      );
+
+    return this.getWebhookWithSecret(id);
+  }
+
+  deleteWebhook(id: string): boolean {
+    const res = this.db.prepare(`DELETE FROM webhooks WHERE id = ?`).run(id);
+    return Number(res.changes) > 0;
+  }
+
+  private mapFileWatcherRow(row: Record<string, unknown>): FileWatcherDefinition {
+    let extensions: string[] = [];
+    try {
+      const parsed = JSON.parse(String(row.extensions_json ?? "[]"));
+      if (Array.isArray(parsed)) extensions = parsed.map(String);
+    } catch {
+      extensions = [];
+    }
+    return {
+      id: String(row.id),
+      name: String(row.name),
+      watchPath: String(row.watch_path),
+      projectId: row.project_id ? String(row.project_id) : null,
+      recursive: Number(row.recursive) === 1,
+      extensions,
+      debounceMs: Number(row.debounce_ms ?? 1500),
+      enabled: Number(row.enabled) === 1,
+      actionMode: (String(row.action_mode ?? "omnidoc_vault") as FileWatcherActionMode) || "omnidoc_vault",
+      vaultFolder: String(row.vault_folder ?? "Inbox/Watched"),
+      indexPageIndex: Number(row.index_page_index) === 1,
+      promptTemplate: String(row.prompt_template ?? ""),
+      agentName: String(row.agent_name ?? "glados"),
+      modelOverride: row.model_override ? String(row.model_override) : null,
+      workflowTemplateId: row.workflow_template_id ? String(row.workflow_template_id) : null,
+      allowMutations: Number(row.allow_mutations) === 1,
+      notifyChannels: Number(row.notify_channels) === 1,
+      speakResult: Number(row.speak_result) === 1,
+      appendToDaily: Number(row.append_to_daily) === 1,
+      lastTriggeredAt: row.last_triggered_at ? String(row.last_triggered_at) : null,
+      lastFile: row.last_file ? String(row.last_file) : null,
+      lastStatus: row.last_status
+        ? (String(row.last_status) as AutomationRunStatus)
+        : null,
+      lastError: row.last_error ? String(row.last_error) : null,
+      triggerCount: Number(row.trigger_count ?? 0),
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  createFileWatcher(input: {
+    name: string;
+    watchPath: string;
+    projectId?: string | null;
+    recursive?: boolean;
+    extensions?: string[];
+    debounceMs?: number;
+    enabled?: boolean;
+    actionMode?: FileWatcherActionMode;
+    vaultFolder?: string;
+    indexPageIndex?: boolean;
+    promptTemplate?: string;
+    agentName?: string;
+    modelOverride?: string | null;
+    workflowTemplateId?: string | null;
+    allowMutations?: boolean;
+    notifyChannels?: boolean;
+    speakResult?: boolean;
+    appendToDaily?: boolean;
+  }): FileWatcherDefinition {
+    const id = `fw_${crypto.randomUUID().slice(0, 12)}`;
+    const now = new Date().toISOString();
+    const extensions = (input.extensions ?? [".pdf", ".docx", ".xlsx", ".pptx", ".md", ".txt"])
+      .map((e) => e.trim().toLowerCase())
+      .filter(Boolean)
+      .map((e) => (e === "*" || e.startsWith(".") ? e : `.${e}`));
+
+    this.db
+      .prepare(
+        `INSERT INTO file_watchers
+         (id, name, watch_path, project_id, recursive, extensions_json, debounce_ms, enabled,
+          action_mode, vault_folder, index_page_index, prompt_template, agent_name, model_override,
+          workflow_template_id, allow_mutations, notify_channels, speak_result, append_to_daily,
+          trigger_count, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
+      )
+      .run(
+        id,
+        input.name.trim(),
+        input.watchPath.trim(),
+        input.projectId?.trim() || null,
+        input.recursive ? 1 : 0,
+        JSON.stringify(extensions),
+        Math.max(200, Math.min(30_000, input.debounceMs ?? 1500)),
+        input.enabled === false ? 0 : 1,
+        input.actionMode ?? "omnidoc_vault",
+        input.vaultFolder?.trim() || "Inbox/Watched",
+        input.indexPageIndex ? 1 : 0,
+        input.promptTemplate ?? "",
+        input.agentName?.trim() || "glados",
+        input.modelOverride?.trim() || null,
+        input.workflowTemplateId?.trim() || null,
+        input.allowMutations ? 1 : 0,
+        input.notifyChannels ? 1 : 0,
+        input.speakResult ? 1 : 0,
+        input.appendToDaily === false ? 0 : 1,
+        now,
+        now
+      );
+    return this.getFileWatcher(id)!;
+  }
+
+  getFileWatcher(id: string): FileWatcherDefinition | undefined {
+    const row = this.db
+      .prepare(`SELECT * FROM file_watchers WHERE id = ?`)
+      .get(id) as unknown as Record<string, unknown> | undefined;
+    return row ? this.mapFileWatcherRow(row) : undefined;
+  }
+
+  listFileWatchers(filter?: { projectId?: string | null; scope?: "all" | "global" | "project" }): FileWatcherDefinition[] {
+    let rows: Array<Record<string, unknown>>;
+    if (filter?.projectId) {
+      rows = this.db
+        .prepare(`SELECT * FROM file_watchers WHERE project_id = ? ORDER BY updated_at DESC`)
+        .all(filter.projectId) as unknown as Array<Record<string, unknown>>;
+    } else if (filter?.scope === "global") {
+      rows = this.db
+        .prepare(`SELECT * FROM file_watchers WHERE project_id IS NULL ORDER BY updated_at DESC`)
+        .all() as unknown as Array<Record<string, unknown>>;
+    } else if (filter?.scope === "project") {
+      rows = this.db
+        .prepare(`SELECT * FROM file_watchers WHERE project_id IS NOT NULL ORDER BY updated_at DESC`)
+        .all() as unknown as Array<Record<string, unknown>>;
+    } else {
+      rows = this.db
+        .prepare(`SELECT * FROM file_watchers ORDER BY updated_at DESC`)
+        .all() as unknown as Array<Record<string, unknown>>;
+    }
+    return rows.map((r) => this.mapFileWatcherRow(r));
+  }
+
+  updateFileWatcher(
+    id: string,
+    patch: Partial<{
+      name: string;
+      watchPath: string;
+      projectId: string | null;
+      recursive: boolean;
+      extensions: string[];
+      debounceMs: number;
+      enabled: boolean;
+      actionMode: FileWatcherActionMode;
+      vaultFolder: string;
+      indexPageIndex: boolean;
+      promptTemplate: string;
+      agentName: string;
+      modelOverride: string | null;
+      workflowTemplateId: string | null;
+      allowMutations: boolean;
+      notifyChannels: boolean;
+      speakResult: boolean;
+      appendToDaily: boolean;
+      lastTriggeredAt: string | null;
+      lastFile: string | null;
+      lastStatus: AutomationRunStatus | null;
+      lastError: string | null;
+      incrementTriggerCount: boolean;
+    }>
+  ): FileWatcherDefinition | undefined {
+    const w = this.getFileWatcher(id);
+    if (!w) return undefined;
+    const now = new Date().toISOString();
+    const extensions =
+      patch.extensions !== undefined
+        ? patch.extensions
+            .map((e) => e.trim().toLowerCase())
+            .filter(Boolean)
+            .map((e) => (e === "*" || e.startsWith(".") ? e : `.${e}`))
+        : w.extensions;
+
+    this.db
+      .prepare(
+        `UPDATE file_watchers
+         SET name = ?, watch_path = ?, project_id = ?, recursive = ?, extensions_json = ?,
+             debounce_ms = ?, enabled = ?, action_mode = ?, vault_folder = ?, index_page_index = ?,
+             prompt_template = ?, agent_name = ?, model_override = ?, workflow_template_id = ?,
+             allow_mutations = ?, notify_channels = ?, speak_result = ?, append_to_daily = ?,
+             last_triggered_at = ?, last_file = ?, last_status = ?, last_error = ?,
+             trigger_count = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        patch.name !== undefined ? patch.name.trim() : w.name,
+        patch.watchPath !== undefined ? patch.watchPath.trim() : w.watchPath,
+        patch.projectId !== undefined ? patch.projectId?.trim() || null : w.projectId,
+        (patch.recursive !== undefined ? patch.recursive : w.recursive) ? 1 : 0,
+        JSON.stringify(extensions),
+        patch.debounceMs !== undefined
+          ? Math.max(200, Math.min(30_000, patch.debounceMs))
+          : w.debounceMs,
+        (patch.enabled !== undefined ? patch.enabled : w.enabled) ? 1 : 0,
+        patch.actionMode ?? w.actionMode,
+        patch.vaultFolder !== undefined ? patch.vaultFolder.trim() || "Inbox/Watched" : w.vaultFolder,
+        (patch.indexPageIndex !== undefined ? patch.indexPageIndex : w.indexPageIndex) ? 1 : 0,
+        patch.promptTemplate !== undefined ? patch.promptTemplate : w.promptTemplate,
+        patch.agentName !== undefined ? patch.agentName.trim() || "glados" : w.agentName,
+        patch.modelOverride !== undefined ? patch.modelOverride?.trim() || null : w.modelOverride,
+        patch.workflowTemplateId !== undefined
+          ? patch.workflowTemplateId?.trim() || null
+          : w.workflowTemplateId,
+        (patch.allowMutations !== undefined ? patch.allowMutations : w.allowMutations) ? 1 : 0,
+        (patch.notifyChannels !== undefined ? patch.notifyChannels : w.notifyChannels) ? 1 : 0,
+        (patch.speakResult !== undefined ? patch.speakResult : w.speakResult) ? 1 : 0,
+        (patch.appendToDaily !== undefined ? patch.appendToDaily : w.appendToDaily) ? 1 : 0,
+        patch.lastTriggeredAt !== undefined ? patch.lastTriggeredAt : w.lastTriggeredAt,
+        patch.lastFile !== undefined ? patch.lastFile : w.lastFile,
+        patch.lastStatus !== undefined ? patch.lastStatus : w.lastStatus,
+        patch.lastError !== undefined ? patch.lastError : w.lastError,
+        w.triggerCount + (patch.incrementTriggerCount ? 1 : 0),
+        now,
+        id
+      );
+
+    return this.getFileWatcher(id);
+  }
+
+  deleteFileWatcher(id: string): boolean {
+    const res = this.db.prepare(`DELETE FROM file_watchers WHERE id = ?`).run(id);
+    return Number(res.changes) > 0;
+  }
+
+  recordAutomationRun(input: {
+    sourceType: AutomationSourceType;
+    sourceId: string;
+    sourceName: string;
+    projectId?: string | null;
+    triggerSummary: string;
+    status: AutomationRunStatus;
+    output: string;
+    error?: string | null;
+    sessionId?: string | null;
+    durationMs: number;
+  }): AutomationRun {
+    const id = `ar_${crypto.randomUUID().slice(0, 12)}`;
+    const createdAt = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO automation_runs
+         (id, source_type, source_id, source_name, project_id, trigger_summary,
+          status, output, error, session_id, duration_ms, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.sourceType,
+        input.sourceId,
+        input.sourceName,
+        input.projectId ?? null,
+        input.triggerSummary,
+        input.status,
+        input.output,
+        input.error ?? null,
+        input.sessionId ?? null,
+        Math.max(0, Math.round(input.durationMs)),
+        createdAt
+      );
+    return {
+      id,
+      sourceType: input.sourceType,
+      sourceId: input.sourceId,
+      sourceName: input.sourceName,
+      projectId: input.projectId ?? null,
+      triggerSummary: input.triggerSummary,
+      status: input.status,
+      output: input.output,
+      error: input.error ?? null,
+      sessionId: input.sessionId ?? null,
+      durationMs: Math.max(0, Math.round(input.durationMs)),
+      createdAt,
+    };
+  }
+
+  listAutomationRuns(filter?: {
+    sourceType?: AutomationSourceType;
+    sourceId?: string;
+    projectId?: string | null;
+    limit?: number;
+  }): AutomationRun[] {
+    const limit = Math.min(200, Math.max(1, filter?.limit ?? 50));
+    const where: string[] = [];
+    const args: Array<string | number> = [];
+    if (filter?.sourceType) {
+      where.push("source_type = ?");
+      args.push(filter.sourceType);
+    }
+    if (filter?.sourceId) {
+      where.push("source_id = ?");
+      args.push(filter.sourceId);
+    }
+    if (filter?.projectId) {
+      where.push("project_id = ?");
+      args.push(filter.projectId);
+    }
+    const sql = `SELECT * FROM automation_runs${where.length ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY created_at DESC LIMIT ?`;
+    args.push(limit);
+    const rows = this.db.prepare(sql).all(...args) as unknown as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      id: String(row.id),
+      sourceType: String(row.source_type) as AutomationSourceType,
+      sourceId: String(row.source_id),
+      sourceName: String(row.source_name),
+      projectId: row.project_id ? String(row.project_id) : null,
+      triggerSummary: String(row.trigger_summary ?? ""),
+      status: String(row.status) as AutomationRunStatus,
+      output: String(row.output ?? ""),
+      error: row.error ? String(row.error) : null,
+      sessionId: row.session_id ? String(row.session_id) : null,
+      durationMs: Number(row.duration_ms ?? 0),
+      createdAt: String(row.created_at),
+    }));
   }
 }
 

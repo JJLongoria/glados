@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import crypto from "node:crypto";
 import path from "node:path";
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { cors } from "hono/cors";
 import { z } from "zod";
 import {
@@ -9,6 +9,7 @@ import {
   ChannelIdSchema,
   type ChatAttachment,
   CronScheduleTypeSchema,
+  FileWatcherActionModeSchema,
   ForgedToolCapabilitySchema,
   ForgedToolStatusSchema,
   ForgedToolTestCaseSchema,
@@ -24,6 +25,7 @@ import {
   ReasoningEffortSchema,
   RewindModeSchema,
   type SystemTelemetry,
+  WebhookActionModeSchema,
   WebSearchProviderSchema,
 } from "@glados/shared";
 import type { ConfigStore } from "../config/store.js";
@@ -53,6 +55,7 @@ import type { NeuralTtsService } from "../voice/tts.js";
 import type { OverlayManager } from "../overlay/manager.js";
 import type { McpManager } from "../mcp/manager.js";
 import type { CronScheduler } from "../cron/scheduler.js";
+import type { ReactiveAutomationService } from "../automation/reactive.js";
 import type { ChannelManager } from "../channels/manager.js";
 import type { TeamsBotActivity } from "../channels/teams.js";
 import type { MemoryConsolidator } from "../memory/consolidator.js";
@@ -79,6 +82,7 @@ export interface AppDependencies {
   mcpManager?: McpManager;
   mcpConfigFile?: string;
   cronScheduler?: CronScheduler;
+  reactiveAutomation?: ReactiveAutomationService;
   channelManager?: ChannelManager;
   memoryConsolidator?: MemoryConsolidator;
   sessionCompactor?: SessionCompactor;
@@ -3114,6 +3118,254 @@ export function createHonoApp(deps: AppDependencies): Hono {
     const deleted = deps.toolForge.deleteTool(c.req.param("name"), scope, projectRoot);
     if (!deleted) return c.json({ error: "Forged tool not found" }, 404);
     return c.json({ ok: true });
+  });
+
+  // --------------------------------------------------------------------------
+  // Phase 30: Reactive Automations — Webhooks (Global & Project), Watchers, Heartbeat
+  // --------------------------------------------------------------------------
+
+  const WebhookBodySchema = z.object({
+    name: z.string().min(1).max(120),
+    slug: z.string().max(64).optional(),
+    description: z.string().max(400).optional(),
+    projectId: z.string().nullable().optional(),
+    enabled: z.boolean().optional(),
+    actionMode: WebhookActionModeSchema.optional(),
+    promptTemplate: z.string().max(8000).optional(),
+    agentName: z.string().optional(),
+    modelOverride: z.string().nullable().optional(),
+    workflowTemplateId: z.string().nullable().optional(),
+    vaultFolder: z.string().max(180).optional(),
+    indexPageIndex: z.boolean().optional(),
+    allowMutations: z.boolean().optional(),
+    notifyChannels: z.boolean().optional(),
+    speakResult: z.boolean().optional(),
+    appendToDaily: z.boolean().optional(),
+  });
+
+  const FileWatcherBodySchema = z.object({
+    name: z.string().min(1).max(120),
+    watchPath: z.string().min(1).max(500),
+    projectId: z.string().nullable().optional(),
+    recursive: z.boolean().optional(),
+    extensions: z.array(z.string()).max(40).optional(),
+    debounceMs: z.number().int().min(200).max(30_000).optional(),
+    enabled: z.boolean().optional(),
+    actionMode: FileWatcherActionModeSchema.optional(),
+    vaultFolder: z.string().max(180).optional(),
+    indexPageIndex: z.boolean().optional(),
+    promptTemplate: z.string().max(8000).optional(),
+    agentName: z.string().optional(),
+    modelOverride: z.string().nullable().optional(),
+    workflowTemplateId: z.string().nullable().optional(),
+    allowMutations: z.boolean().optional(),
+    notifyChannels: z.boolean().optional(),
+    speakResult: z.boolean().optional(),
+    appendToDaily: z.boolean().optional(),
+  });
+
+  // Public inbound authenticated webhook triggers (Global + Project-scoped)
+  const handleInboundWebhook = async (
+    c: Context,
+    slug: string,
+    projectId?: string
+  ) => {
+    if (!deps.reactiveAutomation) {
+      return c.json({ error: "ReactiveAutomationService not initialized" }, 503);
+    }
+    const rawBody = await c.req.text();
+    const headers: Record<string, string | undefined> = {
+      "x-glados-secret": c.req.header("x-glados-secret"),
+      "x-gitlab-token": c.req.header("x-gitlab-token"),
+      "x-hub-signature-256": c.req.header("x-hub-signature-256"),
+      authorization: c.req.header("authorization"),
+      "x-github-event": c.req.header("x-github-event"),
+      "x-gitlab-event": c.req.header("x-gitlab-event"),
+      "x-event-type": c.req.header("x-event-type"),
+      "content-type": c.req.header("content-type"),
+    };
+    const res = await deps.reactiveAutomation.triggerWebhook({
+      slug,
+      projectId,
+      rawBody,
+      headers,
+      querySecret: c.req.query("secret") ?? null,
+    });
+    return c.json(
+      {
+        ok: res.ok,
+        error: res.error,
+        webhookId: res.webhook?.id,
+        projectId: res.webhook?.projectId ?? null,
+        run: res.run,
+      },
+      res.httpStatus as 200 | 401 | 403 | 404 | 500
+    );
+  };
+
+  app.post("/api/webhooks/:slug", async (c) =>
+    handleInboundWebhook(c, c.req.param("slug"), undefined)
+  );
+
+  app.post("/api/projects/:id/webhooks/:slug", async (c) =>
+    handleInboundWebhook(c, c.req.param("slug"), c.req.param("id"))
+  );
+
+  // Management API: Webhooks
+  app.get("/api/automations/webhooks", (c) => {
+    if (!deps.reactiveAutomation) return c.json({ webhooks: [] });
+    const projectId = c.req.query("projectId") || undefined;
+    const scopeRaw = c.req.query("scope");
+    const scope =
+      scopeRaw === "global" || scopeRaw === "project" || scopeRaw === "all"
+        ? scopeRaw
+        : undefined;
+    return c.json({
+      webhooks: deps.reactiveAutomation.listWebhooks({ projectId, scope }),
+    });
+  });
+
+  app.post("/api/automations/webhooks", async (c) => {
+    if (!deps.reactiveAutomation) return c.json({ error: "ReactiveAutomationService not initialized" }, 503);
+    const body = WebhookBodySchema.parse(await c.req.json());
+    const created = deps.reactiveAutomation.createWebhook(body);
+    return c.json(created, 201);
+  });
+
+  app.patch("/api/automations/webhooks/:id", async (c) => {
+    if (!deps.reactiveAutomation) return c.json({ error: "ReactiveAutomationService not initialized" }, 503);
+    const body = WebhookBodySchema.partial().parse(await c.req.json());
+    const webhook = deps.reactiveAutomation.updateWebhook(c.req.param("id"), body);
+    return c.json({ webhook });
+  });
+
+  app.delete("/api/automations/webhooks/:id", (c) => {
+    if (!deps.reactiveAutomation) return c.json({ error: "ReactiveAutomationService not initialized" }, 503);
+    const deleted = deps.reactiveAutomation.deleteWebhook(c.req.param("id"));
+    if (!deleted) return c.json({ error: "Webhook not found" }, 404);
+    return c.json({ ok: true });
+  });
+
+  app.get("/api/automations/webhooks/:id/secret", (c) => {
+    if (!deps.reactiveAutomation) return c.json({ error: "ReactiveAutomationService not initialized" }, 503);
+    return c.json(deps.reactiveAutomation.revealWebhookSecret(c.req.param("id")));
+  });
+
+  app.post("/api/automations/webhooks/:id/rotate-secret", (c) => {
+    if (!deps.reactiveAutomation) return c.json({ error: "ReactiveAutomationService not initialized" }, 503);
+    return c.json(deps.reactiveAutomation.rotateWebhookSecret(c.req.param("id")));
+  });
+
+  app.post("/api/automations/webhooks/:id/test", async (c) => {
+    if (!deps.reactiveAutomation) return c.json({ error: "ReactiveAutomationService not initialized" }, 503);
+    const rec = deps.reactiveAutomation.revealWebhookSecret(c.req.param("id"));
+    const body = (await c.req.json().catch(() => ({}))) as { payload?: unknown; event?: string };
+    const rawBody =
+      typeof body.payload === "string"
+        ? body.payload
+        : JSON.stringify(
+            body.payload ?? { event: body.event ?? "manual.test", source: "glados-ui", ts: new Date().toISOString() },
+            null,
+            2
+          );
+    const res = await deps.reactiveAutomation.triggerWebhook({
+      slug: rec.webhook.slug,
+      projectId: rec.webhook.projectId ?? null,
+      rawBody,
+      headers: { "x-event-type": body.event ?? "manual.test" },
+      skipAuth: true,
+    });
+    return c.json(res, res.httpStatus as 200 | 401 | 403 | 404 | 500);
+  });
+
+  // Management API: File Watchers
+  app.get("/api/automations/watchers", (c) => {
+    if (!deps.reactiveAutomation) return c.json({ watchers: [] });
+    const projectId = c.req.query("projectId") || undefined;
+    const scopeRaw = c.req.query("scope");
+    const scope =
+      scopeRaw === "global" || scopeRaw === "project" || scopeRaw === "all"
+        ? scopeRaw
+        : undefined;
+    return c.json({
+      watchers: deps.reactiveAutomation.listFileWatchers({ projectId, scope }),
+    });
+  });
+
+  app.post("/api/automations/watchers", async (c) => {
+    if (!deps.reactiveAutomation) return c.json({ error: "ReactiveAutomationService not initialized" }, 503);
+    const body = FileWatcherBodySchema.parse(await c.req.json());
+    const watcher = deps.reactiveAutomation.createFileWatcher(body);
+    return c.json({ watcher }, 201);
+  });
+
+  app.patch("/api/automations/watchers/:id", async (c) => {
+    if (!deps.reactiveAutomation) return c.json({ error: "ReactiveAutomationService not initialized" }, 503);
+    const body = FileWatcherBodySchema.partial().parse(await c.req.json());
+    const watcher = deps.reactiveAutomation.updateFileWatcher(c.req.param("id"), body);
+    return c.json({ watcher });
+  });
+
+  app.delete("/api/automations/watchers/:id", (c) => {
+    if (!deps.reactiveAutomation) return c.json({ error: "ReactiveAutomationService not initialized" }, 503);
+    const deleted = deps.reactiveAutomation.deleteFileWatcher(c.req.param("id"));
+    if (!deleted) return c.json({ error: "File Watcher not found" }, 404);
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/automations/watchers/:id/scan", async (c) => {
+    if (!deps.reactiveAutomation) return c.json({ error: "ReactiveAutomationService not initialized" }, 503);
+    const runs = await deps.reactiveAutomation.scanWatcherNow(c.req.param("id"));
+    return c.json({ ok: true, count: runs.length, runs });
+  });
+
+  // Management API: Heartbeat (`HEARTBEAT.md`)
+  app.get("/api/automations/heartbeat", (c) => {
+    if (!deps.reactiveAutomation) return c.json({ error: "ReactiveAutomationService not initialized" }, 503);
+    return c.json({ heartbeat: deps.reactiveAutomation.getHeartbeatStatus() });
+  });
+
+  app.put("/api/automations/heartbeat", async (c) => {
+    if (!deps.reactiveAutomation) return c.json({ error: "ReactiveAutomationService not initialized" }, 503);
+    const body = z
+      .object({
+        enabled: z.boolean().optional(),
+        intervalMinutes: z.number().int().min(1).max(1440).optional(),
+        activeStart: z.string().optional(),
+        activeEnd: z.string().optional(),
+        filePath: z.string().optional(),
+        content: z.string().optional(),
+      })
+      .parse(await c.req.json());
+
+    let heartbeat = deps.reactiveAutomation.updateHeartbeatConfig(body);
+    if (typeof body.content === "string") {
+      heartbeat = deps.reactiveAutomation.saveHeartbeatContent(body.content);
+    }
+    return c.json({ heartbeat });
+  });
+
+  app.post("/api/automations/heartbeat/run", async (c) => {
+    if (!deps.reactiveAutomation) return c.json({ error: "ReactiveAutomationService not initialized" }, 503);
+    const body = (await c.req.json().catch(() => ({}))) as { force?: boolean };
+    const result = await deps.reactiveAutomation.runHeartbeatCycle({ force: body.force ?? true });
+    return c.json({ result, heartbeat: deps.reactiveAutomation.getHeartbeatStatus() });
+  });
+
+  // Management API: Unified Automation Runs
+  app.get("/api/automations/runs", (c) => {
+    if (!deps.reactiveAutomation) return c.json({ runs: [] });
+    const sourceRaw = c.req.query("sourceType");
+    const sourceType =
+      sourceRaw === "webhook" || sourceRaw === "watcher" || sourceRaw === "heartbeat"
+        ? sourceRaw
+        : undefined;
+    const sourceId = c.req.query("sourceId") || undefined;
+    const projectId = c.req.query("projectId") || undefined;
+    const limit = Number(c.req.query("limit") || 50);
+    return c.json({
+      runs: deps.reactiveAutomation.listRuns({ sourceType, sourceId, projectId, limit }),
+    });
   });
 
   // --------------------------------------------------------------------------

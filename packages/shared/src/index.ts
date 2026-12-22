@@ -104,6 +104,11 @@ export const GladosConfigSchema = z.object({
   autoMemoryAutoApprove: z.boolean().default(false),
   browserAllowedDomains: z.array(z.string()).default([]),
   browserBlockedDomains: z.array(z.string()).default([]),
+  heartbeatEnabled: z.boolean().default(false),
+  heartbeatIntervalMinutes: z.number().int().min(1).max(1440).default(30),
+  heartbeatActiveStart: z.string().default("08:00"),
+  heartbeatActiveEnd: z.string().default("22:00"),
+  heartbeatFilePath: z.string().default("_memory/HEARTBEAT.md"),
 });
 export type GladosConfig = z.infer<typeof GladosConfigSchema>;
 
@@ -935,6 +940,153 @@ export const BrowserEngineStatusSchema = z.object({
   blockedDomains: z.array(z.string()),
 });
 export type BrowserEngineStatus = z.infer<typeof BrowserEngineStatusSchema>;
+
+// ============================================================================
+// Reactive Automations: Webhooks (Global & Project), File Watchers & Heartbeat (Phase 30)
+// ============================================================================
+
+export const WebhookActionModeSchema = z.enum(["agent", "workflow", "vault_note"]);
+export type WebhookActionMode = z.infer<typeof WebhookActionModeSchema>;
+
+export const WebhookDefinitionSchema = z.object({
+  id: z.string(),
+  name: z.string().min(1),
+  slug: z.string().regex(/^[a-z0-9][a-z0-9_-]{1,60}$/),
+  description: z.string().default(""),
+  projectId: z.string().nullable().default(null),
+  secretPreview: z.string(),
+  enabled: z.boolean().default(true),
+  actionMode: WebhookActionModeSchema.default("agent"),
+  promptTemplate: z.string().default(""),
+  agentName: z.string().default("glados"),
+  modelOverride: z.string().nullable().default(null),
+  workflowTemplateId: z.string().nullable().default(null),
+  vaultFolder: z.string().default("Inbox/Webhooks"),
+  indexPageIndex: z.boolean().default(false),
+  allowMutations: z.boolean().default(false),
+  notifyChannels: z.boolean().default(true),
+  speakResult: z.boolean().default(false),
+  appendToDaily: z.boolean().default(false),
+  lastTriggeredAt: z.string().nullable().default(null),
+  lastStatus: z.enum(["ok", "skipped", "error"]).nullable().default(null),
+  lastError: z.string().nullable().default(null),
+  triggerCount: z.number().int().nonnegative().default(0),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type WebhookDefinition = z.infer<typeof WebhookDefinitionSchema>;
+
+export const FileWatcherActionModeSchema = z.enum(["omnidoc_vault", "agent", "workflow"]);
+export type FileWatcherActionMode = z.infer<typeof FileWatcherActionModeSchema>;
+
+export const FileWatcherDefinitionSchema = z.object({
+  id: z.string(),
+  name: z.string().min(1),
+  watchPath: z.string().min(1),
+  projectId: z.string().nullable().default(null),
+  recursive: z.boolean().default(false),
+  extensions: z.array(z.string()).default([".pdf", ".docx", ".xlsx", ".pptx", ".md", ".txt"]),
+  debounceMs: z.number().int().min(200).max(30_000).default(1500),
+  enabled: z.boolean().default(true),
+  actionMode: FileWatcherActionModeSchema.default("omnidoc_vault"),
+  vaultFolder: z.string().default("Inbox/Watched"),
+  indexPageIndex: z.boolean().default(false),
+  promptTemplate: z.string().default(""),
+  agentName: z.string().default("glados"),
+  modelOverride: z.string().nullable().default(null),
+  workflowTemplateId: z.string().nullable().default(null),
+  allowMutations: z.boolean().default(false),
+  notifyChannels: z.boolean().default(false),
+  speakResult: z.boolean().default(false),
+  appendToDaily: z.boolean().default(true),
+  lastTriggeredAt: z.string().nullable().default(null),
+  lastFile: z.string().nullable().default(null),
+  lastStatus: z.enum(["ok", "skipped", "error"]).nullable().default(null),
+  lastError: z.string().nullable().default(null),
+  triggerCount: z.number().int().nonnegative().default(0),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type FileWatcherDefinition = z.infer<typeof FileWatcherDefinitionSchema>;
+
+export const AutomationSourceTypeSchema = z.enum(["webhook", "watcher", "heartbeat"]);
+export type AutomationSourceType = z.infer<typeof AutomationSourceTypeSchema>;
+
+export const AutomationRunStatusSchema = z.enum(["ok", "skipped", "error"]);
+export type AutomationRunStatus = z.infer<typeof AutomationRunStatusSchema>;
+
+export const AutomationRunSchema = z.object({
+  id: z.string(),
+  sourceType: AutomationSourceTypeSchema,
+  sourceId: z.string(),
+  sourceName: z.string(),
+  projectId: z.string().nullable().default(null),
+  triggerSummary: z.string().default(""),
+  status: AutomationRunStatusSchema,
+  output: z.string().default(""),
+  error: z.string().nullable().default(null),
+  sessionId: z.string().nullable().default(null),
+  durationMs: z.number().nonnegative().default(0),
+  createdAt: z.string(),
+});
+export type AutomationRun = z.infer<typeof AutomationRunSchema>;
+
+export const HeartbeatCheckTypeSchema = z.enum([
+  "always",
+  "file_exists",
+  "dir_has_files",
+  "git_dirty",
+  "http_status",
+  "vault_contains",
+  "memory_pending",
+]);
+export type HeartbeatCheckType = z.infer<typeof HeartbeatCheckTypeSchema>;
+
+export const HeartbeatRuleSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  checkType: HeartbeatCheckTypeSchema,
+  checkTarget: z.string().default(""),
+  prompt: z.string().default(""),
+  projectId: z.string().nullable().default(null),
+  agentName: z.string().default("glados"),
+  enabled: z.boolean().default(true),
+  notifyChannels: z.boolean().default(true),
+  speakResult: z.boolean().default(false),
+  appendToDaily: z.boolean().default(false),
+  sourceFile: z.string().default("_memory/HEARTBEAT.md"),
+});
+export type HeartbeatRule = z.infer<typeof HeartbeatRuleSchema>;
+
+export const HeartbeatRuleEvaluationSchema = z.object({
+  ruleId: z.string(),
+  title: z.string(),
+  checkType: HeartbeatCheckTypeSchema,
+  checkTarget: z.string().default(""),
+  conditionMet: z.boolean(),
+  conditionDetail: z.string().default(""),
+  status: z.enum(["triggered", "skipped", "error"]),
+  output: z.string().default(""),
+  durationMs: z.number().nonnegative().default(0),
+});
+export type HeartbeatRuleEvaluation = z.infer<typeof HeartbeatRuleEvaluationSchema>;
+
+export const HeartbeatStatusSchema = z.object({
+  enabled: z.boolean(),
+  intervalMinutes: z.number().int().positive(),
+  activeStart: z.string(),
+  activeEnd: z.string(),
+  withinActiveHours: z.boolean(),
+  filePath: z.string(),
+  fileExists: z.boolean(),
+  content: z.string(),
+  rules: z.array(HeartbeatRuleSchema),
+  lastRunAt: z.string().nullable().default(null),
+  nextRunAt: z.string().nullable().default(null),
+  lastTriggeredCount: z.number().int().nonnegative().default(0),
+  lastEvaluations: z.array(HeartbeatRuleEvaluationSchema).default([]),
+});
+export type HeartbeatStatus = z.infer<typeof HeartbeatStatusSchema>;
 
 // ============================================================================
 // Artifacts / Live Canvas (Phase 13)

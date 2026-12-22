@@ -5,6 +5,8 @@ import {
   CalendarClock,
   CheckCircle2,
   Clock,
+  FolderSearch,
+  HeartPulse,
   Layers,
   Loader2,
   Play,
@@ -14,6 +16,7 @@ import {
   ShieldAlert,
   Trash2,
   Volume2,
+  Webhook,
   Workflow,
   XCircle,
 } from "lucide-react";
@@ -28,6 +31,10 @@ import type {
   WorkflowTemplate,
 } from "@glados/shared";
 import { api } from "../api.js";
+import {
+  ReactiveAutomationsPanel,
+  type ReactivePanelMode,
+} from "../components/ReactiveAutomationsPanel.js";
 
 interface CronViewProps {
   config: GladosConfig;
@@ -130,6 +137,7 @@ function formatDateTime(iso: string | null): string {
 }
 
 export function CronView({ config, providers, agents }: CronViewProps) {
+  const [section, setSection] = useState<"cron" | ReactivePanelMode>("cron");
   const [jobs, setJobs] = useState<CronJob[]>([]);
   const [runs, setRuns] = useState<CronRun[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -395,7 +403,54 @@ export function CronView({ config, providers, agents }: CronViewProps) {
   }, [mode, runs, selectedJob]);
 
   return (
-    <div className="flex h-full bg-[#0b0d11]">
+    <div className="flex flex-col h-full bg-[#0b0d11] overflow-hidden">
+      {/* Top Automation Mode Switcher (Cron | Webhooks | File Watchers | Heartbeat) */}
+      <div className="px-4 py-2 border-b border-[#252e40] bg-[#0d1119] flex items-center justify-between gap-3 shrink-0 flex-wrap">
+        <div className="flex items-center gap-1.5">
+          {(
+            [
+              { id: "cron", label: "Cron y Recordatorios", icon: CalendarClock },
+              { id: "webhooks", label: "Webhooks", icon: Webhook },
+              { id: "watchers", label: "File Watchers", icon: FolderSearch },
+              { id: "heartbeat", label: "Heartbeat (HEARTBEAT.md)", icon: HeartPulse },
+            ] as const
+          ).map((tab) => {
+            const Icon = tab.icon;
+            const active = section === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setSection(tab.id)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition cursor-pointer ${
+                  active
+                    ? "bg-[#1a2232] text-[#ff8c1a] border border-[#ff8c1a]/50"
+                    : "text-slate-400 hover:text-white hover:bg-[#141a26] border border-transparent"
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5" />
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
+        <span className="text-[11px] text-slate-500 hidden md:inline">
+          Autonomía proactiva y reactiva local
+        </span>
+      </div>
+
+      {section !== "cron" ? (
+        <div className="flex-1 min-h-0 overflow-hidden">
+          <ReactiveAutomationsPanel
+            mode={section}
+            onChangeMode={(m) => setSection(m)}
+            agents={agents}
+            projects={projects}
+            workflowTemplates={workflowTemplates}
+          />
+        </div>
+      ) : (
+        <div className="flex flex-1 min-h-0 overflow-hidden bg-[#0b0d11]">
       {/* Left Sidebar: Scheduled Jobs & Reminders */}
       <aside className="w-80 shrink-0 border-r border-[#252e40] bg-[#0e121a] flex flex-col">
         <div className="p-4 border-b border-[#252e40] space-y-2.5">
@@ -930,6 +985,8 @@ export function CronView({ config, providers, agents }: CronViewProps) {
           </div>
         </div>
       </section>
+        </div>
+      )}
     </div>
   );
 }

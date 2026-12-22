@@ -109,6 +109,10 @@ export const ALL_GLADOS_TOOLS = [
   "browser_extract_markdown",
   "browser_screenshot",
   "browser_close",
+  "automation_list",
+  "webhook_create",
+  "watcher_create",
+  "heartbeat_run",
 ] as const;
 
 const SYSTEM_COMPACTOR_INSTRUCTIONS = [

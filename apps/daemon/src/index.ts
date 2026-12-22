@@ -34,6 +34,7 @@ import { LocalWhisperStt } from "./voice/stt.js";
 import { NeuralTtsService } from "./voice/tts.js";
 import { OverlayManager } from "./overlay/manager.js";
 import { CronScheduler } from "./cron/scheduler.js";
+import { ReactiveAutomationService } from "./automation/reactive.js";
 import { ChannelManager } from "./channels/manager.js";
 import { MemoryConsolidator } from "./memory/consolidator.js";
 import { WindowsIntegrationService } from "./system/windows-integration.js";
@@ -208,6 +209,20 @@ export function startGladosDaemon(options?: {
   });
   toolCatalog.setCronScheduler(cronScheduler);
 
+  const reactiveAutomation = new ReactiveAutomationService({
+    configStore,
+    database,
+    vault,
+    projectManager,
+    reactEngine,
+    workflowEngine,
+    omniDoc,
+    pageIndex,
+    channelManager,
+    broadcast,
+  });
+  toolCatalog.setReactiveAutomation(reactiveAutomation);
+
   const memoryConsolidator = new MemoryConsolidator(paths.homeDir, database, vault, {
     reactEngine,
     agentRegistry,
@@ -216,6 +231,7 @@ export function startGladosDaemon(options?: {
   toolCatalog.setMemoryConsolidator(memoryConsolidator);
 
   cronScheduler.start();
+  reactiveAutomation.start();
 
   const app = createHonoApp({
     configStore,
@@ -231,6 +247,7 @@ export function startGladosDaemon(options?: {
     mcpManager,
     mcpConfigFile: paths.mcpConfigFile,
     cronScheduler,
+    reactiveAutomation,
     channelManager,
     memoryConsolidator,
     sessionCompactor,
@@ -386,6 +403,7 @@ export function startGladosDaemon(options?: {
     close: async () => {
       janitor.stopAutoSchedule();
       cronScheduler.stop();
+      reactiveAutomation.stop();
       await channelManager.stopAll();
       for (const controller of activeRuns.values()) {
         controller.abort();

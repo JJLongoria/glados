@@ -6,6 +6,8 @@ import type {
   AskUserFormRequest,
   AskUserResponse,
   AutoMemoryStatus,
+  AutomationRun,
+  AutomationSourceType,
   BrowserEngineStatus,
   ChannelActivity,
   ChannelConfig,
@@ -22,6 +24,8 @@ import type {
   CronRun,
   CronScheduleType,
   FileCheckpoint,
+  FileWatcherActionMode,
+  FileWatcherDefinition,
   FinOpsSummary,
   ForgedToolCapability,
   ForgedToolDefinition,
@@ -33,6 +37,8 @@ import type {
   ForkResult,
   GladosConfig,
   GlobalSearchResponse,
+  HeartbeatRuleEvaluation,
+  HeartbeatStatus,
   JanitorRunReport,
   JanitorStatus,
   LocalModelDiscovery,
@@ -63,6 +69,8 @@ import type {
   ProjectDefinition,
   ProjectFilePreview,
   ProjectGitDiff,
+  WebhookActionMode,
+  WebhookDefinition,
   ProjectGitSummary,
   ProjectStandardsSnapshot,
   ProjectTreeEntry,
@@ -1587,6 +1595,204 @@ export const api = {
     requestJson<{ closed: number; status: BrowserEngineStatus }>("/api/browser/close-all", {
       method: "POST",
     }),
+
+  // Phase 30: Reactive Automations — Webhooks (Global & Project), Watchers, Heartbeat
+  listWebhooks: (filter?: { projectId?: string; scope?: "all" | "global" | "project" }) => {
+    const params = new URLSearchParams();
+    if (filter?.projectId) params.set("projectId", filter.projectId);
+    if (filter?.scope) params.set("scope", filter.scope);
+    const qs = params.toString() ? `?${params.toString()}` : "";
+    return requestJson<{ webhooks: WebhookDefinition[] }>(`/api/automations/webhooks${qs}`);
+  },
+
+  createWebhook: (payload: {
+    name: string;
+    slug?: string;
+    description?: string;
+    projectId?: string | null;
+    enabled?: boolean;
+    actionMode?: WebhookActionMode;
+    promptTemplate?: string;
+    agentName?: string;
+    modelOverride?: string | null;
+    workflowTemplateId?: string | null;
+    vaultFolder?: string;
+    indexPageIndex?: boolean;
+    allowMutations?: boolean;
+    notifyChannels?: boolean;
+    speakResult?: boolean;
+    appendToDaily?: boolean;
+  }) =>
+    requestJson<{ webhook: WebhookDefinition; secret: string }>("/api/automations/webhooks", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  updateWebhook: (
+    id: string,
+    payload: Partial<{
+      name: string;
+      slug: string;
+      description: string;
+      projectId: string | null;
+      enabled: boolean;
+      actionMode: WebhookActionMode;
+      promptTemplate: string;
+      agentName: string;
+      modelOverride: string | null;
+      workflowTemplateId: string | null;
+      vaultFolder: string;
+      indexPageIndex: boolean;
+      allowMutations: boolean;
+      notifyChannels: boolean;
+      speakResult: boolean;
+      appendToDaily: boolean;
+    }>
+  ) =>
+    requestJson<{ webhook: WebhookDefinition }>(
+      `/api/automations/webhooks/${encodeURIComponent(id)}`,
+      { method: "PATCH", body: JSON.stringify(payload) }
+    ),
+
+  deleteWebhook: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/automations/webhooks/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+
+  revealWebhookSecret: (id: string) =>
+    requestJson<{ webhook: WebhookDefinition; secret: string }>(
+      `/api/automations/webhooks/${encodeURIComponent(id)}/secret`
+    ),
+
+  rotateWebhookSecret: (id: string) =>
+    requestJson<{ webhook: WebhookDefinition; secret: string }>(
+      `/api/automations/webhooks/${encodeURIComponent(id)}/rotate-secret`,
+      { method: "POST" }
+    ),
+
+  testWebhook: (id: string, payload?: unknown, event?: string) =>
+    requestJson<{ ok: boolean; error?: string; webhook?: WebhookDefinition; run?: AutomationRun }>(
+      `/api/automations/webhooks/${encodeURIComponent(id)}/test`,
+      { method: "POST", body: JSON.stringify({ payload, event }) }
+    ),
+
+  listFileWatchers: (filter?: { projectId?: string; scope?: "all" | "global" | "project" }) => {
+    const params = new URLSearchParams();
+    if (filter?.projectId) params.set("projectId", filter.projectId);
+    if (filter?.scope) params.set("scope", filter.scope);
+    const qs = params.toString() ? `?${params.toString()}` : "";
+    return requestJson<{ watchers: FileWatcherDefinition[] }>(`/api/automations/watchers${qs}`);
+  },
+
+  createFileWatcher: (payload: {
+    name: string;
+    watchPath: string;
+    projectId?: string | null;
+    recursive?: boolean;
+    extensions?: string[];
+    debounceMs?: number;
+    enabled?: boolean;
+    actionMode?: FileWatcherActionMode;
+    vaultFolder?: string;
+    indexPageIndex?: boolean;
+    promptTemplate?: string;
+    agentName?: string;
+    modelOverride?: string | null;
+    workflowTemplateId?: string | null;
+    allowMutations?: boolean;
+    notifyChannels?: boolean;
+    speakResult?: boolean;
+    appendToDaily?: boolean;
+  }) =>
+    requestJson<{ watcher: FileWatcherDefinition }>("/api/automations/watchers", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  updateFileWatcher: (
+    id: string,
+    payload: Partial<{
+      name: string;
+      watchPath: string;
+      projectId: string | null;
+      recursive: boolean;
+      extensions: string[];
+      debounceMs: number;
+      enabled: boolean;
+      actionMode: FileWatcherActionMode;
+      vaultFolder: string;
+      indexPageIndex: boolean;
+      promptTemplate: string;
+      agentName: string;
+      modelOverride: string | null;
+      workflowTemplateId: string | null;
+      allowMutations: boolean;
+      notifyChannels: boolean;
+      speakResult: boolean;
+      appendToDaily: boolean;
+    }>
+  ) =>
+    requestJson<{ watcher: FileWatcherDefinition }>(
+      `/api/automations/watchers/${encodeURIComponent(id)}`,
+      { method: "PATCH", body: JSON.stringify(payload) }
+    ),
+
+  deleteFileWatcher: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/automations/watchers/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+
+  scanFileWatcher: (id: string) =>
+    requestJson<{ ok: boolean; count: number; runs: AutomationRun[] }>(
+      `/api/automations/watchers/${encodeURIComponent(id)}/scan`,
+      { method: "POST" }
+    ),
+
+  getHeartbeat: () =>
+    requestJson<{ heartbeat: HeartbeatStatus }>("/api/automations/heartbeat"),
+
+  updateHeartbeat: (payload: {
+    enabled?: boolean;
+    intervalMinutes?: number;
+    activeStart?: string;
+    activeEnd?: string;
+    filePath?: string;
+    content?: string;
+  }) =>
+    requestJson<{ heartbeat: HeartbeatStatus }>("/api/automations/heartbeat", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+
+  runHeartbeatNow: (force = true) =>
+    requestJson<{
+      result: {
+        ranAt: string;
+        skippedOutsideActiveHours: boolean;
+        triggeredCount: number;
+        evaluations: HeartbeatRuleEvaluation[];
+        runs: AutomationRun[];
+      };
+      heartbeat: HeartbeatStatus;
+    }>("/api/automations/heartbeat/run", {
+      method: "POST",
+      body: JSON.stringify({ force }),
+    }),
+
+  listAutomationRuns: (filter?: {
+    sourceType?: AutomationSourceType;
+    sourceId?: string;
+    projectId?: string;
+    limit?: number;
+  }) => {
+    const params = new URLSearchParams();
+    if (filter?.sourceType) params.set("sourceType", filter.sourceType);
+    if (filter?.sourceId) params.set("sourceId", filter.sourceId);
+    if (filter?.projectId) params.set("projectId", filter.projectId);
+    if (filter?.limit) params.set("limit", String(filter.limit));
+    const qs = params.toString() ? `?${params.toString()}` : "";
+    return requestJson<{ runs: AutomationRun[] }>(`/api/automations/runs${qs}`);
+  },
 
   transcribeAudio: async (pcm16: Int16Array, lang = "spanish") => {
     const body = pcm16.buffer.slice(
