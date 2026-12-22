@@ -92,6 +92,7 @@ export const ALL_GLADOS_TOOLS = [
   "tool_forge_create",
   "tool_forge_test",
   "tool_forge_toggle",
+  "doc_convert_to_markdown",
 ] as const;
 
 const SYSTEM_COMPACTOR_INSTRUCTIONS = [

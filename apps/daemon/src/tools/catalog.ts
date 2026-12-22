@@ -42,6 +42,7 @@ import type {
   WorkflowEngine,
 } from "../workflows/engine.js";
 import type { ToolForgeService } from "./forge.js";
+import type { OmniDocService } from "../docs/omnidoc.js";
 import { editTypeScriptSymbol } from "../code/ast-edit.js";
 import { applyUnifiedPatchAtomic } from "../code/patch.js";
 import { runCodeDiagnostics } from "../code/diagnostics.js";
@@ -295,6 +296,7 @@ export class ToolCatalog {
   private workflowEngine?: WorkflowEngine;
   private userInputGate?: UserInputGate;
   private toolForge?: ToolForgeService;
+  private omniDoc?: OmniDocService;
 
   constructor(
     private readonly vault: VaultService,
@@ -352,6 +354,10 @@ export class ToolCatalog {
 
   setToolForge(service: ToolForgeService): void {
     this.toolForge = service;
+  }
+
+  setOmniDoc(service: OmniDocService): void {
+    this.omniDoc = service;
   }
 
   listApprovedForgedTools(workspaceRoot?: string): ForgedToolDefinition[] {
@@ -3992,6 +3998,90 @@ export class ToolCatalog {
           fullName: updated.fullName,
           status: updated.status,
           scope: updated.scope,
+        });
+      },
+    });
+
+    // ---- OmniDoc Universal Markdown Converter (Phase 26) ----
+
+    this.register({
+      descriptor: {
+        name: "doc_convert_to_markdown",
+        description:
+          "Convert any local document or URL into clean structured Markdown (PDF with page markers, Word DOCX, Excel XLSX/XLS/ODS/CSV, PowerPoint PPTX + speaker notes, EPUB, HTML/web articles via Readability, YouTube transcripts + chapters, GitHub repos/issues/PRs, Reddit threads, X/Twitter posts, Bluesky threads, Hacker News, Wikipedia, local Audio/Video via Whisper STT, and Images). Optionally save the resulting note straight into the Obsidian Vault (`saveToVault: true`).",
+        category: "documents",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        source: z
+          .string()
+          .min(1)
+          .describe("Local file path (absolute or relative to workspace) OR http(s) URL (web, YouTube, GitHub, Reddit, X, Bluesky, HN, Wikipedia)"),
+        saveToVault: z
+          .boolean()
+          .optional()
+          .describe("If true, save the converted Markdown note into the Obsidian Vault"),
+        vaultFolder: z
+          .string()
+          .optional()
+          .describe("Optional Vault subfolder when saveToVault=true (default: 'Inbox/OmniDoc')"),
+        title: z.string().optional().describe("Optional custom title for the converted document/note"),
+        language: z
+          .string()
+          .optional()
+          .describe("Preferred subtitle/transcription language (default: 'es')"),
+        describeImages: z
+          .boolean()
+          .optional()
+          .describe("For image files, call the active multimodal model to describe and OCR the image"),
+        maxChars: z
+          .number()
+          .int()
+          .min(500)
+          .max(120_000)
+          .optional()
+          .describe("Max Markdown characters returned inline (default 32000; full version is still saved to Vault when saveToVault=true)"),
+      }),
+      execute: async (args, ctx) => {
+        if (!this.omniDoc) {
+          throw new Error("OmniDocService not initialized.");
+        }
+        if (ctx.planMode && args.saveToVault) {
+          throw new Error(
+            "MODO PLAN (solo lectura) está activo: puedes convertir y leer con `doc_convert_to_markdown` sin `saveToVault`, pero no escribir notas en el Vault hasta aprobar el plan."
+          );
+        }
+        const res = await this.omniDoc.convert({
+          source: args.source,
+          workspaceRoot: ctx.workspaceRoot,
+          saveToVault: Boolean(args.saveToVault),
+          vaultFolder: args.vaultFolder,
+          titleOverride: args.title,
+          language: args.language,
+          describeImages: Boolean(args.describeImages),
+          signal: ctx.signal,
+        });
+        const maxChars = args.maxChars ?? 32_000;
+        const truncated = res.markdown.length > maxChars;
+        const preview = truncated
+          ? `${res.markdown.slice(0, maxChars)}\n\n… [Markdown truncado a ${maxChars} caracteres de ${res.markdown.length} totales${res.savedVaultPath ? `; versión completa guardada en Vault: ${res.savedVaultPath}` : ""}]`
+          : res.markdown;
+
+        return JSON.stringify({
+          title: res.metadata.title,
+          format: res.metadata.format,
+          source: res.metadata.source,
+          pageCount: res.metadata.pageCount,
+          durationSeconds: res.metadata.durationSeconds,
+          sheetNames: res.metadata.sheetNames,
+          wordCount: res.metadata.wordCount,
+          tokenEstimate: res.metadata.tokenEstimate,
+          warnings: res.metadata.warnings,
+          savedVaultPath: res.savedVaultPath,
+          truncated,
+          markdown: preview,
         });
       },
     });

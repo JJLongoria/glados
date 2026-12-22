@@ -3703,7 +3703,7 @@ export function ChatView({
             ref={fileInputRef}
             type="file"
             multiple
-            accept="image/*,.pdf,.txt,.md,.json,.csv,.ts,.tsx,.js,.py,.log"
+            accept="image/*,.pdf,.docx,.xlsx,.xls,.ods,.pptx,.epub,.html,.htm,.txt,.md,.json,.csv,.tsv,.ts,.tsx,.js,.py,.log,.mp3,.wav,.ogg,.opus,.m4a,.mp4,.webm,.mov"
             className="hidden"
             onChange={(e) => {
               if (e.target.files?.length) {
@@ -3834,7 +3834,7 @@ export function ChatView({
               }}
               placeholder={
                 wsConnected
-                  ? "Escribe, pega una captura (Ctrl+V), arrastra un PDF/imagen o pulsa el micro…"
+                  ? "Escribe, pega captura (Ctrl+V), arrastra PDF/Office/Audio/Vídeo/imagen o pulsa el micro…"
                   : "Reconectando con el daemon GLaDOS…"
               }
               className="flex-1 resize-none rounded-xl bg-[#151a25] border border-[#252e40] focus:border-[#ff8c1a] px-4 py-3 text-sm text-white placeholder-slate-500 focus:outline-none"

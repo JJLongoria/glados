@@ -41,6 +41,8 @@ import type {
   ModelSpec,
   OAuthFlowMethod,
   OAuthFlowState,
+  OmniDocCapabilities,
+  OmniDocConvertResult,
   PendingRewindUndo,
   PermissionMode,
   PlanComment,
@@ -1329,21 +1331,59 @@ export const api = {
   },
 
   uploadChatAttachment: async (file: File): Promise<ChatAttachment> => {
-    const dataBase64 = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result ?? ""));
-      reader.onerror = () => reject(new Error(`No se pudo leer ${file.name}`));
-      reader.readAsDataURL(file);
-    });
+    const prepared = await prepareOmniDocUploadFile(file);
     const res = await requestJson<{ attachment: ChatAttachment }>("/api/chat/attachments", {
       method: "POST",
       body: JSON.stringify({
-        name: file.name || "adjunto.png",
-        mimeType: file.type || "application/octet-stream",
-        dataBase64,
+        name: prepared.fileName,
+        mimeType: prepared.mimeType,
+        dataBase64: prepared.dataBase64,
       }),
     });
     return res.attachment;
+  },
+
+  getOmniDocCapabilities: () =>
+    requestJson<{ capabilities: OmniDocCapabilities }>("/api/omnidoc/capabilities"),
+
+  convertOmniDoc: (payload: {
+    source?: string;
+    fileName?: string;
+    mimeType?: string;
+    dataBase64?: string;
+    saveToVault?: boolean;
+    vaultFolder?: string;
+    titleOverride?: string;
+    language?: string;
+    describeImages?: boolean;
+    includeFrontmatter?: boolean;
+  }) =>
+    requestJson<{ result: OmniDocConvertResult }>("/api/omnidoc/convert", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  convertOmniDocFile: async (
+    file: File,
+    opts?: {
+      saveToVault?: boolean;
+      vaultFolder?: string;
+      titleOverride?: string;
+      language?: string;
+      describeImages?: boolean;
+      includeFrontmatter?: boolean;
+    }
+  ): Promise<{ result: OmniDocConvertResult }> => {
+    const prepared = await prepareOmniDocUploadFile(file);
+    return requestJson<{ result: OmniDocConvertResult }>("/api/omnidoc/convert", {
+      method: "POST",
+      body: JSON.stringify({
+        fileName: prepared.fileName,
+        mimeType: prepared.mimeType,
+        dataBase64: prepared.dataBase64,
+        ...opts,
+      }),
+    });
   },
 
   transcribeAudio: async (pcm16: Int16Array, lang = "spanish") => {
@@ -1378,5 +1418,117 @@ export const api = {
 export function getWsUrl(): string {
   const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
   return `${protocol}//${window.location.host}/ws`;
+}
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ""));
+    reader.onerror = () => reject(new Error(`No se pudo leer ${file.name}`));
+    reader.readAsDataURL(file);
+  });
+}
+
+function encodeMono16kWavBytes(samples: Float32Array): Uint8Array {
+  const sampleRate = 16000;
+  const dataBytes = samples.length * 2;
+  const buf = new ArrayBuffer(44 + dataBytes);
+  const view = new DataView(buf);
+  const writeStr = (off: number, str: string) => {
+    for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i));
+  };
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + dataBytes, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, "data");
+  view.setUint32(40, dataBytes, true);
+  let pos = 44;
+  for (let i = 0; i < samples.length; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i] ?? 0));
+    view.setInt16(pos, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    pos += 2;
+  }
+  return new Uint8Array(buf);
+}
+
+function uint8ToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+/**
+ * Decodes browser-supported audio/video files (MP3, M4A, MP4, WebM, MOV, etc.) via WebAudio API
+ * into 16kHz mono WAV so the local Whisper STT engine transcribes them with zero ffmpeg required.
+ */
+async function prepareOmniDocUploadFile(
+  file: File
+): Promise<{ fileName: string; mimeType: string; dataBase64: string }> {
+  const lower = (file.name || "").toLowerCase();
+  const mime = (file.type || "").toLowerCase();
+  const isBrowserDecodableMedia =
+    (/\.(mp3|m4a|aac|flac|mp4|webm|mov|m4v)$/.test(lower) ||
+      (mime.startsWith("audio/") && !/wav|ogg|opus/.test(mime)) ||
+      mime.startsWith("video/")) &&
+    typeof window !== "undefined" &&
+    "AudioContext" in window;
+
+  if (isBrowserDecodableMedia) {
+    try {
+      const arrayBuf = await file.arrayBuffer();
+      const ctx = new AudioContext();
+      try {
+        const decoded = await ctx.decodeAudioData(arrayBuf.slice(0));
+        const channels = decoded.numberOfChannels;
+        const length = decoded.length;
+        const mono = new Float32Array(length);
+        for (let ch = 0; ch < channels; ch++) {
+          const data = decoded.getChannelData(ch);
+          for (let i = 0; i < length; i++) {
+            mono[i] = (mono[i] ?? 0) + (data[i] ?? 0) / channels;
+          }
+        }
+        // Downsample to 16kHz for compact upload & direct Whisper consumption
+        const ratio = decoded.sampleRate / 16000;
+        const outLen = Math.max(1, Math.round(mono.length / ratio));
+        const down = new Float32Array(outLen);
+        for (let i = 0; i < outLen; i++) {
+          const srcIdx = i * ratio;
+          const i0 = Math.floor(srcIdx);
+          const i1 = Math.min(mono.length - 1, i0 + 1);
+          const frac = srcIdx - i0;
+          down[i] = (mono[i0] ?? 0) * (1 - frac) + (mono[i1] ?? 0) * frac;
+        }
+        const wavBytes = encodeMono16kWavBytes(down);
+        return {
+          fileName: file.name || "audio.wav",
+          mimeType: "audio/wav",
+          dataBase64: `data:audio/wav;base64,${uint8ToBase64(wavBytes)}`,
+        };
+      } finally {
+        await ctx.close().catch(() => {});
+      }
+    } catch {
+      // Fall back to sending raw file (daemon will use ffmpeg if available)
+    }
+  }
+
+  const dataBase64 = await readFileAsDataUrl(file);
+  return {
+    fileName: file.name || "documento.bin",
+    mimeType: file.type || "application/octet-stream",
+    dataBase64,
+  };
 }
 

@@ -6,6 +6,7 @@ import {
   Columns2,
   FilePlus,
   FileText,
+  FileUp,
   Folder,
   FolderInput,
   FolderOpen,
@@ -33,6 +34,7 @@ import type {
 } from "@glados/shared";
 import { api } from "../api.js";
 import { VaultGraphCanvas } from "../components/VaultGraphCanvas.js";
+import { OmniDocImportModal } from "../components/OmniDocImportModal.js";
 
 type ViewMode = "editor" | "graph" | "split";
 
@@ -152,6 +154,9 @@ export function VaultView({
   // Create Note / Create Folder / Move Note inline panels
   const [creatingNote, setCreatingNote] = useState(false);
   const [newNotePath, setNewNotePath] = useState("");
+  const [omniDocOpen, setOmniDocOpen] = useState(false);
+  const [omniDocDroppedFile, setOmniDocDroppedFile] = useState<File | null>(null);
+  const [vaultDragOver, setVaultDragOver] = useState(false);
   const [creatingFolder, setCreatingFolder] = useState(false);
   const [newFolderPath, setNewFolderPath] = useState("");
   const [movingNote, setMovingNote] = useState(false);
@@ -531,14 +536,43 @@ export function VaultView({
 
   return (
     <div className="flex h-full min-h-0 bg-[#0b0d11]">
-      {/* Left Sidebar: Folder Tree + FTS5 Search */}
-      <aside className="w-76 shrink-0 border-r border-[#252e40] bg-[#0e121a] flex flex-col">
+      {/* Left Sidebar: Folder Tree + FTS5 Search + OmniDoc Dropzone */}
+      <aside
+        onDragOver={(e) => {
+          e.preventDefault();
+          setVaultDragOver(true);
+        }}
+        onDragLeave={() => setVaultDragOver(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setVaultDragOver(false);
+          const dropped = e.dataTransfer.files?.[0];
+          if (dropped) {
+            setOmniDocDroppedFile(dropped);
+            setOmniDocOpen(true);
+          }
+        }}
+        className={`w-76 shrink-0 border-r bg-[#0e121a] flex flex-col transition ${
+          vaultDragOver ? "border-[#00c8ff] ring-1 ring-inset ring-[#00c8ff]/60" : "border-[#252e40]"
+        }`}
+      >
         <div className="p-3 border-b border-[#252e40] space-y-2.5">
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold uppercase tracking-wider text-slate-300">
               Cerebro / Vault
             </span>
             <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setOmniDocDroppedFile(null);
+                  setOmniDocOpen(true);
+                }}
+                className="p-1.5 rounded-md bg-cyan-950/60 border border-[#00c8ff]/50 hover:border-[#00c8ff] text-cyan-200 cursor-pointer"
+                title="Importar documento o URL con OmniDoc (PDF, Word, Excel, PPTX, EPUB, YouTube, Redes, Audio/Vídeo)"
+              >
+                <FileUp className="w-3.5 h-3.5" />
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -1065,6 +1099,28 @@ export function VaultView({
           )}
         </div>
       </div>
+
+      <OmniDocImportModal
+        open={omniDocOpen}
+        folders={folders}
+        initialFile={omniDocDroppedFile}
+        onClose={() => {
+          setOmniDocOpen(false);
+          setOmniDocDroppedFile(null);
+        }}
+        onSavedToVault={(notePath) => {
+          const parts = notePath.split("/");
+          if (parts.length > 1) {
+            const nextExpanded: Record<string, boolean> = {};
+            for (let i = 1; i < parts.length; i++) {
+              nextExpanded[parts.slice(0, i).join("/")] = true;
+            }
+            setExpandedFolders((prev) => ({ ...prev, ...nextExpanded }));
+          }
+          void loadVault(notePath);
+          flashStatus(`Importado con OmniDoc → ${notePath}`);
+        }}
+      />
     </div>
   );
 }

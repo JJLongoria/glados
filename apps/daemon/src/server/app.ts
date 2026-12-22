@@ -41,6 +41,7 @@ import type { SkillsRegistry } from "../skills/loader.js";
 import { searchSkillsSh } from "../skills/skills-sh.js";
 import type { ToolCatalog } from "../tools/catalog.js";
 import type { ToolForgeService } from "../tools/forge.js";
+import type { OmniDocService } from "../docs/omnidoc.js";
 import type { HitlGate } from "../engine/hitl.js";
 import type { UserInputGate } from "../engine/user-input.js";
 import type { LocalWhisperStt } from "../voice/stt.js";
@@ -88,6 +89,7 @@ export interface AppDependencies {
   reactEngine?: ReactEngine;
   toolCatalog: ToolCatalog;
   toolForge?: ToolForgeService;
+  omniDoc?: OmniDocService;
   hitlGate: HitlGate;
   userInputGate?: UserInputGate;
   stt?: LocalWhisperStt;
@@ -2255,7 +2257,7 @@ export function createHonoApp(deps: AppDependencies): Hono {
   });
 
   // --------------------------------------------------------------------------
-  // Multimodal Chat Attachments (Images, PDFs via unpdf, Text/Code files)
+  // Multimodal Chat Attachments (Images, PDF/Office/EPUB/Audio/Video via OmniDoc, Text/Code)
   // --------------------------------------------------------------------------
 
   app.post("/api/chat/attachments", async (c) => {
@@ -2265,8 +2267,8 @@ export function createHonoApp(deps: AppDependencies): Hono {
     if (buffer.byteLength === 0) {
       return c.json({ error: "Archivo adjunto vacío." }, 400);
     }
-    if (buffer.byteLength > 12 * 1024 * 1024) {
-      return c.json({ error: "Archivo demasiado grande (máximo 12 MB)." }, 413);
+    if (buffer.byteLength > 25 * 1024 * 1024) {
+      return c.json({ error: "Archivo demasiado grande (máximo 25 MB)." }, 413);
     }
 
     const lowerName = body.name.toLowerCase();
@@ -2291,6 +2293,40 @@ export function createHonoApp(deps: AppDependencies): Hono {
       return c.json({ attachment });
     }
 
+    const isRichDoc =
+      mime === "application/pdf" ||
+      /\.(pdf|docx|xlsx|xls|ods|csv|tsv|pptx|epub|html?|mp3|wav|ogg|opus|m4a|flac|mp4|mkv|webm|mov)$/.test(
+        lowerName
+      ) ||
+      mime.startsWith("audio/") ||
+      mime.startsWith("video/");
+
+    if (isRichDoc && deps.omniDoc) {
+      const converted = await deps.omniDoc.convert({
+        buffer,
+        fileName: body.name,
+        mimeType: mime,
+        includeFrontmatter: false,
+      });
+      const clipped = converted.bodyMarkdown.slice(0, 48_000);
+      const attachment: ChatAttachment = {
+        id: crypto.randomUUID(),
+        name: body.name,
+        mimeType: mime || "application/octet-stream",
+        kind: converted.metadata.format === "pdf" ? "pdf" : "text",
+        size: buffer.byteLength,
+        textContent:
+          clipped ||
+          `[Documento "${body.name}" (${converted.metadata.format}) sin texto extraíble]`,
+      };
+      return c.json({
+        attachment,
+        totalPages: converted.metadata.pageCount ?? 0,
+        format: converted.metadata.format,
+        warnings: converted.metadata.warnings,
+      });
+    }
+
     if (mime === "application/pdf" || lowerName.endsWith(".pdf")) {
       const { extractText } = await import("unpdf");
       const extracted = await extractText(new Uint8Array(buffer), { mergePages: true });
@@ -2311,8 +2347,8 @@ export function createHonoApp(deps: AppDependencies): Hono {
       return c.json({ attachment, totalPages: extracted.totalPages ?? 0 });
     }
 
-    // Text / Markdown / JSON / CSV / Source code
-    const textContent = buffer.toString("utf8").slice(0, 36_000);
+    // Text / Markdown / JSON / Source code
+    const textContent = buffer.toString("utf8").slice(0, 48_000);
     const attachment: ChatAttachment = {
       id: crypto.randomUUID(),
       name: body.name,
@@ -2322,6 +2358,56 @@ export function createHonoApp(deps: AppDependencies): Hono {
       textContent,
     };
     return c.json({ attachment });
+  });
+
+  // --------------------------------------------------------------------------
+  // OmniDoc Universal Markdown Converter (Phase 26)
+  // --------------------------------------------------------------------------
+
+  const OmniDocConvertBodySchema = z.object({
+    source: z.string().optional(),
+    fileName: z.string().optional(),
+    mimeType: z.string().optional(),
+    dataBase64: z.string().optional(),
+    saveToVault: z.boolean().optional(),
+    vaultFolder: z.string().optional(),
+    titleOverride: z.string().optional(),
+    language: z.string().optional(),
+    describeImages: z.boolean().optional(),
+    includeFrontmatter: z.boolean().optional(),
+  });
+
+  app.get("/api/omnidoc/capabilities", async (c) => {
+    if (!deps.omniDoc) return c.json({ error: "OmniDoc service not initialized" }, 503);
+    const capabilities = await deps.omniDoc.getCapabilities();
+    return c.json({ capabilities });
+  });
+
+  app.post("/api/omnidoc/convert", async (c) => {
+    if (!deps.omniDoc) return c.json({ error: "OmniDoc service not initialized" }, 503);
+    const body = OmniDocConvertBodySchema.parse(await c.req.json());
+    let buffer: Buffer | undefined;
+    if (body.dataBase64) {
+      const clean = body.dataBase64.replace(/^data:[^;]+;base64,/, "").trim();
+      buffer = Buffer.from(clean, "base64");
+      if (buffer.byteLength > 25 * 1024 * 1024) {
+        return c.json({ error: "Archivo demasiado grande (máximo 25 MB)." }, 413);
+      }
+    }
+    const result = await deps.omniDoc.convert({
+      source: body.source,
+      buffer,
+      fileName: body.fileName,
+      mimeType: body.mimeType,
+      workspaceRoot: deps.configStore.get().workspacePath,
+      saveToVault: Boolean(body.saveToVault),
+      vaultFolder: body.vaultFolder,
+      titleOverride: body.titleOverride,
+      language: body.language,
+      describeImages: Boolean(body.describeImages),
+      includeFrontmatter: body.includeFrontmatter,
+    });
+    return c.json({ result });
   });
 
   // --------------------------------------------------------------------------

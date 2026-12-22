@@ -693,6 +693,69 @@ export const ForgedToolExecutionLogSchema = z.object({
 export type ForgedToolExecutionLog = z.infer<typeof ForgedToolExecutionLogSchema>;
 
 // ============================================================================
+// OmniDoc — Universal Pure-TS Markdown Converter (Phase 26)
+// ============================================================================
+
+export const OmniDocFormatSchema = z.enum([
+  "pdf",
+  "docx",
+  "xlsx",
+  "csv",
+  "pptx",
+  "epub",
+  "html",
+  "markdown",
+  "text",
+  "youtube",
+  "github",
+  "reddit",
+  "twitter",
+  "bluesky",
+  "hackernews",
+  "wikipedia",
+  "audio",
+  "video",
+  "image",
+]);
+export type OmniDocFormat = z.infer<typeof OmniDocFormatSchema>;
+
+export const OmniDocMetadataSchema = z.object({
+  title: z.string(),
+  format: OmniDocFormatSchema,
+  source: z.string(),
+  sourceKind: z.enum(["file", "url", "upload"]),
+  author: z.string().optional(),
+  siteName: z.string().optional(),
+  publishedAt: z.string().optional(),
+  language: z.string().optional(),
+  pageCount: z.number().int().nonnegative().optional(),
+  durationSeconds: z.number().nonnegative().optional(),
+  sheetNames: z.array(z.string()).optional(),
+  wordCount: z.number().int().nonnegative(),
+  charCount: z.number().int().nonnegative(),
+  tokenEstimate: z.number().int().nonnegative(),
+  warnings: z.array(z.string()).default([]),
+});
+export type OmniDocMetadata = z.infer<typeof OmniDocMetadataSchema>;
+
+export const OmniDocConvertResultSchema = z.object({
+  markdown: z.string(),
+  bodyMarkdown: z.string(),
+  metadata: OmniDocMetadataSchema,
+  savedVaultPath: z.string().nullable().default(null),
+});
+export type OmniDocConvertResult = z.infer<typeof OmniDocConvertResultSchema>;
+
+export const OmniDocCapabilitiesSchema = z.object({
+  formats: z.array(OmniDocFormatSchema),
+  whisperReady: z.boolean(),
+  whisperModel: z.string(),
+  hasFfmpeg: z.boolean(),
+  hasYtDlp: z.boolean(),
+});
+export type OmniDocCapabilities = z.infer<typeof OmniDocCapabilitiesSchema>;
+
+// ============================================================================
 // Artifacts / Live Canvas (Phase 13)
 // ============================================================================
 
@@ -1285,6 +1348,7 @@ export const ToolDescriptorSchema = z.object({
     "code",
     "workflows",
     "forged",
+    "documents",
   ]),
   readOnly: z.boolean(),
   requiresApproval: z.boolean(),

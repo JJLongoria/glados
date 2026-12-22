@@ -57,6 +57,25 @@ import { HitlGate } from "../engine/hitl.js";
 import { UserInputGate } from "../engine/user-input.js";
 import { ToolCatalog, type ToolExecutionContext } from "../tools/catalog.js";
 import { ToolForgeService } from "../tools/forge.js";
+import {
+  OmniDocService,
+  convertEpubBuffer,
+  convertHtmlToMarkdown,
+  convertPptxBuffer,
+  convertSpreadsheetBuffer,
+  formatBlueskyThreadJson,
+  formatFxTwitterJson,
+  formatGitHubIssueMarkdown,
+  formatGitHubRepoMarkdown,
+  formatHackerNewsTree,
+  formatRedditThreadJson,
+  formatYouTubeTranscriptMarkdown,
+  parseYouTubeChapters,
+  parseYouTubeTimedTextJson3,
+  parseYouTubeTimedTextXml,
+  parseYouTubeUrl,
+  slugifyFileName,
+} from "../docs/omnidoc.js";
 import { WorkflowEngine } from "../workflows/engine.js";
 import { createHonoApp } from "../server/app.js";
 
@@ -4829,6 +4848,348 @@ process.stdin.on("end", () => {
     const delHttp = await app.request("/api/forge/tools/no_caps_probe", { method: "DELETE" });
     expect(delHttp.status).toBe(200);
     expect(toolForge.getTool("no_caps_probe")).toBeUndefined();
+  });
+
+  it("converts Office (XLSX/CSV/PPTX), EPUB, HTML/Readability, YouTube, and Social sources via OmniDoc (Phase 26)", async () => {
+    const XLSX = await import("xlsx");
+    const JSZip = (await import("jszip")).default;
+
+    // 1. Multi-sheet XLSX workbook -> Markdown tables + page markers
+    const wb = XLSX.utils.book_new();
+    const sheet1 = XLSX.utils.aoa_to_sheet([
+      ["Componente", "Coste", "Estado"],
+      ["Portal Gun", 1200, "OK"],
+      ["Companion Cube", 45, "Incinerado"],
+    ]);
+    const sheet2 = XLSX.utils.aoa_to_sheet([
+      ["Clave", "Valor"],
+      ["Version", "v0.6"],
+    ]);
+    XLSX.utils.book_append_sheet(wb, sheet1, "Inventario");
+    XLSX.utils.book_append_sheet(wb, sheet2, "Meta");
+    const xlsxBuf = Buffer.from(XLSX.write(wb, { type: "buffer", bookType: "xlsx" }));
+    const xlsxOut = convertSpreadsheetBuffer(xlsxBuf, "aperture.xlsx");
+    expect(xlsxOut.format).toBe("xlsx");
+    expect(xlsxOut.sheetNames).toEqual(["Inventario", "Meta"]);
+    expect(xlsxOut.bodyMarkdown).toContain("<!-- page: 1 -->");
+    expect(xlsxOut.bodyMarkdown).toContain("| Portal Gun | 1200 | OK |");
+    expect(xlsxOut.bodyMarkdown).toContain("## Meta");
+
+    // 2. CSV -> Markdown table
+    const csvOut = convertSpreadsheetBuffer(Buffer.from("nombre,rol\nGLaDOS,IA\nChell,Sujeto\n"), "equipo.csv");
+    expect(csvOut.format).toBe("csv");
+    expect(csvOut.bodyMarkdown).toContain("| GLaDOS | IA |");
+
+    // 3. PPTX with slides + speaker notes (synthetic OOXML zip)
+    const pptZip = new JSZip();
+    pptZip.file(
+      "ppt/slides/slide1.xml",
+      `<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+        <p:cSld><p:spTree>
+          <p:sp><p:txBody><a:p><a:r><a:t>Arquitectura OmniDoc</a:t></a:r></a:p><a:p><a:r><a:t>100% TypeScript puro</a:t></a:r></a:p></p:txBody></p:sp>
+        </p:spTree></p:cSld>
+      </p:sld>`
+    );
+    pptZip.file(
+      "ppt/slides/_rels/slide1.xml.rels",
+      `<Relationships><Relationship Target="../notesSlides/notesSlide1.xml"/></Relationships>`
+    );
+    pptZip.file(
+      "ppt/notesSlides/notesSlide1.xml",
+      `<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+        <p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Recordar explicar cero Python</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld>
+      </p:notes>`
+    );
+    const pptxBuf = await pptZip.generateAsync({ type: "nodebuffer" });
+    const pptxOut = await convertPptxBuffer(pptxBuf, "deck.pptx");
+    expect(pptxOut.format).toBe("pptx");
+    expect(pptxOut.pageCount).toBe(1);
+    expect(pptxOut.bodyMarkdown).toContain("## Diapositiva 1: Arquitectura OmniDoc");
+    expect(pptxOut.bodyMarkdown).toContain("100% TypeScript puro");
+    expect(pptxOut.bodyMarkdown).toContain("Recordar explicar cero Python");
+
+    // 4. EPUB with OPF manifest + spine order
+    const epubZip = new JSZip();
+    epubZip.file(
+      "META-INF/container.xml",
+      `<container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>`
+    );
+    epubZip.file(
+      "OEBPS/content.opf",
+      `<package xmlns:dc="http://purl.org/dc/elements/1.1/">
+        <metadata><dc:title>Manual de Aperture</dc:title><dc:creator>Cave Johnson</dc:creator></metadata>
+        <manifest>
+          <item id="c1" href="ch1.xhtml"/>
+          <item id="c2" href="ch2.xhtml"/>
+        </manifest>
+        <spine><itemref idref="c1"/><itemref idref="c2"/></spine>
+      </package>`
+    );
+    epubZip.file("OEBPS/ch1.xhtml", `<html><body><h1>Capítulo 1</h1><p>Bienvenidos al laboratorio.</p></body></html>`);
+    epubZip.file("OEBPS/ch2.xhtml", `<html><body><h1>Capítulo 2</h1><p>Geles de propulsión.</p></body></html>`);
+    const epubBuf = await epubZip.generateAsync({ type: "nodebuffer" });
+    const epubOut = await convertEpubBuffer(epubBuf, "manual.epub");
+    expect(epubOut.title).toBe("Manual de Aperture");
+    expect(epubOut.author).toBe("Cave Johnson");
+    expect(epubOut.pageCount).toBe(2);
+    expect(epubOut.bodyMarkdown).toContain("<!-- page: 1 -->");
+    expect(epubOut.bodyMarkdown).toContain("Geles de propulsión");
+
+    // 5. HTML / Readability + OpenGraph + GFM Table
+    const htmlOut = convertHtmlToMarkdown(
+      `<!doctype html><html><head>
+        <title>Artículo Técnico</title>
+        <meta property="og:site_name" content="Aperture Blog"/>
+        <meta name="author" content="Dr. Rattmann"/>
+      </head><body>
+        <nav>Menu ruido</nav>
+        <article>
+          <h1>Guía de Portales</h1>
+          <p>Contenido principal extenso para que Readability extraiga el artículo completo sin ruido de navegación.</p>
+          <p>Segunda línea con más detalles técnicos sobre conservación del momento lineal en cámaras de pruebas.</p>
+          <table><tr><th>Gel</th><th>Efecto</th></tr><tr><td>Azul</td><td>Rebote</td></tr></table>
+        </article>
+      </body></html>`,
+      "https://example.com/portales"
+    );
+    expect(htmlOut.author).toBe("Dr. Rattmann");
+    expect(htmlOut.siteName).toBe("Aperture Blog");
+    expect(htmlOut.bodyMarkdown).toContain("conservación del momento");
+    expect(htmlOut.bodyMarkdown).toContain("| Azul | Rebote |");
+
+    // 6. YouTube URL parsing, chapters, timedtext XML, and Markdown assembly
+    expect(parseYouTubeUrl("https://youtu.be/dQw4w9WgXcQ?t=10")?.videoId).toBe("dQw4w9WgXcQ");
+    expect(parseYouTubeUrl("https://www.youtube.com/shorts/abcdefghijk")?.videoId).toBe("abcdefghijk");
+    const chapters = parseYouTubeChapters("00:00 Intro\n01:15 Demo en vivo\n05:00 Conclusiones");
+    expect(chapters).toHaveLength(3);
+    const cues = parseYouTubeTimedTextXml(
+      `<transcript><text start="2.5" dur="3.0">Hola &amp; bienvenidos</text><text start="80.0" dur="4.0">Probando OmniDoc</text></transcript>`
+    );
+    expect(cues).toHaveLength(2);
+    const json3Cues = parseYouTubeTimedTextJson3(
+      JSON.stringify({
+        events: [
+          { tStartMs: 1500, segs: [{ utf8: "Hola " }, { utf8: "desde json3" }] },
+          { tStartMs: 5000, segs: [{ utf8: "\n" }] },
+        ],
+      })
+    );
+    expect(json3Cues).toEqual([{ startSeconds: 1.5, text: "Hola desde json3" }]);
+    // Word-boundary filename slug never chops a word mid-way
+    const cleanSlug = slugifyFileName(
+      'Rufián: "Es bastante probable que el Gobierno del PP y Vox indulte a Fernández Díaz"',
+      72
+    );
+    expect(cleanSlug).toBe("Rufian-Es-bastante-probable-que-el-Gobierno-del-PP-y-Vox-indulte-a");
+    const ytMd = formatYouTubeTranscriptMarkdown({
+      videoId: "dQw4w9WgXcQ",
+      title: "Demo GLaDOS",
+      author: "Aperture Channel",
+      durationSeconds: 365,
+      description: "00:00 Intro\n01:15 Demo en vivo",
+      cues,
+      captionLanguage: "es",
+    });
+    expect(ytMd).toContain("### Intro [00:00]");
+    expect(ytMd).toContain("### Demo en vivo [01:15]");
+    expect(ytMd).toContain("Hola & bienvenidos");
+
+    // 7. Social Media & GitHub pure formatters
+    const redditOut = formatRedditThreadJson(
+      [
+        {
+          data: {
+            children: [
+              {
+                data: {
+                  title: "Local AI OS",
+                  subreddit_name_prefixed: "r/LocalLLaMA",
+                  author: "juanjo",
+                  score: 420,
+                  num_comments: 2,
+                  selftext: "Probando GLaDOS",
+                },
+              },
+            ],
+          },
+        },
+        {
+          data: {
+            children: [{ kind: "t1", data: { author: "dev1", score: 15, body: "¡Brutal!" } }],
+          },
+        },
+      ],
+      "https://reddit.com/r/LocalLLaMA/comments/abc/local_ai/"
+    );
+    expect(redditOut.bodyMarkdown).toContain("r/LocalLLaMA");
+    expect(redditOut.bodyMarkdown).toContain("**u/dev1** (15 pts): ¡Brutal!");
+
+    const xOut = formatFxTwitterJson(
+      {
+        tweet: {
+          text: "GLaDOS v0.6 ya convierte todo a Markdown",
+          likes: 99,
+          author: { name: "Aperture", screen_name: "aperture" },
+        },
+      },
+      "https://x.com/aperture/status/12345"
+    );
+    expect(xOut.format).toBe("twitter");
+    expect(xOut.bodyMarkdown).toContain("@aperture");
+
+    const bskyOut = formatBlueskyThreadJson(
+      {
+        thread: {
+          post: {
+            author: { displayName: "Chell", handle: "chell.bsky.social" },
+            record: { text: "Hola Bluesky!" },
+            likeCount: 12,
+          },
+          replies: [
+            { post: { author: { handle: "wheatley.bsky.social" }, record: { text: "Respuesta" }, likeCount: 3 } },
+          ],
+        },
+      },
+      "https://bsky.app/profile/chell.bsky.social/post/xyz"
+    );
+    expect(bskyOut.bodyMarkdown).toContain("Hola Bluesky!");
+    expect(bskyOut.bodyMarkdown).toContain("@wheatley.bsky.social");
+
+    const hnOut = formatHackerNewsTree(
+      { id: 1, title: "Show HN: GLaDOS", by: "kanko", score: 150, url: "https://example.com" },
+      [{ by: "reader", text: "<p>Looks awesome!</p>", depth: 0 }],
+      "https://news.ycombinator.com/item?id=1"
+    );
+    expect(hnOut.bodyMarkdown).toContain("Show HN: GLaDOS");
+    expect(hnOut.bodyMarkdown).toContain("Looks awesome!");
+
+    const ghRepo = formatGitHubRepoMarkdown(
+      { full_name: "aperture/glados", stargazers_count: 9001, language: "TypeScript" },
+      "## Install\nnpm start"
+    );
+    expect(ghRepo.bodyMarkdown).toContain("aperture/glados");
+    expect(ghRepo.bodyMarkdown).toContain("npm start");
+
+    const ghIssue = formatGitHubIssueMarkdown(
+      { number: 42, title: "Add OmniDoc", state: "open", user: { login: "kanko" }, body: "Need universal MD" },
+      [{ user: { login: "glados" }, body: "Done!" }]
+    );
+    expect(ghIssue.bodyMarkdown).toContain("Issue #42: Add OmniDoc");
+    expect(ghIssue.bodyMarkdown).toContain("Done!");
+
+    // 8. End-to-end tool `doc_convert_to_markdown` + Plan Mode guard + Vault save + REST API
+    const paths = resolveGladosPaths(tmpDir);
+    const secrets = new SecretsStore(paths.secretsFile);
+    const oauthManager = new OAuthManager(secrets);
+    const configStore = new ConfigStore(paths, secrets, oauthManager);
+    db = new GladosDatabase(paths.dbFile);
+    vault = new VaultService(configStore.get().vaultPath, db);
+    const registry = new AgentRegistry(paths.agentsDir, vault, configStore);
+    const hitl = new HitlGate();
+    const omniDoc = new OmniDocService({ vault, configStore });
+    const toolCatalog = new ToolCatalog(vault, registry, hitl);
+    toolCatalog.setDatabase(db);
+    toolCatalog.setOmniDoc(omniDoc);
+    const modelResolver = new ModelResolver(configStore, secrets, oauthManager);
+
+    const samplePptxPath = path.join(configStore.get().workspacePath, "demo-deck.pptx");
+    fs.mkdirSync(path.dirname(samplePptxPath), { recursive: true });
+    fs.writeFileSync(samplePptxPath, pptxBuf);
+
+    const makeCtx = (planMode = false): ToolExecutionContext => ({
+      sessionId: "sess-26",
+      runId: "run-26",
+      workspaceRoot: configStore.get().workspacePath,
+      permissionMode: "auto",
+      desktopMode: "off",
+      planMode,
+      readFiles: new Map(),
+      emit: () => {},
+      depth: 0,
+      runChildAgent: async () => "ok",
+    });
+
+    // Plan Mode allows read-only conversion, blocks saveToVault=true
+    const planRead = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("doc_convert_to_markdown")!,
+      { source: "demo-deck.pptx", saveToVault: false },
+      makeCtx(true)
+    );
+    expect(planRead.isError).toBe(false);
+    expect(JSON.parse(planRead.output).format).toBe("pptx");
+
+    const planWriteBlocked = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("doc_convert_to_markdown")!,
+      { source: "demo-deck.pptx", saveToVault: true },
+      makeCtx(true)
+    );
+    expect(planWriteBlocked.isError).toBe(true);
+    expect(planWriteBlocked.output).toContain("MODO PLAN");
+
+    // Normal mode converts and saves directly into Vault
+    const savedToolRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("doc_convert_to_markdown")!,
+      { source: "demo-deck.pptx", saveToVault: true, vaultFolder: "Inbox/OmniDoc" },
+      makeCtx(false)
+    );
+    expect(savedToolRes.isError).toBe(false);
+    const savedJson = JSON.parse(savedToolRes.output) as { savedVaultPath: string; markdown: string };
+    expect(savedJson.savedVaultPath).toMatch(/^Inbox\/OmniDoc\/demo-deck\.md$/);
+    expect(vault.readNote(savedJson.savedVaultPath)?.content).toContain("Recordar explicar cero Python");
+
+    // 9. REST /api/omnidoc/capabilities, /api/omnidoc/convert, and upgraded /api/chat/attachments
+    const app = createHonoApp({
+      configStore,
+      secrets,
+      oauthManager,
+      database: db,
+      vault,
+      modelResolver,
+      agentRegistry: registry,
+      toolCatalog,
+      omniDoc,
+      hitlGate: hitl,
+    });
+
+    const capsRes = await app.request("/api/omnidoc/capabilities");
+    expect(capsRes.status).toBe(200);
+    const capsJson = (await capsRes.json()) as { capabilities: { formats: string[] } };
+    expect(capsJson.capabilities.formats).toContain("youtube");
+    expect(capsJson.capabilities.formats).toContain("pptx");
+
+    const convHttp = await app.request("/api/omnidoc/convert", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        fileName: "reporte.xlsx",
+        dataBase64: xlsxBuf.toString("base64"),
+        saveToVault: true,
+        vaultFolder: "Inbox/Excel",
+      }),
+    });
+    expect(convHttp.status).toBe(200);
+    const convJson = (await convHttp.json()) as {
+      result: { savedVaultPath: string; metadata: { format: string } };
+    };
+    expect(convJson.result.metadata.format).toBe("xlsx");
+    expect(convJson.result.savedVaultPath).toBe("Inbox/Excel/reporte.md");
+
+    const attHttp = await app.request("/api/chat/attachments", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "slides.pptx",
+        mimeType: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        dataBase64: pptxBuf.toString("base64"),
+      }),
+    });
+    expect(attHttp.status).toBe(200);
+    const attJson = (await attHttp.json()) as {
+      format: string;
+      attachment: { textContent: string };
+    };
+    expect(attJson.format).toBe("pptx");
+    expect(attJson.attachment.textContent).toContain("Arquitectura OmniDoc");
   });
 });
 
