@@ -17,6 +17,10 @@ import type {
   FileCheckpoint,
   FinOpsSummary,
   GlobalSearchChatHit,
+  OmniDocFormat,
+  PageIndexDoc,
+  PageIndexNodeDetail,
+  PageIndexNodeSummary,
   PlanComment,
   PlanStatus,
   PlanStep,
@@ -503,6 +507,47 @@ export class GladosDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_workflow_runs_session_created
         ON workflow_runs(session_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS page_index_docs (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        source TEXT NOT NULL,
+        format TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        page_count INTEGER NOT NULL DEFAULT 0,
+        node_count INTEGER NOT NULL DEFAULT 0,
+        word_count INTEGER NOT NULL DEFAULT 0,
+        token_estimate INTEGER NOT NULL DEFAULT 0,
+        summarizer_mode TEXT NOT NULL DEFAULT 'extractive',
+        vault_path TEXT,
+        project_id TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_page_index_docs_updated
+        ON page_index_docs(updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS page_index_nodes (
+        id TEXT PRIMARY KEY,
+        doc_id TEXT NOT NULL REFERENCES page_index_docs(id) ON DELETE CASCADE,
+        node_id TEXT NOT NULL,
+        parent_node_id TEXT,
+        order_index INTEGER NOT NULL,
+        level INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        page_start INTEGER,
+        page_end INTEGER,
+        token_estimate INTEGER NOT NULL DEFAULT 0,
+        summary TEXT NOT NULL DEFAULT '',
+        content TEXT NOT NULL DEFAULT ''
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_page_index_nodes_doc_order
+        ON page_index_nodes(doc_id, order_index ASC);
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_page_index_nodes_doc_nodeid
+        ON page_index_nodes(doc_id, node_id);
     `);
 
     // Idempotent column migrations for existing SQLite databases
@@ -2677,6 +2722,182 @@ export class GladosDatabase {
 
   deleteWorkflowRun(id: string): boolean {
     const res = this.db.prepare(`DELETE FROM workflow_runs WHERE id = ?`).run(id);
+    return Number(res.changes) > 0;
+  }
+
+  // ==========================================================================
+  // PageIndex — Vectorless Hierarchical Document Tree RAG (Phase 27)
+  // ==========================================================================
+
+  private mapPageIndexDocRow(row: Record<string, unknown>): PageIndexDoc {
+    return {
+      id: String(row.id),
+      title: String(row.title),
+      source: String(row.source),
+      format: String(row.format) as OmniDocFormat,
+      summary: String(row.summary ?? ""),
+      pageCount: Number(row.page_count ?? 0),
+      nodeCount: Number(row.node_count ?? 0),
+      wordCount: Number(row.word_count ?? 0),
+      tokenEstimate: Number(row.token_estimate ?? 0),
+      summarizerMode:
+        row.summarizer_mode === "llm" ? "llm" : "extractive",
+      vaultPath: row.vault_path ? String(row.vault_path) : null,
+      projectId: row.project_id ? String(row.project_id) : null,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  savePageIndexDoc(doc: PageIndexDoc, nodes: PageIndexNodeDetail[]): void {
+    this.db.exec("BEGIN");
+    try {
+      this.db
+        .prepare(
+          `INSERT OR REPLACE INTO page_index_docs
+           (id, title, source, format, summary, page_count, node_count, word_count, token_estimate,
+            summarizer_mode, vault_path, project_id, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          doc.id,
+          doc.title,
+          doc.source,
+          doc.format,
+          doc.summary,
+          doc.pageCount,
+          doc.nodeCount,
+          doc.wordCount,
+          doc.tokenEstimate,
+          doc.summarizerMode,
+          doc.vaultPath ?? null,
+          doc.projectId ?? null,
+          doc.createdAt,
+          doc.updatedAt
+        );
+
+      this.db.prepare(`DELETE FROM page_index_nodes WHERE doc_id = ?`).run(doc.id);
+
+      const insertNode = this.db.prepare(
+        `INSERT INTO page_index_nodes
+         (id, doc_id, node_id, parent_node_id, order_index, level, title,
+          page_start, page_end, token_estimate, summary, content)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+
+      for (const n of nodes) {
+        insertNode.run(
+          n.id,
+          doc.id,
+          n.nodeId,
+          n.parentNodeId ?? null,
+          n.orderIndex,
+          n.level,
+          n.title,
+          n.pageStart ?? null,
+          n.pageEnd ?? null,
+          n.tokenEstimate,
+          n.summary,
+          n.content
+        );
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  listPageIndexDocs(filter?: { projectId?: string }): PageIndexDoc[] {
+    const rows = filter?.projectId
+      ? (this.db
+          .prepare(
+            `SELECT * FROM page_index_docs WHERE project_id = ? ORDER BY updated_at DESC`
+          )
+          .all(filter.projectId) as unknown as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare(`SELECT * FROM page_index_docs ORDER BY updated_at DESC`)
+          .all() as unknown as Array<Record<string, unknown>>);
+    return rows.map((r) => this.mapPageIndexDocRow(r));
+  }
+
+  getPageIndexDoc(id: string): PageIndexDoc | undefined {
+    const row = this.db
+      .prepare(`SELECT * FROM page_index_docs WHERE id = ?`)
+      .get(id) as unknown as Record<string, unknown> | undefined;
+    return row ? this.mapPageIndexDocRow(row) : undefined;
+  }
+
+  listPageIndexNodes(docId: string, includeContent: true): PageIndexNodeDetail[];
+  listPageIndexNodes(docId: string, includeContent?: false): PageIndexNodeSummary[];
+  listPageIndexNodes(
+    docId: string,
+    includeContent = false
+  ): Array<PageIndexNodeSummary | PageIndexNodeDetail> {
+    const sql = includeContent
+      ? `SELECT id, doc_id, node_id, parent_node_id, order_index, level, title,
+                page_start, page_end, token_estimate, summary, content
+         FROM page_index_nodes WHERE doc_id = ? ORDER BY order_index ASC`
+      : `SELECT id, doc_id, node_id, parent_node_id, order_index, level, title,
+                page_start, page_end, token_estimate, summary
+         FROM page_index_nodes WHERE doc_id = ? ORDER BY order_index ASC`;
+    const rows = this.db.prepare(sql).all(docId) as unknown as Array<Record<string, unknown>>;
+    return rows.map((r) => {
+      const base: PageIndexNodeSummary = {
+        id: String(r.id),
+        docId: String(r.doc_id),
+        nodeId: String(r.node_id),
+        parentNodeId: r.parent_node_id ? String(r.parent_node_id) : null,
+        orderIndex: Number(r.order_index ?? 0),
+        level: Number(r.level ?? 1),
+        title: String(r.title ?? ""),
+        pageStart: r.page_start !== null && r.page_start !== undefined ? Number(r.page_start) : null,
+        pageEnd: r.page_end !== null && r.page_end !== undefined ? Number(r.page_end) : null,
+        tokenEstimate: Number(r.token_estimate ?? 0),
+        summary: String(r.summary ?? ""),
+      };
+      if (includeContent) {
+        return {
+          ...base,
+          content: String(r.content ?? ""),
+        } satisfies PageIndexNodeDetail;
+      }
+      return base;
+    });
+  }
+
+  getPageIndexNodesByIds(docId: string, nodeIds: string[]): PageIndexNodeDetail[] {
+    if (nodeIds.length === 0) return [];
+    const cleanIds = [...new Set(nodeIds.map((id) => id.trim()).filter(Boolean))];
+    if (cleanIds.length === 0) return [];
+    const placeholders = cleanIds.map(() => "?").join(", ");
+    const rows = this.db
+      .prepare(
+        `SELECT id, doc_id, node_id, parent_node_id, order_index, level, title,
+                page_start, page_end, token_estimate, summary, content
+         FROM page_index_nodes
+         WHERE doc_id = ? AND node_id IN (${placeholders})
+         ORDER BY order_index ASC`
+      )
+      .all(docId, ...cleanIds) as unknown as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      docId: String(r.doc_id),
+      nodeId: String(r.node_id),
+      parentNodeId: r.parent_node_id ? String(r.parent_node_id) : null,
+      orderIndex: Number(r.order_index ?? 0),
+      level: Number(r.level ?? 1),
+      title: String(r.title ?? ""),
+      pageStart: r.page_start !== null && r.page_start !== undefined ? Number(r.page_start) : null,
+      pageEnd: r.page_end !== null && r.page_end !== undefined ? Number(r.page_end) : null,
+      tokenEstimate: Number(r.token_estimate ?? 0),
+      summary: String(r.summary ?? ""),
+      content: String(r.content ?? ""),
+    }));
+  }
+
+  deletePageIndexDoc(id: string): boolean {
+    const res = this.db.prepare(`DELETE FROM page_index_docs WHERE id = ?`).run(id);
     return Number(res.changes) > 0;
   }
 }

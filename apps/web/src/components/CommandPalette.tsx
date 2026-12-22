@@ -8,6 +8,7 @@ import {
   Cpu,
   FileText,
   FolderKanban,
+  FolderTree,
   Hammer,
   Layers,
   Loader2,
@@ -28,6 +29,7 @@ export type PaletteAction =
   | { kind: "navigate"; tab: "chat" | "projects" | "vault" | "agents" | "skills" | "forge" | "mcp" | "cron" | "channels" | "models" | "settings" }
   | { kind: "open_vault_note"; path: string }
   | { kind: "open_vault_graph" }
+  | { kind: "open_pageindex_library" }
   | { kind: "open_chat_session"; sessionId: string }
   | { kind: "new_chat" }
   | { kind: "consolidate_memory" }
@@ -153,6 +155,15 @@ export function CommandPalette({
         icon: Network,
         accent: "text-[#00c8ff]",
         action: { kind: "open_vault_graph" },
+      },
+      {
+        id: "act-pageindex-library",
+        group: "Acciones rápidas",
+        title: "Abrir Biblioteca PageIndex (RAG por árbol)",
+        subtitle: "Indexa documentos largos y consúltalos por razonamiento sin vectores",
+        icon: FolderTree,
+        accent: "text-[#ff8c1a]",
+        action: { kind: "open_pageindex_library" },
       },
     ];
 

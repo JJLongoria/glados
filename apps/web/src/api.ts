@@ -43,6 +43,10 @@ import type {
   OAuthFlowState,
   OmniDocCapabilities,
   OmniDocConvertResult,
+  PageIndexDoc,
+  PageIndexNodeDetail,
+  PageIndexNodeSummary,
+  PageIndexQueryResult,
   PendingRewindUndo,
   PermissionMode,
   PlanComment,
@@ -1357,11 +1361,16 @@ export const api = {
     language?: string;
     describeImages?: boolean;
     includeFrontmatter?: boolean;
+    indexPageIndex?: boolean;
+    useLlmSummaries?: boolean;
   }) =>
-    requestJson<{ result: OmniDocConvertResult }>("/api/omnidoc/convert", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
+    requestJson<{ result: OmniDocConvertResult; pageIndexDoc?: PageIndexDoc | null }>(
+      "/api/omnidoc/convert",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
 
   convertOmniDocFile: async (
     file: File,
@@ -1372,10 +1381,67 @@ export const api = {
       language?: string;
       describeImages?: boolean;
       includeFrontmatter?: boolean;
+      indexPageIndex?: boolean;
+      useLlmSummaries?: boolean;
     }
-  ): Promise<{ result: OmniDocConvertResult }> => {
+  ): Promise<{ result: OmniDocConvertResult; pageIndexDoc?: PageIndexDoc | null }> => {
     const prepared = await prepareOmniDocUploadFile(file);
-    return requestJson<{ result: OmniDocConvertResult }>("/api/omnidoc/convert", {
+    return requestJson<{ result: OmniDocConvertResult; pageIndexDoc?: PageIndexDoc | null }>(
+      "/api/omnidoc/convert",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          fileName: prepared.fileName,
+          mimeType: prepared.mimeType,
+          dataBase64: prepared.dataBase64,
+          ...opts,
+        }),
+      }
+    );
+  },
+
+  listPageIndexDocs: (projectId?: string) => {
+    const qs = projectId ? `?projectId=${encodeURIComponent(projectId)}` : "";
+    return requestJson<{ docs: PageIndexDoc[] }>(`/api/pageindex/docs${qs}`);
+  },
+
+  indexPageIndexDoc: (payload: {
+    source?: string;
+    vaultNotePath?: string;
+    markdown?: string;
+    title?: string;
+    projectId?: string | null;
+    saveToVault?: boolean;
+    vaultFolder?: string;
+    language?: string;
+    useLlmSummaries?: boolean;
+  }) =>
+    requestJson<{
+      doc: PageIndexDoc;
+      tree: PageIndexNodeSummary[];
+      flatNodes: PageIndexNodeSummary[];
+    }>("/api/pageindex/index", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  indexPageIndexFile: async (
+    file: File,
+    opts?: {
+      title?: string;
+      projectId?: string | null;
+      saveToVault?: boolean;
+      vaultFolder?: string;
+      language?: string;
+      useLlmSummaries?: boolean;
+    }
+  ) => {
+    const prepared = await prepareOmniDocUploadFile(file);
+    return requestJson<{
+      doc: PageIndexDoc;
+      tree: PageIndexNodeSummary[];
+      flatNodes: PageIndexNodeSummary[];
+    }>("/api/pageindex/index", {
       method: "POST",
       body: JSON.stringify({
         fileName: prepared.fileName,
@@ -1385,6 +1451,35 @@ export const api = {
       }),
     });
   },
+
+  getPageIndexTree: (docId: string) =>
+    requestJson<{
+      doc: PageIndexDoc;
+      flatNodes: PageIndexNodeSummary[];
+      tree: PageIndexNodeSummary[];
+    }>(`/api/pageindex/docs/${encodeURIComponent(docId)}`),
+
+  getPageIndexNode: (docId: string, nodeId: string) =>
+    requestJson<{ node: PageIndexNodeDetail }>(
+      `/api/pageindex/docs/${encodeURIComponent(docId)}/nodes/${encodeURIComponent(nodeId)}`
+    ),
+
+  queryPageIndex: (payload: {
+    query: string;
+    docId?: string;
+    projectId?: string;
+    maxNodes?: number;
+    useLlm?: boolean;
+  }) =>
+    requestJson<{ result: PageIndexQueryResult }>("/api/pageindex/query", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  deletePageIndexDoc: (docId: string) =>
+    requestJson<{ ok: boolean }>(`/api/pageindex/docs/${encodeURIComponent(docId)}`, {
+      method: "DELETE",
+    }),
 
   transcribeAudio: async (pcm16: Int16Array, lang = "spanish") => {
     const body = pcm16.buffer.slice(

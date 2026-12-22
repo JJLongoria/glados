@@ -22,6 +22,7 @@ import { ToolResultStore } from "./engine/tool-result-store.js";
 import { ToolCatalog } from "./tools/catalog.js";
 import { ToolForgeService } from "./tools/forge.js";
 import { OmniDocService } from "./docs/omnidoc.js";
+import { PageIndexService } from "./docs/pageindex.js";
 import { SessionCompactor } from "./engine/compactor.js";
 import { ProjectManager } from "./projects/manager.js";
 import { CheckpointManager } from "./engine/checkpoints.js";
@@ -98,6 +99,12 @@ export function startGladosDaemon(options?: {
   const workflowEngine = new WorkflowEngine(paths.homeDir, database, modelCatalog);
   const toolForge = new ToolForgeService(paths.homeDir, vault);
   const omniDoc = new OmniDocService({ vault, stt, modelResolver, configStore });
+  const pageIndex = new PageIndexService(database, omniDoc, {
+    vault,
+    modelResolver,
+    agentRegistry,
+    configStore,
+  });
   const janitor = new JanitorService(paths, configStore, database, projectManager);
   janitor.startAutoSchedule();
   const reactEngine = new ReactEngine(
@@ -126,6 +133,7 @@ export function startGladosDaemon(options?: {
   toolCatalog.setUserInputGate(userInputGate);
   toolCatalog.setToolForge(toolForge);
   toolCatalog.setOmniDoc(omniDoc);
+  toolCatalog.setPageIndex(pageIndex);
 
   // Locate compiled web SPA (works in both src/ and dist/ execution)
   const webDistCandidates = [
@@ -225,6 +233,7 @@ export function startGladosDaemon(options?: {
     toolCatalog,
     toolForge,
     omniDoc,
+    pageIndex,
     hitlGate,
     userInputGate,
     stt,

@@ -42,6 +42,7 @@ import { searchSkillsSh } from "../skills/skills-sh.js";
 import type { ToolCatalog } from "../tools/catalog.js";
 import type { ToolForgeService } from "../tools/forge.js";
 import type { OmniDocService } from "../docs/omnidoc.js";
+import type { PageIndexService } from "../docs/pageindex.js";
 import type { HitlGate } from "../engine/hitl.js";
 import type { UserInputGate } from "../engine/user-input.js";
 import type { LocalWhisperStt } from "../voice/stt.js";
@@ -90,6 +91,7 @@ export interface AppDependencies {
   toolCatalog: ToolCatalog;
   toolForge?: ToolForgeService;
   omniDoc?: OmniDocService;
+  pageIndex?: PageIndexService;
   hitlGate: HitlGate;
   userInputGate?: UserInputGate;
   stt?: LocalWhisperStt;
@@ -2375,6 +2377,8 @@ export function createHonoApp(deps: AppDependencies): Hono {
     language: z.string().optional(),
     describeImages: z.boolean().optional(),
     includeFrontmatter: z.boolean().optional(),
+    indexPageIndex: z.boolean().optional(),
+    useLlmSummaries: z.boolean().optional(),
   });
 
   app.get("/api/omnidoc/capabilities", async (c) => {
@@ -2407,7 +2411,110 @@ export function createHonoApp(deps: AppDependencies): Hono {
       describeImages: Boolean(body.describeImages),
       includeFrontmatter: body.includeFrontmatter,
     });
+
+    let pageIndexDoc = null;
+    if (body.indexPageIndex && deps.pageIndex) {
+      const indexed = await deps.pageIndex.indexDocument({
+        markdown: result.bodyMarkdown,
+        title: result.metadata.title,
+        source: result.metadata.source,
+        format: result.metadata.format,
+        useLlmSummaries: Boolean(body.useLlmSummaries),
+      });
+      pageIndexDoc = indexed.doc;
+    }
+
+    return c.json({ result, pageIndexDoc });
+  });
+
+  // --------------------------------------------------------------------------
+  // PageIndex — Native Vectorless Reasoning-Based Tree RAG (Phase 27)
+  // --------------------------------------------------------------------------
+
+  const PageIndexIndexBodySchema = z.object({
+    source: z.string().optional(),
+    fileName: z.string().optional(),
+    mimeType: z.string().optional(),
+    dataBase64: z.string().optional(),
+    vaultNotePath: z.string().optional(),
+    markdown: z.string().optional(),
+    title: z.string().optional(),
+    projectId: z.string().nullable().optional(),
+    saveToVault: z.boolean().optional(),
+    vaultFolder: z.string().optional(),
+    language: z.string().optional(),
+    useLlmSummaries: z.boolean().optional(),
+  });
+
+  const PageIndexQueryBodySchema = z.object({
+    query: z.string().min(1).max(2000),
+    docId: z.string().optional(),
+    projectId: z.string().optional(),
+    maxNodes: z.number().int().min(1).max(10).optional(),
+    useLlm: z.boolean().optional(),
+  });
+
+  app.get("/api/pageindex/docs", (c) => {
+    if (!deps.pageIndex) return c.json({ docs: [] });
+    const projectId = c.req.query("projectId") || undefined;
+    return c.json({ docs: deps.pageIndex.listDocs(projectId ? { projectId } : undefined) });
+  });
+
+  app.post("/api/pageindex/index", async (c) => {
+    if (!deps.pageIndex) return c.json({ error: "PageIndex service not initialized" }, 503);
+    const body = PageIndexIndexBodySchema.parse(await c.req.json());
+    let buffer: Buffer | undefined;
+    if (body.dataBase64) {
+      const clean = body.dataBase64.replace(/^data:[^;]+;base64,/, "").trim();
+      buffer = Buffer.from(clean, "base64");
+      if (buffer.byteLength > 25 * 1024 * 1024) {
+        return c.json({ error: "Archivo demasiado grande (máximo 25 MB)." }, 413);
+      }
+    }
+    const indexed = await deps.pageIndex.indexDocument({
+      source: body.source,
+      buffer,
+      fileName: body.fileName,
+      mimeType: body.mimeType,
+      vaultNotePath: body.vaultNotePath,
+      markdown: body.markdown,
+      title: body.title,
+      workspaceRoot: deps.configStore.get().workspacePath,
+      projectId: body.projectId ?? null,
+      saveToVault: Boolean(body.saveToVault),
+      vaultFolder: body.vaultFolder,
+      language: body.language,
+      useLlmSummaries: Boolean(body.useLlmSummaries),
+    });
+    return c.json(indexed);
+  });
+
+  app.get("/api/pageindex/docs/:id", (c) => {
+    if (!deps.pageIndex) return c.json({ error: "PageIndex service not initialized" }, 503);
+    const data = deps.pageIndex.getTree(c.req.param("id"));
+    if (!data) return c.json({ error: "PageIndex document not found" }, 404);
+    return c.json(data);
+  });
+
+  app.get("/api/pageindex/docs/:id/nodes/:nodeId", (c) => {
+    if (!deps.pageIndex) return c.json({ error: "PageIndex service not initialized" }, 503);
+    const nodes = deps.pageIndex.readNodes(c.req.param("id"), [c.req.param("nodeId")]);
+    if (!nodes[0]) return c.json({ error: "PageIndex node not found" }, 404);
+    return c.json({ node: nodes[0] });
+  });
+
+  app.post("/api/pageindex/query", async (c) => {
+    if (!deps.pageIndex) return c.json({ error: "PageIndex service not initialized" }, 503);
+    const body = PageIndexQueryBodySchema.parse(await c.req.json());
+    const result = await deps.pageIndex.query(body);
     return c.json({ result });
+  });
+
+  app.delete("/api/pageindex/docs/:id", (c) => {
+    if (!deps.pageIndex) return c.json({ error: "PageIndex service not initialized" }, 503);
+    const ok = deps.pageIndex.deleteDoc(c.req.param("id"));
+    if (!ok) return c.json({ error: "PageIndex document not found" }, 404);
+    return c.json({ ok: true });
   });
 
   // --------------------------------------------------------------------------

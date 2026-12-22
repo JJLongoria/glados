@@ -425,6 +425,15 @@ export function App() {
             "push"
           );
           break;
+        case "open_pageindex_library":
+          rememberedRouteRef.current.vaultMode = "library";
+          setTab("vault");
+          setVaultModeRequest({ mode: "library", nonce: Date.now() });
+          syncBrowserUrl(
+            { tab: "vault", notePath: rememberedRouteRef.current.vaultNote, vaultMode: "library" },
+            "push"
+          );
+          break;
         case "open_chat_session":
           rememberedRouteRef.current.chatSessionId = action.sessionId;
           setTab("chat");

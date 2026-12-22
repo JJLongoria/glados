@@ -39,6 +39,7 @@ export function OmniDocImportModal({
   const [titleOverride, setTitleOverride] = useState("");
   const [language, setLanguage] = useState("es");
   const [describeImages, setDescribeImages] = useState(true);
+  const [indexPageIndex, setIndexPageIndex] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
 
   const [busy, setBusy] = useState(false);
@@ -72,6 +73,7 @@ export function OmniDocImportModal({
           titleOverride: titleOverride.trim() || undefined,
           language,
           describeImages,
+          indexPageIndex: saveToVault ? indexPageIndex : false,
         });
       } else {
         const cleanUrl = url.trim();
@@ -85,6 +87,7 @@ export function OmniDocImportModal({
           titleOverride: titleOverride.trim() || undefined,
           language,
           describeImages,
+          indexPageIndex: saveToVault ? indexPageIndex : false,
         });
       }
 
@@ -291,15 +294,26 @@ export function OmniDocImportModal({
             </div>
           </div>
 
-          <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={describeImages}
-              onChange={(e) => setDescribeImages(e.target.checked)}
-              className="accent-[#00c8ff]"
-            />
-            Describir y extraer texto (OCR) en imágenes con el modelo multimodal activo
-          </label>
+          <div className="flex flex-col gap-1.5">
+            <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={describeImages}
+                onChange={(e) => setDescribeImages(e.target.checked)}
+                className="accent-[#00c8ff]"
+              />
+              Describir y extraer texto (OCR) en imágenes con el modelo multimodal activo
+            </label>
+            <label className="inline-flex items-center gap-2 text-xs text-cyan-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={indexPageIndex}
+                onChange={(e) => setIndexPageIndex(e.target.checked)}
+                className="accent-[#ff8c1a]"
+              />
+              Indexar también en Biblioteca PageIndex (RAG sin vectores por árbol jerárquico)
+            </label>
+          </div>
 
           {error && (
             <div className="p-3 rounded-xl bg-red-950/60 border border-red-700/60 text-xs text-red-200 flex items-center gap-2">

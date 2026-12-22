@@ -93,6 +93,11 @@ export const ALL_GLADOS_TOOLS = [
   "tool_forge_test",
   "tool_forge_toggle",
   "doc_convert_to_markdown",
+  "pageindex_list_docs",
+  "pageindex_index_doc",
+  "pageindex_get_tree",
+  "pageindex_read_nodes",
+  "pageindex_query",
 ] as const;
 
 const SYSTEM_COMPACTOR_INSTRUCTIONS = [
@@ -118,9 +123,18 @@ const SYSTEM_MEMORY_CONSOLIDATOR_INSTRUCTIONS = [
   "6. Al terminar, responde en español con un resumen breve (3-6 viñetas) indicando qué notas se crearon o actualizaron.",
 ].join("\n");
 
+const SYSTEM_INDEXER_INSTRUCTIONS = [
+  "Eres `system-indexer`, el Agente de Sistema interno de PageIndex en GLaDOS encargado de indexar documentos largos en árboles jerárquicos y navegarlos por razonamiento sin vectores.",
+  "Reglas estrictas:",
+  "1. Al resumir secciones de un documento, redacta resúmenes densos y fieles (1-2 frases) que conserven términos clave, cifras, nombres propios, tablas y conceptos técnicos para permitir una búsqueda exacta por árbol.",
+  "2. Al navegar un árbol de contenidos para responder una pregunta, selecciona únicamente los `nodeId` realmente relevantes y explica brevemente tu razonamiento.",
+  "3. Al sintetizar respuestas finales, cita siempre la sección y páginas exactas (`[nodeId · pág. X-Y]`) sin inventar nada fuera del texto leído.",
+].join("\n");
+
 export const SYSTEM_WORKER_NAMES = new Set([
   "system-compactor",
   "system-memory-consolidator",
+  "system-indexer",
 ]);
 
 /**
@@ -189,6 +203,19 @@ export class AgentRegistry {
           "vault_graph",
         ],
         instructions: SYSTEM_MEMORY_CONSOLIDATOR_INSTRUCTIONS,
+        isSystem: true,
+        kind: "system_worker",
+      },
+      {
+        name: "system-indexer",
+        displayName: "System Indexer (PageIndex)",
+        description:
+          "Agente de sistema interno encargado de resumir nodos de árboles PageIndex y navegar documentos largos mediante RAG sin vectores por razonamiento.",
+        model: assigned["system-indexer"]?.trim() || fallbackModel,
+        temperature: 0.1,
+        reasoningEffort: assignedEfforts["system-indexer"] ?? "low",
+        tools: [],
+        instructions: SYSTEM_INDEXER_INSTRUCTIONS,
         isSystem: true,
         kind: "system_worker",
       },

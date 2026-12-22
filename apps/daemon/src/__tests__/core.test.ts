@@ -76,6 +76,10 @@ import {
   parseYouTubeUrl,
   slugifyFileName,
 } from "../docs/omnidoc.js";
+import {
+  PageIndexService,
+  buildHierarchicalTreeFromMarkdown,
+} from "../docs/pageindex.js";
 import { WorkflowEngine } from "../workflows/engine.js";
 import { createHonoApp } from "../server/app.js";
 
@@ -5190,6 +5194,202 @@ process.stdin.on("end", () => {
     };
     expect(attJson.format).toBe("pptx");
     expect(attJson.attachment.textContent).toContain("Arquitectura OmniDoc");
+  });
+
+  it("indexes multi-page documents into hierarchical PageIndex trees, reads exact nodes, and answers vectorless queries with page citations (Phase 27)", async () => {
+    // 1. Pure deterministic tree builder with <!-- page: N --> markers, headings, and intact tables
+    const sampleDocMd = [
+      "<!-- page: 1 -->",
+      "# Manual Técnico de Aperture Science",
+      "Introducción general a los protocolos de seguridad y energía del centro de pruebas.",
+      "",
+      "<!-- page: 2 -->",
+      "## 1. Sistema de Energía y Reactores",
+      "El núcleo principal opera a 420 MW con refrigeración líquida de circuito cerrado.",
+      "",
+      "### 1.1 Protocolo de Apagado de Emergencia",
+      "En caso de sobrecarga superior a 500 MW, activar la válvula térmica B-17 en menos de 12 segundos.",
+      "",
+      "<!-- page: 3 -->",
+      "## 2. Tabla de Geles Experimentales",
+      "| Gel | Color | Propiedad Física | Temperatura Máxima |",
+      "| --- | --- | --- | --- |",
+      "| Repulsión | Azul | Rebote elástico 3x | 140 °C |",
+      "| Propulsión | Naranja | Fricción casi cero | 185 °C |",
+      "| Conversión | Blanco | Superficie conductora de portales | 220 °C |",
+      "",
+      "<!-- page: 4 -->",
+      "## 3. Presupuesto Anual y Contratos",
+      "El presupuesto de pruebas automatizadas asciende a 14.5 millones de dólares anuales.",
+    ].join("\n");
+
+    const built = buildHierarchicalTreeFromMarkdown(sampleDocMd, "Manual Aperture");
+    expect(built.pageCount).toBe(4);
+    expect(built.nodes.length).toBeGreaterThanOrEqual(5);
+    const rootNode = built.nodes[0]!;
+    expect(rootNode.nodeId).toBe("0001");
+    expect(rootNode.pageStart).toBe(1);
+    expect(rootNode.pageEnd).toBe(4);
+    const subProtocol = built.nodes.find((n) => n.title.includes("Protocolo de Apagado"));
+    expect(subProtocol?.nodeId).toBe("0001.01.01");
+    expect(subProtocol?.pageStart).toBe(2);
+
+    // 2. End-to-end PageIndexService + SQLite persistence + native tools + system-indexer worker
+    const paths = resolveGladosPaths(tmpDir);
+    const secrets = new SecretsStore(paths.secretsFile);
+    const oauthManager = new OAuthManager(secrets);
+    const configStore = new ConfigStore(paths, secrets, oauthManager);
+    db = new GladosDatabase(paths.dbFile);
+    vault = new VaultService(configStore.get().vaultPath, db);
+    const registry = new AgentRegistry(paths.agentsDir, vault, configStore);
+    expect(registry.listSystemWorkers().some((w) => w.name === "system-indexer")).toBe(true);
+
+    const hitl = new HitlGate();
+    const omniDoc = new OmniDocService({ vault, configStore });
+    const pageIndex = new PageIndexService(db, omniDoc, {
+      vault,
+      agentRegistry: registry,
+      configStore,
+    });
+    const toolCatalog = new ToolCatalog(vault, registry, hitl);
+    toolCatalog.setDatabase(db);
+    toolCatalog.setOmniDoc(omniDoc);
+    toolCatalog.setPageIndex(pageIndex);
+    const modelResolver = new ModelResolver(configStore, secrets, oauthManager);
+
+    const docFilePath = path.join(configStore.get().workspacePath, "manual-aperture.md");
+    fs.mkdirSync(path.dirname(docFilePath), { recursive: true });
+    fs.writeFileSync(docFilePath, sampleDocMd, "utf8");
+
+    const makeCtx = (planMode = false): ToolExecutionContext => ({
+      sessionId: "sess-27",
+      runId: "run-27",
+      workspaceRoot: configStore.get().workspacePath,
+      permissionMode: "auto",
+      desktopMode: "off",
+      planMode,
+      readFiles: new Map(),
+      emit: () => {},
+      depth: 0,
+      runChildAgent: async () => "ok",
+    });
+
+    // 3. Index via `pageindex_index_doc` tool
+    const idxRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("pageindex_index_doc")!,
+      { source: "manual-aperture.md", title: "Manual Técnico Aperture" },
+      makeCtx(false)
+    );
+    expect(idxRes.isError).toBe(false);
+    const idxJson = JSON.parse(idxRes.output) as {
+      docId: string;
+      pageCount: number;
+      nodeCount: number;
+      treePreview: string;
+    };
+    expect(idxJson.docId).toMatch(/^pidx-/);
+    expect(idxJson.pageCount).toBe(4);
+    expect(idxJson.treePreview).toContain("0001.01.01");
+
+    // 4. `pageindex_list_docs`, `pageindex_get_tree`, `pageindex_read_nodes` work even in Plan Mode!
+    const listRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("pageindex_list_docs")!,
+      {},
+      makeCtx(true)
+    );
+    expect(listRes.isError).toBe(false);
+    expect(listRes.output).toContain(idxJson.docId);
+
+    const treeRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("pageindex_get_tree")!,
+      { docId: idxJson.docId },
+      makeCtx(true)
+    );
+    expect(treeRes.isError).toBe(false);
+    expect(treeRes.output).toContain("Tabla de Geles Experimentales");
+    expect(treeRes.output).toContain("[pág. 3]");
+
+    // Read intact Markdown table node (zero broken chunk!)
+    const gelNode = pageIndex
+      .getTree(idxJson.docId)!
+      .flatNodes.find((n) => n.title.includes("Geles Experimentales"))!;
+    const readRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("pageindex_read_nodes")!,
+      { docId: idxJson.docId, nodeIds: [gelNode.nodeId] },
+      makeCtx(true)
+    );
+    expect(readRes.isError).toBe(false);
+    expect(readRes.output).toContain("| Propulsión | Naranja | Fricción casi cero | 185 °C |");
+
+    // 5. Vectorless tree-reasoning query via `pageindex_query` returns exact node + page citation!
+    const qRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("pageindex_query")!,
+      {
+        docId: idxJson.docId,
+        query: "¿Qué válvula activar en el protocolo de apagado de emergencia y en cuántos segundos?",
+        useLlm: false,
+      },
+      makeCtx(true)
+    );
+    expect(qRes.isError).toBe(false);
+    const qJson = JSON.parse(qRes.output) as {
+      mode: string;
+      selectedNodeIds: string[];
+      citations: Array<{ nodeId: string; pageStart: number | null; quote: string }>;
+      answer: string;
+    };
+    expect(qJson.mode).toBe("lexical_reasoning");
+    expect(qJson.selectedNodeIds).toContain("0001.01.01");
+    expect(qJson.citations[0]?.pageStart).toBe(2);
+    expect(qJson.answer).toContain("válvula térmica B-17");
+
+    // 6. REST API `/api/pageindex/*` + `/api/omnidoc/convert` with `indexPageIndex: true`
+    const app = createHonoApp({
+      configStore,
+      secrets,
+      oauthManager,
+      database: db,
+      vault,
+      modelResolver,
+      agentRegistry: registry,
+      toolCatalog,
+      omniDoc,
+      pageIndex,
+      hitlGate: hitl,
+    });
+
+    const listHttp = await app.request("/api/pageindex/docs");
+    expect(listHttp.status).toBe(200);
+    expect(((await listHttp.json()) as { docs: unknown[] }).docs.length).toBe(1);
+
+    const nodeHttp = await app.request(
+      `/api/pageindex/docs/${idxJson.docId}/nodes/${gelNode.nodeId}`
+    );
+    expect(nodeHttp.status).toBe(200);
+    expect(((await nodeHttp.json()) as { node: { content: string } }).node.content).toContain(
+      "Superficie conductora de portales"
+    );
+
+    const queryHttp = await app.request("/api/pageindex/query", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        query: "presupuesto anual pruebas automatizadas",
+        useLlm: false,
+      }),
+    });
+    expect(queryHttp.status).toBe(200);
+    const queryHttpJson = (await queryHttp.json()) as {
+      result: { citations: Array<{ pageStart: number | null }>; answer: string };
+    };
+    expect(queryHttpJson.result.citations[0]?.pageStart).toBe(4);
+    expect(queryHttpJson.result.answer).toContain("14.5 millones");
+
+    const delHttp = await app.request(`/api/pageindex/docs/${idxJson.docId}`, {
+      method: "DELETE",
+    });
+    expect(delHttp.status).toBe(200);
+    expect(pageIndex.listDocs()).toHaveLength(0);
   });
 });
 

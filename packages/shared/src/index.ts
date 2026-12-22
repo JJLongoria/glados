@@ -756,6 +756,83 @@ export const OmniDocCapabilitiesSchema = z.object({
 export type OmniDocCapabilities = z.infer<typeof OmniDocCapabilitiesSchema>;
 
 // ============================================================================
+// PageIndex — Native Vectorless Reasoning-Based Tree RAG (Phase 27)
+// ============================================================================
+
+export const PageIndexDocSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  source: z.string(),
+  format: OmniDocFormatSchema,
+  summary: z.string(),
+  pageCount: z.number().int().nonnegative(),
+  nodeCount: z.number().int().nonnegative(),
+  wordCount: z.number().int().nonnegative(),
+  tokenEstimate: z.number().int().nonnegative(),
+  summarizerMode: z.enum(["llm", "extractive"]).default("extractive"),
+  vaultPath: z.string().nullable().default(null),
+  projectId: z.string().nullable().default(null),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type PageIndexDoc = z.infer<typeof PageIndexDocSchema>;
+
+export interface PageIndexNodeSummary {
+  id: string;
+  docId: string;
+  nodeId: string;
+  parentNodeId: string | null;
+  orderIndex: number;
+  level: number;
+  title: string;
+  pageStart: number | null;
+  pageEnd: number | null;
+  tokenEstimate: number;
+  summary: string;
+  children?: PageIndexNodeSummary[];
+}
+
+export const PageIndexNodeDetailSchema = z.object({
+  id: z.string(),
+  docId: z.string(),
+  nodeId: z.string(),
+  parentNodeId: z.string().nullable(),
+  orderIndex: z.number().int().nonnegative(),
+  level: z.number().int().nonnegative(),
+  title: z.string(),
+  pageStart: z.number().int().positive().nullable(),
+  pageEnd: z.number().int().positive().nullable(),
+  tokenEstimate: z.number().int().nonnegative(),
+  summary: z.string(),
+  content: z.string(),
+});
+export type PageIndexNodeDetail = z.infer<typeof PageIndexNodeDetailSchema>;
+
+export const PageIndexCitationSchema = z.object({
+  docId: z.string(),
+  docTitle: z.string(),
+  nodeId: z.string(),
+  title: z.string(),
+  pageStart: z.number().int().positive().nullable(),
+  pageEnd: z.number().int().positive().nullable(),
+  quote: z.string(),
+  relevanceReason: z.string(),
+});
+export type PageIndexCitation = z.infer<typeof PageIndexCitationSchema>;
+
+export const PageIndexQueryResultSchema = z.object({
+  query: z.string(),
+  docIds: z.array(z.string()),
+  answer: z.string(),
+  reasoningTrace: z.string(),
+  selectedNodeIds: z.array(z.string()),
+  citations: z.array(PageIndexCitationSchema),
+  mode: z.enum(["llm", "lexical_reasoning"]),
+  durationMs: z.number().nonnegative(),
+});
+export type PageIndexQueryResult = z.infer<typeof PageIndexQueryResultSchema>;
+
+// ============================================================================
 // Artifacts / Live Canvas (Phase 13)
 // ============================================================================
 

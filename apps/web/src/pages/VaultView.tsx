@@ -11,6 +11,7 @@ import {
   FolderInput,
   FolderOpen,
   FolderPlus,
+  FolderTree,
   Link2,
   Loader2,
   Moon,
@@ -35,8 +36,9 @@ import type {
 import { api } from "../api.js";
 import { VaultGraphCanvas } from "../components/VaultGraphCanvas.js";
 import { OmniDocImportModal } from "../components/OmniDocImportModal.js";
+import { PageIndexPanel } from "../components/PageIndexPanel.js";
 
-type ViewMode = "editor" | "graph" | "split";
+type ViewMode = "editor" | "graph" | "split" | "library";
 
 interface VaultViewProps {
   externalNoteRequest?: { path: string; nonce: number } | null;
@@ -157,6 +159,7 @@ export function VaultView({
   const [omniDocOpen, setOmniDocOpen] = useState(false);
   const [omniDocDroppedFile, setOmniDocDroppedFile] = useState<File | null>(null);
   const [vaultDragOver, setVaultDragOver] = useState(false);
+  const [pageIndexCount, setPageIndexCount] = useState(0);
   const [creatingFolder, setCreatingFolder] = useState(false);
   const [newFolderPath, setNewFolderPath] = useState("");
   const [movingNote, setMovingNote] = useState(false);
@@ -199,14 +202,16 @@ export function VaultView({
   const loadVault = useCallback(
     async (selectPath?: string) => {
       try {
-        const [notesRes, graphRes] = await Promise.all([
+        const [notesRes, graphRes, pidxRes] = await Promise.all([
           api.listVaultNotes(),
           api.getVaultGraph({ tags: includeTagEdges, phantoms: includePhantoms }),
+          api.listPageIndexDocs().catch(() => ({ docs: [] })),
         ]);
         setVaultPath(notesRes.vaultPath);
         setNotes(notesRes.notes);
         setFolders(notesRes.folders);
         setGraph(graphRes.graph);
+        setPageIndexCount(pidxRes.docs.length);
 
         if (selectPath) {
           await openNote(selectPath);
@@ -537,6 +542,7 @@ export function VaultView({
   return (
     <div className="flex h-full min-h-0 bg-[#0b0d11]">
       {/* Left Sidebar: Folder Tree + FTS5 Search + OmniDoc Dropzone */}
+      {viewMode !== "library" && (
       <aside
         onDragOver={(e) => {
           e.preventDefault();
@@ -753,8 +759,9 @@ export function VaultView({
           )}
         </div>
       </aside>
+      )}
 
-      {/* Main Content Area: Top View Switcher + Editor / Graph / Split */}
+      {/* Main Content Area: Top View Switcher + Editor / Graph / Split / Library */}
       <div className="flex-1 flex flex-col min-w-0 min-h-0">
         {/* Global Vault Top Bar */}
         <header className="px-4 py-2.5 border-b border-[#252e40] bg-[#0e121a] flex items-center justify-between gap-3 shrink-0">
@@ -803,6 +810,26 @@ export function VaultView({
             >
               <Network className="w-3.5 h-3.5" />
               Cerebro (Grafo)
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setViewMode("library");
+                onRouteChange?.({ viewMode: "library" }, "push");
+              }}
+              className={`px-3 py-1 rounded-lg text-xs font-medium flex items-center gap-1.5 cursor-pointer ${
+                viewMode === "library"
+                  ? "bg-[#1a2232] text-[#ff8c1a]"
+                  : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              <FolderTree className="w-3.5 h-3.5" />
+              Biblioteca (PageIndex)
+              {pageIndexCount > 0 && (
+                <span className="text-[10px] font-mono px-1.5 py-0.2 rounded-full bg-[#ff8c1a]/20 text-[#ff9c38]">
+                  {pageIndexCount}
+                </span>
+              )}
             </button>
           </div>
 
@@ -917,6 +944,18 @@ export function VaultView({
 
         {/* Main Workspace Split */}
         <div className="flex-1 flex min-h-0 overflow-hidden">
+          {viewMode === "library" && (
+            <PageIndexPanel
+              vaultNotes={notes}
+              onDocCountChange={setPageIndexCount}
+              onOpenVaultNote={(notePath) => {
+                setViewMode("editor");
+                onRouteChange?.({ viewMode: "editor", notePath }, "push");
+                void openNote(notePath, false);
+              }}
+            />
+          )}
+
           {/* Graph Pane */}
           {(viewMode === "graph" || viewMode === "split") && (
             <div

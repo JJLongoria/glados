@@ -43,6 +43,7 @@ import type {
 } from "../workflows/engine.js";
 import type { ToolForgeService } from "./forge.js";
 import type { OmniDocService } from "../docs/omnidoc.js";
+import { formatTreeOutlineForPrompt, type PageIndexService } from "../docs/pageindex.js";
 import { editTypeScriptSymbol } from "../code/ast-edit.js";
 import { applyUnifiedPatchAtomic } from "../code/patch.js";
 import { runCodeDiagnostics } from "../code/diagnostics.js";
@@ -297,6 +298,7 @@ export class ToolCatalog {
   private userInputGate?: UserInputGate;
   private toolForge?: ToolForgeService;
   private omniDoc?: OmniDocService;
+  private pageIndex?: PageIndexService;
 
   constructor(
     private readonly vault: VaultService,
@@ -358,6 +360,10 @@ export class ToolCatalog {
 
   setOmniDoc(service: OmniDocService): void {
     this.omniDoc = service;
+  }
+
+  setPageIndex(service: PageIndexService): void {
+    this.pageIndex = service;
   }
 
   listApprovedForgedTools(workspaceRoot?: string): ForgedToolDefinition[] {
@@ -4036,6 +4042,10 @@ export class ToolCatalog {
           .boolean()
           .optional()
           .describe("For image files, call the active multimodal model to describe and OCR the image"),
+        indexPageIndex: z
+          .boolean()
+          .optional()
+          .describe("If true, also index the converted document into PageIndex (hierarchical tree RAG)"),
         maxChars: z
           .number()
           .int()
@@ -4048,9 +4058,9 @@ export class ToolCatalog {
         if (!this.omniDoc) {
           throw new Error("OmniDocService not initialized.");
         }
-        if (ctx.planMode && args.saveToVault) {
+        if (ctx.planMode && (args.saveToVault || args.indexPageIndex)) {
           throw new Error(
-            "MODO PLAN (solo lectura) está activo: puedes convertir y leer con `doc_convert_to_markdown` sin `saveToVault`, pero no escribir notas en el Vault hasta aprobar el plan."
+            "MODO PLAN (solo lectura) está activo: puedes convertir y leer con `doc_convert_to_markdown` sin `saveToVault` ni `indexPageIndex`, pero no persistir hasta aprobar el plan."
           );
         }
         const res = await this.omniDoc.convert({
@@ -4063,6 +4073,20 @@ export class ToolCatalog {
           describeImages: Boolean(args.describeImages),
           signal: ctx.signal,
         });
+
+        let pageIndexDocId: string | null = null;
+        if (args.indexPageIndex && this.pageIndex) {
+          const indexed = await this.pageIndex.indexDocument({
+            markdown: res.bodyMarkdown,
+            title: res.metadata.title,
+            source: res.metadata.source,
+            format: res.metadata.format,
+            projectId: ctx.projectId ?? null,
+            signal: ctx.signal,
+          });
+          pageIndexDocId = indexed.doc.id;
+        }
+
         const maxChars = args.maxChars ?? 32_000;
         const truncated = res.markdown.length > maxChars;
         const preview = truncated
@@ -4080,9 +4104,191 @@ export class ToolCatalog {
           tokenEstimate: res.metadata.tokenEstimate,
           warnings: res.metadata.warnings,
           savedVaultPath: res.savedVaultPath,
+          pageIndexDocId,
           truncated,
           markdown: preview,
         });
+      },
+    });
+
+    // ---- PageIndex: Native Vectorless Reasoning-Based Tree RAG (Phase 27) ----
+
+    this.register({
+      descriptor: {
+        name: "pageindex_list_docs",
+        description:
+          "List all documents indexed in PageIndex (vectorless hierarchical tree RAG) with their docId, title, format, pageCount, nodeCount, tokenEstimate, and overview summary.",
+        category: "documents",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        projectOnly: z.boolean().optional().describe("If true, filter to documents attached to the current project"),
+      }),
+      execute: async (args, ctx) => {
+        if (!this.pageIndex) throw new Error("PageIndexService not initialized.");
+        const docs = this.pageIndex.listDocs(
+          args.projectOnly && ctx.projectId ? { projectId: ctx.projectId } : undefined
+        );
+        if (docs.length === 0) {
+          return "No hay documentos indexados en PageIndex todavía. Usa `pageindex_index_doc` para indexar un PDF, DOCX, PPTX, XLSX, YouTube, URL o nota del Vault.";
+        }
+        return JSON.stringify(
+          docs.map((d) => ({
+            docId: d.id,
+            title: d.title,
+            format: d.format,
+            source: d.source,
+            pageCount: d.pageCount,
+            nodeCount: d.nodeCount,
+            tokenEstimate: d.tokenEstimate,
+            summarizerMode: d.summarizerMode,
+            vaultPath: d.vaultPath,
+            summary: d.summary,
+          })),
+          null,
+          2
+        );
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "pageindex_index_doc",
+        description:
+          "Ingest and index a long document (local PDF/DOCX/XLSX/PPTX/EPUB/Markdown, URL/YouTube/web, or existing Vault note) into a hierarchical PageIndex tree (zero chunking loss, preserves tables and page numbers) for reasoning-based RAG.",
+        category: "documents",
+        readOnly: false,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        source: z.string().optional().describe("Local file path or http(s) URL (converted automatically via OmniDoc)"),
+        vaultNotePath: z.string().optional().describe("Alternative: relative path of an existing Vault note to index"),
+        title: z.string().optional().describe("Optional custom title"),
+        saveToVault: z.boolean().optional().describe("Also save the converted Markdown into Vault"),
+        vaultFolder: z.string().optional().describe("Optional Vault folder when saveToVault=true"),
+        useLlmSummaries: z
+          .boolean()
+          .optional()
+          .describe("Use `system-indexer` LLM to generate richer node summaries (slower, default false = instant extractive)"),
+        language: z.string().optional(),
+      }),
+      execute: async (args, ctx) => {
+        if (!this.pageIndex) throw new Error("PageIndexService not initialized.");
+        if (!args.source?.trim() && !args.vaultNotePath?.trim()) {
+          throw new Error("Debes proporcionar `source` (archivo/URL) o `vaultNotePath`.");
+        }
+        const { doc, flatNodes } = await this.pageIndex.indexDocument({
+          source: args.source,
+          vaultNotePath: args.vaultNotePath,
+          title: args.title,
+          workspaceRoot: ctx.workspaceRoot,
+          projectId: ctx.projectId ?? null,
+          saveToVault: Boolean(args.saveToVault),
+          vaultFolder: args.vaultFolder,
+          useLlmSummaries: Boolean(args.useLlmSummaries),
+          language: args.language,
+          signal: ctx.signal,
+        });
+        return JSON.stringify({
+          docId: doc.id,
+          title: doc.title,
+          format: doc.format,
+          pageCount: doc.pageCount,
+          nodeCount: doc.nodeCount,
+          tokenEstimate: doc.tokenEstimate,
+          summarizerMode: doc.summarizerMode,
+          vaultPath: doc.vaultPath,
+          treePreview: formatTreeOutlineForPrompt(doc, flatNodes.slice(0, 40)),
+        });
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "pageindex_get_tree",
+        description:
+          "Retrieve the compact hierarchical Table of Contents (nodeId, title, page range, token estimate, and summary — without full body text) of an indexed PageIndex document so you can reason over which exact sections to read next with `pageindex_read_nodes`.",
+        category: "documents",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        docId: z.string().min(1).describe("PageIndex document ID (e.g. pidx-...)"),
+      }),
+      execute: async (args) => {
+        if (!this.pageIndex) throw new Error("PageIndexService not initialized.");
+        const res = this.pageIndex.getTree(args.docId);
+        if (!res) throw new Error(`Documento PageIndex no encontrado: ${args.docId}`);
+        return formatTreeOutlineForPrompt(res.doc, res.flatNodes);
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "pageindex_read_nodes",
+        description:
+          "Read the exact, intact Markdown content (tables, code, figures, and page markers preserved) of one or more specific `nodeIds` from a PageIndex document.",
+        category: "documents",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        docId: z.string().min(1),
+        nodeIds: z.array(z.string().min(1)).min(1).max(12).describe("Node IDs from pageindex_get_tree (e.g. ['0001.02', '0003'])"),
+      }),
+      execute: async (args) => {
+        if (!this.pageIndex) throw new Error("PageIndexService not initialized.");
+        const doc = this.pageIndex.getDoc(args.docId);
+        if (!doc) throw new Error(`Documento PageIndex no encontrado: ${args.docId}`);
+        const nodes = this.pageIndex.readNodes(args.docId, args.nodeIds);
+        if (nodes.length === 0) {
+          return `No se encontraron nodos [${args.nodeIds.join(", ")}] en ${args.docId}.`;
+        }
+        return nodes
+          .map((n) => {
+            const pages =
+              n.pageStart !== null
+                ? n.pageEnd && n.pageEnd !== n.pageStart
+                  ? `pág. ${n.pageStart}–${n.pageEnd}`
+                  : `pág. ${n.pageStart}`
+                : "sin página";
+            return `## [${n.nodeId} · ${pages}] ${n.title}\n_(Documento: ${doc.title})_\n\n${n.content || n.summary}`;
+          })
+          .join("\n\n---\n\n");
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "pageindex_query",
+        description:
+          "Run a 2-stage vectorless tree-reasoning query across a PageIndex document (or the entire library when `docId` is omitted), returning a grounded answer, tree navigation trace, and exact `[nodeId · pág. X-Y]` citations.",
+        category: "documents",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        query: z.string().min(2).describe("Question or information need to locate in the indexed document tree"),
+        docId: z.string().optional().describe("Optional specific docId; omit to search across all indexed documents"),
+        maxNodes: z.number().int().min(1).max(10).optional().describe("Max sections to retrieve (default 5)"),
+        useLlm: z.boolean().optional().describe("Use system-indexer LLM for tree navigation & synthesis (default true, falls back cleanly offline)"),
+      }),
+      execute: async (args, ctx) => {
+        if (!this.pageIndex) throw new Error("PageIndexService not initialized.");
+        const result = await this.pageIndex.query({
+          query: args.query,
+          docId: args.docId,
+          maxNodes: args.maxNodes,
+          useLlm: args.useLlm,
+          signal: ctx.signal,
+        });
+        return JSON.stringify(result, null, 2);
       },
     });
   }
