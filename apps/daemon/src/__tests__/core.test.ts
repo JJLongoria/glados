@@ -3277,5 +3277,168 @@ process.stdin.on("end", () => {
     expect(isMcpToolReadOnlySafe("delete_file", undefined)).toBe(false);
     expect(isMcpToolReadOnlySafe("custom_tool", true)).toBe(true);
   });
+
+  it("supports Phase 19 reasoning effort autodiscovery, provider mapping, CLI --effort, agent defaults, and reasoning persistence", async () => {
+    const { buildReasoningProviderOptions, resolveSupportedEffort } = await import(
+      "../models/resolver.js"
+    );
+    const { parseClaudeCliJsonLine, resolveCliCommand } = await import(
+      "../models/cli-language-model.js"
+    );
+
+    const paths = resolveGladosPaths(tmpDir);
+    const secrets = new SecretsStore(paths.secretsFile);
+    const oauthManager = new OAuthManager(secrets);
+    const configStore = new ConfigStore(paths, secrets, oauthManager);
+    db = new GladosDatabase(paths.dbFile);
+    vault = new VaultService(configStore.get().vaultPath, db);
+    const registry = new AgentRegistry(paths.agentsDir, vault, configStore);
+    const hitl = new HitlGate();
+    const toolCatalog = new ToolCatalog(vault, registry, hitl);
+    const modelResolver = new ModelResolver(configStore, secrets, oauthManager);
+    const modelCatalog = new ModelCatalogService(paths.modelsCatalogFile);
+
+    // 1. Family reasoning effort autodiscovery
+    expect(modelCatalog.getSpec("anthropic/claude-opus-4-6").reasoningLevels).toEqual([
+      "off",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+    ]);
+    expect(modelCatalog.getSpec("claude-cli/sonnet").reasoningLevels).toEqual([
+      "off",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+    ]);
+    expect(modelCatalog.getSpec("claude-cli/haiku").reasoningLevels).toEqual([]);
+    expect(modelCatalog.getSpec("openai-codex/gpt-5.4").reasoningLevels).toEqual([
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+    ]);
+    expect(modelCatalog.getSpec("google/gemini-2.5-flash").reasoningLevels).toEqual([
+      "off",
+      "low",
+      "medium",
+      "high",
+    ]);
+    expect(modelCatalog.getSpec("google/gemini-2.5-pro").reasoningLevels).toEqual([
+      "low",
+      "medium",
+      "high",
+    ]);
+    expect(modelCatalog.getSpec("ollama/deepseek-r1:14b").reasoningLevels).toEqual(["off", "on"]);
+    expect(modelCatalog.getSpec("openai/gpt-4.1").reasoningLevels).toEqual([]);
+
+    // 2. Clamping & vendor providerOptions mapping
+    expect(resolveSupportedEffort("max", ["low", "medium", "high"])).toBe("high");
+    expect(resolveSupportedEffort("high", ["off", "on"])).toBe("on");
+    expect(resolveSupportedEffort("high", [])).toBeUndefined();
+
+    const anthHigh = buildReasoningProviderOptions("anthropic", "claude-opus-4-6", "high");
+    expect(anthHigh.omitTemperature).toBe(true);
+    expect(anthHigh.providerOptions?.anthropic).toEqual({
+      thinking: { type: "enabled", budgetTokens: 16384 },
+    });
+
+    const codexXhigh = buildReasoningProviderOptions("openai-codex", "gpt-5.4", "xhigh");
+    expect(codexXhigh.providerOptions?.openai).toEqual({
+      reasoningEffort: "xhigh",
+      reasoningSummary: "auto",
+    });
+
+    const geminiLow = buildReasoningProviderOptions("google", "gemini-2.5-flash", "low");
+    expect(geminiLow.providerOptions?.google).toEqual({
+      thinkingConfig: { thinkingBudget: 2048, includeThoughts: true },
+    });
+
+    // 3. Claude CLI --effort flag & thinking_delta parsing
+    const cliMax = resolveCliCommand("claude-cli", "opus", false, "max");
+    expect(cliMax.args).toContain("--effort");
+    expect(cliMax.args).toContain("max");
+    const cliHaiku = resolveCliCommand("claude-cli", "haiku", false, "high");
+    expect(cliHaiku.args).not.toContain("--effort");
+
+    const parsedThink = parseClaudeCliJsonLine(
+      JSON.stringify({
+        type: "stream_event",
+        event: {
+          type: "content_block_delta",
+          delta: { type: "thinking_delta", thinking: "Analizando arquitectura..." },
+        },
+      })
+    );
+    expect(parsedThink.deltaReasoning).toBe("Analizando arquitectura...");
+
+    // 4. Agent default reasoningEffort persistence + REST /api/models/spec & session effort
+    const savedAgent = registry.save({
+      name: "architect",
+      displayName: "Architect",
+      description: "Arquitecto de sistemas",
+      model: "anthropic/claude-opus-4-6",
+      temperature: 0.2,
+      reasoningEffort: "high",
+      tools: ["fs_read"],
+      instructions: "Diseña arquitecturas limpias.",
+    });
+    expect(savedAgent.reasoningEffort).toBe("high");
+    expect(registry.get("architect")?.reasoningEffort).toBe("high");
+
+    const app = createHonoApp({
+      configStore,
+      secrets,
+      oauthManager,
+      database: db,
+      vault,
+      modelResolver,
+      modelCatalog,
+      agentRegistry: registry,
+      toolCatalog,
+      hitlGate: hitl,
+    });
+
+    const specRes = await app.request("/api/models/spec?model=openai-codex%2Fgpt-5.4");
+    expect(specRes.status).toBe(200);
+    const specJson = (await specRes.json()) as { spec: { reasoningLevels: string[] } };
+    expect(specJson.spec.reasoningLevels).toEqual(["low", "medium", "high", "xhigh"]);
+
+    const sysPatch = await app.request("/api/agents/system/system-compactor/model", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "google/gemini-2.5-flash", reasoningEffort: "off" }),
+    });
+    expect(sysPatch.status).toBe(200);
+    expect(registry.get("system-compactor")?.reasoningEffort).toBe("off");
+
+    const session = db.createSession({ title: "Effort Session" });
+    const sessPatch = await app.request(`/api/sessions/${session.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ reasoningEffort: "xhigh" }),
+    });
+    expect(sessPatch.status).toBe(200);
+    expect(db.getSession(session.id)?.reasoningEffort).toBe("xhigh");
+
+    // Persist and read back reasoning + reasoning block on assistant messages
+    db.appendMessage({
+      sessionId: session.id,
+      role: "assistant",
+      content: "Respuesta final",
+      reasoning: "Paso mental interno",
+      blocks: [
+        { kind: "reasoning", text: "Paso mental interno" },
+        { kind: "text", text: "Respuesta final" },
+      ],
+    });
+    const msgs = db.getMessages(session.id);
+    expect(msgs[0]?.reasoning).toBe("Paso mental interno");
+    expect(msgs[0]?.blocks?.[0]).toEqual({ kind: "reasoning", text: "Paso mental interno" });
+  });
 });
 

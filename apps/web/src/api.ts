@@ -46,6 +46,7 @@ import type {
   ProjectType,
   ProviderEntry,
   PublicProviderStatus,
+  ReasoningEffort,
   RewindMode,
   RewindPreview,
   RewindResult,
@@ -177,6 +178,11 @@ export const api = {
 
   getTools: () => requestJson<{ tools: ToolDescriptor[] }>("/api/tools"),
 
+  getModelSpec: (modelId: string) =>
+    requestJson<{ spec: ModelSpec }>(
+      `/api/models/spec?model=${encodeURIComponent(modelId)}`
+    ),
+
   listAgents: () => requestJson<{ agents: AgentDefinition[] }>("/api/agents"),
 
   saveAgent: (agent: Omit<AgentDefinition, "isSystem" | "filePath" | "kind">) =>
@@ -185,12 +191,16 @@ export const api = {
       body: JSON.stringify(agent),
     }),
 
-  setSystemAgentModel: (name: string, model: string | null) =>
+  setSystemAgentModel: (
+    name: string,
+    model: string | null,
+    reasoningEffort?: ReasoningEffort | null
+  ) =>
     requestJson<{ agent: AgentDefinition }>(
       `/api/agents/system/${encodeURIComponent(name)}/model`,
       {
         method: "PATCH",
-        body: JSON.stringify({ model }),
+        body: JSON.stringify({ model, reasoningEffort }),
       }
     ),
 
@@ -219,6 +229,7 @@ export const api = {
       agentName?: string;
       modelOverride?: string | null;
       projectId?: string | null;
+      reasoningEffort?: ReasoningEffort | null;
     }
   ) =>
     requestJson<{ session: ChatSession }>(`/api/sessions/${encodeURIComponent(id)}`, {

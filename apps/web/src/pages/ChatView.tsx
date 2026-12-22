@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Bot,
+  Brain,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -49,12 +50,14 @@ import type {
   ForkFileMode,
   GladosConfig,
   HitlDecision,
+  ModelSpec,
   PendingRewindUndo,
   PermissionMode,
   PlanVersion,
   ProjectDefinition,
   ProjectSlashCommand,
   PublicProviderStatus,
+  ReasoningEffort,
   RewindMode,
   RewindPreview,
   ServerWsMessage,
@@ -100,6 +103,48 @@ interface ChatViewProps {
   hideSessionsSidebar?: boolean;
   onSessionsSync?: (sessions: ChatSession[], activeSessionId: string | null) => void;
   onCanvasOpenChange?: (open: boolean) => void;
+}
+
+const EFFORT_LABELS: Record<ReasoningEffort, string> = {
+  off: "Off",
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "XHigh",
+  max: "Max",
+  on: "On",
+};
+
+function ReasoningBlock({ text, live = false }: { text: string; live?: boolean }) {
+  const [open, setOpen] = useState(live);
+  if (!text.trim()) return null;
+  return (
+    <div className="rounded-xl border border-indigo-700/40 bg-[#0d1120] text-xs overflow-hidden">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="w-full px-3 py-1.5 flex items-center justify-between gap-2 hover:bg-[#13192e] cursor-pointer"
+      >
+        <span className="flex items-center gap-2 text-indigo-200 font-medium">
+          {open ? (
+            <ChevronDown className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+          ) : (
+            <ChevronRight className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+          )}
+          <Brain className={`w-3.5 h-3.5 text-indigo-300 shrink-0 ${live ? "animate-pulse" : ""}`} />
+          <span>{live ? "Razonando…" : "Razonamiento"}</span>
+        </span>
+        <span className="text-[10px] font-mono text-slate-500">
+          {text.length.toLocaleString()} car.
+        </span>
+      </button>
+      {open && (
+        <div className="px-3.5 py-2.5 border-t border-indigo-900/50 bg-[#090c16] text-[11px] font-mono text-indigo-100/80 whitespace-pre-wrap leading-relaxed max-h-72 overflow-y-auto">
+          {text}
+        </div>
+      )}
+    </div>
+  );
 }
 
 function ToolCallCard({
@@ -360,6 +405,8 @@ export function ChatView({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [selectedAgent, setSelectedAgent] = useState<string>(projectScope?.defaultAgent || "glados");
   const [modelOverride, setModelOverride] = useState<string>(projectScope?.defaultModel || "");
+  const [reasoningEffort, setReasoningEffort] = useState<"" | ReasoningEffort>("");
+  const [activeModelSpec, setActiveModelSpec] = useState<ModelSpec | null>(null);
   const [selectedProjectId, setSelectedProjectId] = useState<string>(projectScope?.id || "");
   const [slashCommands, setSlashCommands] = useState<ProjectSlashCommand[]>([]);
   const [slashSkills, setSlashSkills] = useState<SkillSummary[]>([]);
@@ -635,6 +682,7 @@ export function ChatView({
       setCompactions(res.compactions ?? []);
       const nextModel = res.session.modelOverride ?? projectScope?.defaultModel ?? "";
       setModelOverride(nextModel);
+      setReasoningEffort(res.session.reasoningEffort ?? "");
       setSelectedAgent(res.session.agentName || projectScope?.defaultAgent || "glados");
       setSelectedProjectId(projectScope ? projectScope.id : (res.session.projectId ?? ""));
       setStreamError(null);
@@ -698,6 +746,35 @@ export function ChatView({
     if (!activeSessionId) return;
     void refreshContext(activeSessionId, modelOverride || config.defaultModel);
   }, [activeSessionId, modelOverride, config.defaultModel]);
+
+  const effectiveActiveAgent = useMemo(
+    () => agents.find((a) => a.name === selectedAgent),
+    [agents, selectedAgent]
+  );
+
+  const effectiveActiveModelId = useMemo(
+    () =>
+      modelOverride.trim() ||
+      projectScope?.defaultModel?.trim() ||
+      effectiveActiveAgent?.model?.trim() ||
+      config.defaultModel,
+    [modelOverride, projectScope?.defaultModel, effectiveActiveAgent?.model, config.defaultModel]
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    void api
+      .getModelSpec(effectiveActiveModelId)
+      .then((res) => {
+        if (!cancelled) setActiveModelSpec(res.spec);
+      })
+      .catch(() => {
+        if (!cancelled) setActiveModelSpec(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveActiveModelId]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -853,6 +930,19 @@ export function ChatView({
 
         case "chat.status":
           setStreamStatus(msg.label);
+          break;
+
+        case "chat.reasoning":
+          if (!msg.subagentId) {
+            setStreamStatus("Razonando…");
+            setLiveBlocks((prev) => {
+              const last = prev[prev.length - 1];
+              if (last && last.kind === "reasoning") {
+                return [...prev.slice(0, -1), { kind: "reasoning", text: last.text + msg.text }];
+              }
+              return [...prev, { kind: "reasoning", text: msg.text }];
+            });
+          }
           break;
 
         case "chat.delta":
@@ -1290,7 +1380,20 @@ export function ChatView({
       permissionMode,
       desktopMode,
       planMode: effectivePlanMode,
+      reasoningEffort: reasoningEffort || undefined,
     });
+  };
+
+  const handleReasoningEffortChange = (nextEffort: "" | ReasoningEffort) => {
+    setReasoningEffort(nextEffort);
+    if (activeSessionId) {
+      void api
+        .updateSession(activeSessionId, { reasoningEffort: nextEffort || null })
+        .then((r) => {
+          setSessions((prev) => prev.map((s) => (s.id === r.session.id ? r.session : s)));
+        })
+        .catch(() => {});
+    }
   };
 
   const handleTogglePlanMode = async () => {
@@ -1572,6 +1675,40 @@ export function ChatView({
                 </button>
               )}
             </div>
+
+            {/* Phase 19: Dynamic Reasoning Effort Selector (only shown when active model supports it) */}
+            {activeModelSpec?.reasoningLevels && activeModelSpec.reasoningLevels.length > 0 && (
+              <div className="flex items-center gap-1.5 text-xs">
+                <Brain className="w-3.5 h-3.5 text-indigo-300" />
+                <select
+                  value={
+                    reasoningEffort && activeModelSpec.reasoningLevels.includes(reasoningEffort)
+                      ? reasoningEffort
+                      : ""
+                  }
+                  onChange={(e) =>
+                    handleReasoningEffortChange(e.target.value as "" | ReasoningEffort)
+                  }
+                  title={`Nivel de razonamiento compatible con ${activeModelSpec.name}`}
+                  className="bg-[#151a2a] border border-indigo-700/50 rounded-lg px-2 py-1.5 text-xs text-indigo-100 focus:outline-none focus:border-indigo-400"
+                >
+                  <option value="">
+                    Esfuerzo: Auto (
+                    {effectiveActiveAgent?.reasoningEffort
+                      ? `${EFFORT_LABELS[effectiveActiveAgent.reasoningEffort]} · agente`
+                      : activeModelSpec.defaultReasoningEffort
+                        ? EFFORT_LABELS[activeModelSpec.defaultReasoningEffort]
+                        : "modelo"}
+                    )
+                  </option>
+                  {activeModelSpec.reasoningLevels.map((lvl) => (
+                    <option key={lvl} value={lvl}>
+                      Esfuerzo: {EFFORT_LABELS[lvl]}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
@@ -2103,6 +2240,9 @@ export function ChatView({
                     {msg.role === "assistant" && msg.blocks && msg.blocks.length > 0 ? (
                       <div className="space-y-3">
                         {msg.blocks.map((block, bIdx) => {
+                          if (block.kind === "reasoning") {
+                            return <ReasoningBlock key={`r-${bIdx}`} text={block.text} />;
+                          }
                           if (block.kind === "text") {
                             return <RichMarkdown key={`t-${bIdx}`}>{block.text}</RichMarkdown>;
                           }
@@ -2131,6 +2271,11 @@ export function ChatView({
                       </div>
                     ) : (
                       <>
+                        {msg.reasoning && (
+                          <div className="mb-3">
+                            <ReasoningBlock text={msg.reasoning} />
+                          </div>
+                        )}
                         {msg.subagents && msg.subagents.length > 0 && (
                           <div className="space-y-1.5 mb-3">
                             {msg.subagents.map((sub) => (
@@ -2249,6 +2394,9 @@ export function ChatView({
                 {liveBlocks.length > 0 && (
                   <div className="space-y-3">
                     {liveBlocks.map((block, bIdx) => {
+                      if (block.kind === "reasoning") {
+                        return <ReasoningBlock key={`lr-${bIdx}`} text={block.text} live />;
+                      }
                       if (block.kind === "text") {
                         return <RichMarkdown key={`lt-${bIdx}`}>{block.text}</RichMarkdown>;
                       }

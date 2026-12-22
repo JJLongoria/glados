@@ -1,9 +1,150 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { ModelCatalogStatus, ModelSpec } from "@glados/shared";
+import type { ModelCatalogStatus, ModelSpec, ReasoningEffort } from "@glados/shared";
 
 const MODELS_DEV_URL = "https://models.dev/api.json";
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+
+/**
+ * Infers the exact supported reasoning/effort levels for any model using `models.dev`
+ * reasoning metadata + vendor family profiles (Claude, OpenAI/Codex, Gemini, Ollama/DeepSeek/Qwen3).
+ */
+export function inferReasoningProfile(
+  providerId: string,
+  modelKey: string,
+  reasoningFlag: boolean
+): {
+  reasoning: boolean;
+  reasoningLevels: ReasoningEffort[];
+  defaultReasoningEffort?: ReasoningEffort;
+} {
+  const p = providerId.toLowerCase();
+  const k = modelKey.toLowerCase();
+
+  // Anthropic Claude / claude-cli
+  if (p === "anthropic" || p === "claude-cli" || k.includes("claude")) {
+    if (k.includes("haiku-3") || k.includes("3-5-haiku") || k.includes("3.5-haiku") || k === "haiku") {
+      return { reasoning: false, reasoningLevels: [] };
+    }
+    if (k.includes("haiku-4-5") || k.includes("haiku-4.5")) {
+      return {
+        reasoning: true,
+        reasoningLevels: ["off", "low", "medium", "high"],
+        defaultReasoningEffort: "off",
+      };
+    }
+    if (
+      k.includes("opus") ||
+      k.includes("sonnet-4") ||
+      k.includes("sonnet-3-7") ||
+      k.includes("3-7-sonnet") ||
+      k === "sonnet" ||
+      reasoningFlag
+    ) {
+      const supportsMax =
+        k.includes("opus-4-6") ||
+        k.includes("opus-4.6") ||
+        k.includes("sonnet-4-6") ||
+        k.includes("sonnet-4.6") ||
+        k.includes("opus-4-5") ||
+        k.includes("opus-4.5") ||
+        k === "opus" ||
+        k === "sonnet";
+      return {
+        reasoning: true,
+        reasoningLevels: supportsMax
+          ? ["off", "low", "medium", "high", "xhigh", "max"]
+          : ["off", "low", "medium", "high"],
+        defaultReasoningEffort: "medium",
+      };
+    }
+    return { reasoning: false, reasoningLevels: [] };
+  }
+
+  // OpenAI / openai-codex
+  if (p === "openai" || p === "openai-codex" || /^gpt-5|^o[134](?:$|-)/.test(k)) {
+    if (/gpt-5|codex/.test(k)) {
+      return {
+        reasoning: true,
+        reasoningLevels: ["low", "medium", "high", "xhigh"],
+        defaultReasoningEffort: "medium",
+      };
+    }
+    if (/^o[134](?:$|-)|o3-pro/.test(k) || reasoningFlag) {
+      return {
+        reasoning: true,
+        reasoningLevels: k.includes("pro")
+          ? ["low", "medium", "high", "xhigh"]
+          : ["low", "medium", "high"],
+        defaultReasoningEffort: "medium",
+      };
+    }
+    return { reasoning: false, reasoningLevels: [] };
+  }
+
+  // Google Gemini / gemini-cli
+  if (p === "google" || p === "gemini-cli" || k.includes("gemini")) {
+    if (k.includes("gemini-2.0") || k.includes("gemini-1.5")) {
+      return { reasoning: false, reasoningLevels: [] };
+    }
+    if (k.includes("gemini-2.5-flash") || k.includes("gemini-3") && k.includes("flash")) {
+      if (k.includes("lite") && !reasoningFlag) {
+        return { reasoning: false, reasoningLevels: [] };
+      }
+      return {
+        reasoning: true,
+        reasoningLevels: ["off", "low", "medium", "high"],
+        defaultReasoningEffort: "medium",
+      };
+    }
+    if (
+      k.includes("gemini-2.5-pro") ||
+      k.includes("gemini-3") ||
+      k === "default" ||
+      reasoningFlag
+    ) {
+      return {
+        reasoning: true,
+        reasoningLevels: ["low", "medium", "high"],
+        defaultReasoningEffort: "medium",
+      };
+    }
+    return { reasoning: false, reasoningLevels: [] };
+  }
+
+  // xAI Grok mini / OpenAI-compatible effort models
+  if (/grok-3-mini|gpt-oss/i.test(k)) {
+    return {
+      reasoning: true,
+      reasoningLevels: ["low", "medium", "high"],
+      defaultReasoningEffort: "medium",
+    };
+  }
+
+  // DeepSeek Reasoner / R1 / QwQ / Qwen3 / Local Ollama & LM Studio reasoning models
+  if (
+    reasoningFlag ||
+    /deepseek-r1|deepseek-reasoner|qwq|qwen3|thinking|think|magistral/i.test(k)
+  ) {
+    return {
+      reasoning: true,
+      reasoningLevels: ["off", "on"],
+      defaultReasoningEffort: "on",
+    };
+  }
+
+  return { reasoning: false, reasoningLevels: [] };
+}
+
+function enrichSpecReasoning(spec: ModelSpec): ModelSpec {
+  const profile = inferReasoningProfile(spec.providerId, spec.modelKey, Boolean(spec.reasoning));
+  return {
+    ...spec,
+    reasoning: profile.reasoning,
+    reasoningLevels: profile.reasoningLevels,
+    defaultReasoningEffort: profile.defaultReasoningEffort,
+  };
+}
 
 interface PersistedCatalogFile {
   updatedAt: string;
@@ -361,22 +502,24 @@ export function parseModelsDevPayload(payload: unknown): ModelSpec[] {
       const cleanKey = (m.id || modelKey).trim();
       const inputModalities = Array.isArray(m.modalities?.input) ? m.modalities!.input : [];
 
-      specs.push({
-        id: `${providerId}/${cleanKey}`,
-        providerId,
-        modelKey: cleanKey,
-        name: typeof m.name === "string" && m.name.trim() ? m.name.trim() : cleanKey,
-        contextWindow: Math.round(contextWindow),
-        maxOutputTokens: Math.round(maxOutputTokens),
-        costInputPerMillion:
-          typeof m.cost?.input === "number" && m.cost.input >= 0 ? m.cost.input : undefined,
-        costOutputPerMillion:
-          typeof m.cost?.output === "number" && m.cost.output >= 0 ? m.cost.output : undefined,
-        vision: inputModalities.includes("image"),
-        toolCall: m.tool_call !== false,
-        reasoning: Boolean(m.reasoning),
-        source: "models.dev",
-      });
+      specs.push(
+        enrichSpecReasoning({
+          id: `${providerId}/${cleanKey}`,
+          providerId,
+          modelKey: cleanKey,
+          name: typeof m.name === "string" && m.name.trim() ? m.name.trim() : cleanKey,
+          contextWindow: Math.round(contextWindow),
+          maxOutputTokens: Math.round(maxOutputTokens),
+          costInputPerMillion:
+            typeof m.cost?.input === "number" && m.cost.input >= 0 ? m.cost.input : undefined,
+          costOutputPerMillion:
+            typeof m.cost?.output === "number" && m.cost.output >= 0 ? m.cost.output : undefined,
+          vision: inputModalities.includes("image"),
+          toolCall: m.tool_call !== false,
+          reasoning: Boolean(m.reasoning),
+          source: "models.dev",
+        })
+      );
     }
   }
 
@@ -401,7 +544,8 @@ export class ModelCatalogService {
     this.loadCacheFromDisk();
   }
 
-  private indexSpec(spec: ModelSpec): void {
+  private indexSpec(rawSpec: ModelSpec): void {
+    const spec = enrichSpecReasoning(rawSpec);
     this.specsById.set(spec.id.toLowerCase(), spec);
     const keyLower = spec.modelKey.toLowerCase();
     // Prefer direct vendor entries over aggregator duplicates (e.g. openrouter)
@@ -552,7 +696,7 @@ export class ModelCatalogService {
           }
         }
         if (ctxLen >= 1024) {
-          const spec: ModelSpec = {
+          const spec: ModelSpec = enrichSpecReasoning({
             id: `ollama/${modelName}`,
             providerId: "ollama",
             modelKey: modelName,
@@ -563,9 +707,9 @@ export class ModelCatalogService {
             costOutputPerMillion: 0,
             vision: /vl|vision|llava|gemma3/i.test(modelName),
             toolCall: true,
-            reasoning: /r1|qwq|think/i.test(modelName),
+            reasoning: /r1|qwq|qwen3|think/i.test(modelName),
             source: "ollama",
-          };
+          });
           this.localSpecs.set(id, spec);
           return spec;
         }
@@ -584,7 +728,7 @@ export class ModelCatalogService {
         const hit = data.data?.find((m) => m.id?.toLowerCase() === modelName.toLowerCase());
         const ctxLen = Number(hit?.loaded_context_length || hit?.max_context_length || 0);
         if (ctxLen >= 1024) {
-          const spec: ModelSpec = {
+          const spec: ModelSpec = enrichSpecReasoning({
             id: `lmstudio/${modelName}`,
             providerId: "lmstudio",
             modelKey: modelName,
@@ -595,9 +739,9 @@ export class ModelCatalogService {
             costOutputPerMillion: 0,
             vision: /vl|vision/i.test(modelName),
             toolCall: true,
-            reasoning: /r1|qwq|think/i.test(modelName),
+            reasoning: /r1|qwq|qwen3|think/i.test(modelName),
             source: "lmstudio",
-          };
+          });
           this.localSpecs.set(id, spec);
           return spec;
         }
@@ -630,15 +774,17 @@ export class ModelCatalogService {
     if (providerId === "claude-cli") {
       if (keyLower === "sonnet" || keyLower.includes("sonnet-4-6")) {
         return this.cloneWithId(
-          this.specsById.get("anthropic/claude-sonnet-4-5") ??
+          this.specsById.get("anthropic/claude-sonnet-4-6") ??
+            this.specsById.get("anthropic/claude-sonnet-4-5") ??
             this.specsById.get("anthropic/claude-sonnet-4")!,
           clean,
           providerId
         );
       }
-      if (keyLower === "opus") {
+      if (keyLower === "opus" || keyLower.includes("opus-4-6")) {
         return this.cloneWithId(
-          this.specsById.get("anthropic/claude-opus-4")!,
+          this.specsById.get("anthropic/claude-opus-4-6") ??
+            this.specsById.get("anthropic/claude-opus-4")!,
           clean,
           providerId
         );
@@ -696,7 +842,7 @@ export class ModelCatalogService {
       fallbackWindow = 32_768;
     }
 
-    return {
+    return enrichSpecReasoning({
       id: clean,
       providerId,
       modelKey,
@@ -705,17 +851,17 @@ export class ModelCatalogService {
       maxOutputTokens: 8192,
       vision: /gemini|claude|gpt-4|gpt-5|vl|vision/i.test(keyLower),
       toolCall: true,
-      reasoning: /o1|o3|o4|reasoner|r1|thinking/i.test(keyLower),
+      reasoning: /o1|o3|o4|reasoner|r1|qwen3|qwq|thinking/i.test(keyLower),
       source: "builtin",
-    };
+    });
   }
 
   private cloneWithId(spec: ModelSpec, fullModelId: string, providerId: string): ModelSpec {
-    return {
+    return enrichSpecReasoning({
       ...spec,
       id: fullModelId,
       providerId,
-    };
+    });
   }
 }
 

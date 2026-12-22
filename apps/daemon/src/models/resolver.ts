@@ -3,7 +3,7 @@ import { createGoogleGenerativeAI } from "@ai-sdk/google";
 import { createOpenAI } from "@ai-sdk/openai";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { streamText, type LanguageModelV1 } from "ai";
-import type { LocalModelDiscovery } from "@glados/shared";
+import type { LocalModelDiscovery, ReasoningEffort } from "@glados/shared";
 import type { ConfigStore } from "../config/store.js";
 import type { SecretsStore } from "../config/secrets.js";
 import type { OAuthManager } from "../auth/oauth-manager.js";
@@ -18,6 +18,162 @@ export interface ResolvedModel {
 
 export function isAnthropicOAuthToken(token: string): boolean {
   return token.trim().startsWith("sk-ant-oat");
+}
+
+/**
+ * Clamps a requested reasoning effort to the closest level supported by the target model.
+ */
+export function resolveSupportedEffort(
+  requested: ReasoningEffort | undefined | null,
+  supportedLevels: ReasoningEffort[]
+): ReasoningEffort | undefined {
+  if (!requested || supportedLevels.length === 0) return undefined;
+  if (supportedLevels.includes(requested)) return requested;
+
+  // Binary toggle models ("off" | "on")
+  if (supportedLevels.includes("on")) {
+    return requested === "off" ? "off" : "on";
+  }
+
+  // Fallback ladder for tiered effort models
+  const fallbacks: Record<ReasoningEffort, ReasoningEffort[]> = {
+    off: ["low", "medium"],
+    low: ["medium", "high"],
+    medium: ["low", "high"],
+    high: ["medium", "xhigh", "max"],
+    xhigh: ["high", "max", "medium"],
+    max: ["xhigh", "high", "medium"],
+    on: ["high", "medium", "low"],
+  };
+  for (const candidate of fallbacks[requested] ?? []) {
+    if (supportedLevels.includes(candidate)) return candidate;
+  }
+  return supportedLevels[0];
+}
+
+/**
+ * Maps a unified GLaDOS ReasoningEffort into provider-specific Vercel AI SDK `providerOptions`
+ * (Anthropic thinking budgets, OpenAI/Codex reasoningEffort, Google thinkingConfig,
+ * Claude CLI `--effort`, and local Ollama/LM Studio/DeepSeek think flags).
+ */
+export function buildReasoningProviderOptions(
+  providerId: string,
+  modelName: string,
+  effort: ReasoningEffort | undefined
+): {
+  providerOptions?: Record<string, Record<string, unknown>>;
+  omitTemperature: boolean;
+} {
+  if (!effort) {
+    return { providerOptions: undefined, omitTemperature: false };
+  }
+
+  const p = providerId.toLowerCase();
+  const m = modelName.toLowerCase();
+
+  if (p === "anthropic") {
+    if (effort === "off") {
+      return {
+        providerOptions: { anthropic: { thinking: { type: "disabled" } } },
+        omitTemperature: false,
+      };
+    }
+    const budgetMap: Record<Exclude<ReasoningEffort, "off">, number> = {
+      low: 2048,
+      medium: 8192,
+      high: 16384,
+      xhigh: 32768,
+      max: 48000,
+      on: 8192,
+    };
+    return {
+      providerOptions: {
+        anthropic: {
+          thinking: {
+            type: "enabled",
+            budgetTokens: budgetMap[effort],
+          },
+        },
+      },
+      // Anthropic API rejects custom temperature when extended thinking is enabled
+      omitTemperature: true,
+    };
+  }
+
+  if (p === "claude-cli" || p === "gemini-cli") {
+    return {
+      providerOptions: {
+        glados: { reasoningEffort: effort },
+      },
+      omitTemperature: false,
+    };
+  }
+
+  if (p === "openai" || p === "openai-codex") {
+    if (effort === "off") {
+      return { providerOptions: undefined, omitTemperature: false };
+    }
+    const mapped =
+      effort === "xhigh" || effort === "max"
+        ? p === "openai-codex" && /gpt-5|codex/.test(m)
+          ? "xhigh"
+          : "high"
+        : effort === "on"
+          ? "medium"
+          : effort;
+    return {
+      providerOptions: {
+        openai: {
+          reasoningEffort: mapped,
+          ...(p === "openai-codex" ? { reasoningSummary: "auto" } : {}),
+        },
+      },
+      omitTemperature: true,
+    };
+  }
+
+  if (p === "google") {
+    const budgetMap: Record<ReasoningEffort, number> = {
+      off: 0,
+      low: 2048,
+      medium: 8192,
+      high: 24576,
+      xhigh: 24576,
+      max: 24576,
+      on: 8192,
+    };
+    const budget = budgetMap[effort];
+    return {
+      providerOptions: {
+        google: {
+          thinkingConfig:
+            budget === 0
+              ? { thinkingBudget: 0 }
+              : { thinkingBudget: budget, includeThoughts: true },
+        },
+      },
+      omitTemperature: false,
+    };
+  }
+
+  // OpenAI-compatible & local engines (Ollama, LM Studio, DeepSeek, OpenRouter, xAI, Groq)
+  const compatEffort =
+    effort === "off"
+      ? "none"
+      : effort === "on"
+        ? "medium"
+        : effort === "xhigh" || effort === "max"
+          ? "high"
+          : effort;
+  return {
+    providerOptions: {
+      [p]: {
+        reasoningEffort: compatEffort,
+        think: effort !== "off",
+      },
+    },
+    omitTemperature: false,
+  };
 }
 
 /**

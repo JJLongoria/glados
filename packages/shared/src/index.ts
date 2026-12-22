@@ -54,6 +54,17 @@ export type PermissionMode = z.infer<typeof PermissionModeSchema>;
 export const DesktopModeSchema = z.enum(["off", "observe", "confirm", "drive"]);
 export type DesktopMode = z.infer<typeof DesktopModeSchema>;
 
+export const ReasoningEffortSchema = z.enum([
+  "off",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "on",
+]);
+export type ReasoningEffort = z.infer<typeof ReasoningEffortSchema>;
+
 export const WebSearchProviderSchema = z.enum([
   "auto",
   "duckduckgo",
@@ -77,6 +88,7 @@ export const GladosConfigSchema = z.object({
   autoCompactThresholdPercent: z.number().min(40).max(95).default(80),
   keepRecentMessages: z.number().int().min(2).max(30).default(8),
   systemAgentModels: z.record(z.string(), z.string()).default({}),
+  systemAgentEfforts: z.record(z.string(), ReasoningEffortSchema).default({}),
   webSearchProvider: WebSearchProviderSchema.default("auto"),
   webSearchSearxngUrl: z.string().default(""),
   dailyCostAlertUsd: z.number().min(0).default(0),
@@ -143,6 +155,7 @@ export const AgentDefinitionSchema = z.object({
   description: z.string().min(1),
   model: z.string().optional(),
   temperature: z.number().min(0).max(2).optional(),
+  reasoningEffort: ReasoningEffortSchema.optional(),
   tools: z.array(z.string()).default([]),
   instructions: z.string().min(1),
   isSystem: z.boolean().default(false),
@@ -189,6 +202,7 @@ export const ChatAttachmentSchema = z.object({
 export type ChatAttachment = z.infer<typeof ChatAttachmentSchema>;
 
 export const ChatMessageBlockSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("reasoning"), text: z.string() }),
   z.object({ kind: z.literal("text"), text: z.string() }),
   z.object({ kind: z.literal("tool"), toolCallId: z.string() }),
   z.object({ kind: z.literal("subagent"), subagentId: z.string() }),
@@ -200,6 +214,7 @@ export const ChatMessageSchema = z.object({
   sessionId: z.string(),
   role: z.enum(["user", "assistant", "system"]),
   content: z.string(),
+  reasoning: z.string().optional(),
   agentName: z.string().optional(),
   model: z.string().optional(),
   toolCalls: z.array(ToolCallRecordSchema).optional(),
@@ -216,6 +231,7 @@ export const ChatSessionSchema = z.object({
   modelOverride: z.string().optional(),
   projectId: z.string().nullable().optional(),
   planMode: z.boolean().optional(),
+  reasoningEffort: ReasoningEffortSchema.nullable().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -500,6 +516,7 @@ export const ClientWsMessageSchema = z.discriminatedUnion("type", [
     permissionMode: PermissionModeSchema.optional(),
     desktopMode: DesktopModeSchema.optional(),
     planMode: z.boolean().optional(),
+    reasoningEffort: ReasoningEffortSchema.optional(),
   }),
   z.object({
     type: z.literal("chat.abort"),
@@ -638,6 +655,13 @@ export const ServerWsMessageSchema = z.discriminatedUnion("type", [
   }),
   z.object({
     type: z.literal("chat.delta"),
+    sessionId: z.string(),
+    runId: z.string(),
+    text: z.string(),
+    subagentId: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("chat.reasoning"),
     sessionId: z.string(),
     runId: z.string(),
     text: z.string(),
@@ -817,6 +841,8 @@ export const ModelSpecSchema = z.object({
   vision: z.boolean().default(false),
   toolCall: z.boolean().default(true),
   reasoning: z.boolean().default(false),
+  reasoningLevels: z.array(ReasoningEffortSchema).optional(),
+  defaultReasoningEffort: ReasoningEffortSchema.optional(),
   source: z.enum(["models.dev", "ollama", "lmstudio", "builtin"]),
 });
 export type ModelSpec = z.infer<typeof ModelSpecSchema>;

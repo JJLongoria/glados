@@ -157,6 +157,7 @@ export function extractGladosToolCalls(text: string): {
  */
 export function parseClaudeCliJsonLine(line: string): {
   deltaText?: string;
+  deltaReasoning?: string;
   fallbackFullText?: string;
   error?: string;
   usage?: { promptTokens: number; completionTokens: number };
@@ -171,13 +172,16 @@ export function parseClaudeCliJsonLine(line: string): {
     return {};
   }
 
-  // Incremental token deltas
+  // Incremental token & thinking deltas
   if (obj.type === "stream_event" && obj.event && typeof obj.event === "object") {
     const evt = obj.event as Record<string, unknown>;
     if (evt.type === "content_block_delta" && evt.delta && typeof evt.delta === "object") {
       const delta = evt.delta as Record<string, unknown>;
       if (delta.type === "text_delta" && typeof delta.text === "string") {
         return { deltaText: delta.text };
+      }
+      if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
+        return { deltaReasoning: delta.thinking };
       }
     }
     return {};
@@ -229,6 +233,7 @@ export function parseClaudeCliJsonLine(line: string): {
  */
 export function parseGeminiCliJsonLine(line: string): {
   deltaText?: string;
+  deltaReasoning?: string;
   fallbackFullText?: string;
   error?: string;
   usage?: { promptTokens: number; completionTokens: number };
@@ -415,10 +420,11 @@ export function buildClaudeStreamJsonInput(serialized: SerializedCliPrompt): str
   );
 }
 
-function resolveCliCommand(
+export function resolveCliCommand(
   kind: CliBackendKind,
   modelId: string,
-  hasImages: boolean
+  hasImages: boolean,
+  reasoningEffort?: string
 ): { bin: string; args: string[] } {
   const cleanModel = modelId.trim();
   if (cleanModel && !SAFE_MODEL_REGEX.test(cleanModel)) {
@@ -442,6 +448,22 @@ function resolveCliCommand(
     }
     if (cleanModel && cleanModel !== "default") {
       args.push("--model", cleanModel);
+    }
+    // Pass official `--effort` flag for Claude CLI when requested on reasoning-capable models
+    const lowerModel = cleanModel.toLowerCase();
+    const isHaiku3 = lowerModel === "haiku" || lowerModel.includes("3-5-haiku");
+    if (reasoningEffort && reasoningEffort !== "off" && !isHaiku3) {
+      const cliEffort =
+        reasoningEffort === "xhigh"
+          ? "high"
+          : reasoningEffort === "on"
+            ? "high"
+            : ["low", "medium", "high", "max"].includes(reasoningEffort)
+              ? reasoningEffort
+              : undefined;
+      if (cliEffort) {
+        args.push("--effort", cliEffort);
+      }
     }
     // Disable Claude CLI built-in tools so GLaDOS owns tool execution & HITL.
     // On Windows with shell:true, an empty "" arg gets stripped by cmd.exe unless quoted via --tools="".
@@ -532,7 +554,15 @@ export class CliLanguageModel implements LanguageModelV1 {
     const stdinPayload = useClaudeMultimodal
       ? buildClaudeStreamJsonInput(serialized)
       : serialized.text;
-    const { bin, args } = resolveCliCommand(this.kind, this.modelId, useClaudeMultimodal);
+    const rawEffort = (
+      options.providerMetadata as { glados?: { reasoningEffort?: string } } | undefined
+    )?.glados?.reasoningEffort;
+    const { bin, args } = resolveCliCommand(
+      this.kind,
+      this.modelId,
+      useClaudeMultimodal,
+      rawEffort
+    );
     const isWin = process.platform === "win32";
     const parseLine =
       this.kind === "claude-cli" ? parseClaudeCliJsonLine : parseGeminiCliJsonLine;
@@ -604,6 +634,9 @@ export class CliLanguageModel implements LanguageModelV1 {
           const parsed = parseLine(line);
           if (parsed.usage) usage = parsed.usage;
           if (parsed.error) cliError = parsed.error;
+          if (parsed.deltaReasoning) {
+            controller.enqueue({ type: "reasoning", textDelta: parsed.deltaReasoning });
+          }
           if (parsed.deltaText) {
             sawDelta = true;
             accumulatedText += parsed.deltaText;

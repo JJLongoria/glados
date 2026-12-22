@@ -1,7 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import YAML from "yaml";
-import { AgentDefinitionSchema, type AgentDefinition } from "@glados/shared";
+import {
+  AgentDefinitionSchema,
+  ReasoningEffortSchema,
+  type AgentDefinition,
+  type ReasoningEffort,
+} from "@glados/shared";
 import type { VaultService } from "../memory/vault.js";
 import type { ConfigStore } from "../config/store.js";
 
@@ -46,6 +51,11 @@ export const ALL_GLADOS_TOOLS = [
   "artifact_update",
   "artifact_list",
   "artifact_read",
+  "plan_enter",
+  "plan_create",
+  "plan_update",
+  "plan_read",
+  "plan_update_step",
   "desktop_list_windows",
   "desktop_ui_tree",
   "desktop_click_element",
@@ -125,6 +135,7 @@ export class AgentRegistry {
     const cfg = this.configStore.get();
     const fallbackModel = cfg.fastModel?.trim() || cfg.defaultModel;
     const assigned = cfg.systemAgentModels ?? {};
+    const assignedEfforts = cfg.systemAgentEfforts ?? {};
 
     return [
       {
@@ -134,6 +145,7 @@ export class AgentRegistry {
           "Agente de sistema interno encargado de compactar conversaciones largas preservando decisiones, archivos y estado sin pérdida.",
         model: assigned["system-compactor"]?.trim() || fallbackModel,
         temperature: 0.15,
+        reasoningEffort: assignedEfforts["system-compactor"] ?? "low",
         tools: [],
         instructions: SYSTEM_COMPACTOR_INSTRUCTIONS,
         isSystem: true,
@@ -146,6 +158,7 @@ export class AgentRegistry {
           "Agente de sistema interno (Cerebro Vivo) que destila conversaciones recientes en notas organizadas del Vault Obsidian con [[wikilinks]].",
         model: assigned["system-memory-consolidator"]?.trim() || fallbackModel,
         temperature: 0.2,
+        reasoningEffort: assignedEfforts["system-memory-consolidator"] ?? "low",
         tools: [
           "vault_list_folders",
           "vault_create_folder",
@@ -162,19 +175,39 @@ export class AgentRegistry {
     ];
   }
 
-  setSystemAgentModel(name: string, model: string | null): AgentDefinition {
+  setSystemAgentModel(
+    name: string,
+    model: string | null,
+    reasoningEffort?: ReasoningEffort | null
+  ): AgentDefinition {
     const normalized = name.trim().toLowerCase();
     if (!SYSTEM_WORKER_NAMES.has(normalized)) {
       throw new Error(`"${name}" is not a configurable internal system agent.`);
     }
-    const current = this.configStore.get().systemAgentModels ?? {};
-    const next = { ...current };
+    const cfg = this.configStore.get();
+    const nextModels = { ...(cfg.systemAgentModels ?? {}) };
     if (model && model.trim()) {
-      next[normalized] = model.trim();
+      nextModels[normalized] = model.trim();
     } else {
-      delete next[normalized];
+      delete nextModels[normalized];
     }
-    this.configStore.update({ systemAgentModels: next });
+
+    const patch: {
+      systemAgentModels: Record<string, string>;
+      systemAgentEfforts?: Record<string, ReasoningEffort>;
+    } = { systemAgentModels: nextModels };
+
+    if (reasoningEffort !== undefined) {
+      const nextEfforts = { ...(cfg.systemAgentEfforts ?? {}) };
+      if (reasoningEffort) {
+        nextEfforts[normalized] = reasoningEffort;
+      } else {
+        delete nextEfforts[normalized];
+      }
+      patch.systemAgentEfforts = nextEfforts;
+    }
+
+    this.configStore.update(patch);
     return this.get(normalized)!;
   }
 
@@ -237,6 +270,7 @@ export class AgentRegistry {
     };
     if (validated.model) frontmatter.model = validated.model;
     if (validated.temperature !== undefined) frontmatter.temperature = validated.temperature;
+    if (validated.reasoningEffort) frontmatter.reasoningEffort = validated.reasoningEffort;
 
     const yamlText = YAML.stringify(frontmatter).trimEnd();
     const content = `---\n${yamlText}\n---\n\n${validated.instructions.trim()}\n`;
@@ -276,6 +310,11 @@ export class AgentRegistry {
           typeof meta.description === "string" ? meta.description : `Custom agent ${stem}`,
         model: typeof meta.model === "string" && meta.model.trim() ? meta.model.trim() : undefined,
         temperature: typeof meta.temperature === "number" ? meta.temperature : undefined,
+        reasoningEffort:
+          typeof meta.reasoningEffort === "string" &&
+          ReasoningEffortSchema.safeParse(meta.reasoningEffort).success
+            ? (meta.reasoningEffort as ReasoningEffort)
+            : undefined,
         tools: Array.isArray(meta.tools)
           ? meta.tools.filter((item): item is string => typeof item === "string")
           : [],

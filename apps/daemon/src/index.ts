@@ -295,6 +295,7 @@ export function startGladosDaemon(options?: {
             permissionMode: msg.permissionMode,
             desktopMode: msg.desktopMode,
             planMode: msg.planMode,
+            reasoningEffort: msg.reasoningEffort,
             emit: broadcast,
             signal: controller.signal,
           })

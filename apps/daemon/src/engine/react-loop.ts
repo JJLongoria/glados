@@ -11,6 +11,7 @@ import type {
   McpServerStatus,
   PermissionMode,
   ProjectDefinition,
+  ReasoningEffort,
   ServerWsMessage,
   SessionPlan,
   SkillDefinition,
@@ -21,7 +22,11 @@ import type {
 import type { ConfigStore } from "../config/store.js";
 import type { GladosDatabase } from "../db/database.js";
 import type { VaultService } from "../memory/vault.js";
-import type { ModelResolver } from "../models/resolver.js";
+import {
+  buildReasoningProviderOptions,
+  resolveSupportedEffort,
+  type ModelResolver,
+} from "../models/resolver.js";
 import type { ModelCatalogService } from "../models/catalog.js";
 import type { AgentRegistry } from "../agents/loader.js";
 import type { SkillsRegistry } from "../skills/loader.js";
@@ -52,6 +57,7 @@ export interface RunChatParams {
   permissionMode?: PermissionMode;
   desktopMode?: DesktopMode;
   planMode?: boolean;
+  reasoningEffort?: ReasoningEffort;
   emit: (event: ServerWsMessage) => void;
   signal?: AbortSignal;
 }
@@ -636,6 +642,8 @@ export class ReactEngine {
 
     const permissionMode = params.permissionMode ?? config.permissionMode;
     const desktopMode: DesktopMode = params.desktopMode ?? "off";
+    const requestedEffort =
+      params.reasoningEffort ?? session.reasoningEffort ?? agent.reasoningEffort ?? undefined;
     const runId = crypto.randomUUID();
 
     params.emit({
@@ -747,7 +755,11 @@ export class ReactEngine {
     const subagentsLog: SubagentActivity[] = [];
     const blocksLog: ChatMessageBlock[] = [];
 
-    let result: { text: string; usage: { inputTokens: number; outputTokens: number } };
+    let result: {
+      text: string;
+      reasoning: string;
+      usage: { inputTokens: number; outputTokens: number };
+    };
     try {
       result = await this.executeLoop({
         sessionId: params.sessionId,
@@ -761,6 +773,8 @@ export class ReactEngine {
         messages: buildCoreMessages(),
         permissionMode,
         desktopMode,
+        planMode: effectivePlanMode,
+        reasoningEffort: requestedEffort,
         emit: params.emit,
         signal: params.signal,
         depth: 0,
@@ -803,6 +817,7 @@ export class ReactEngine {
           permissionMode,
           desktopMode,
           planMode: effectivePlanMode,
+          reasoningEffort: requestedEffort,
           emit: params.emit,
           signal: params.signal,
           depth: 0,
@@ -820,6 +835,7 @@ export class ReactEngine {
       sessionId: params.sessionId,
       role: "assistant",
       content: result.text || "(Sin respuesta textual)",
+      reasoning: result.reasoning || undefined,
       agentName: agent.name,
       model: effectiveModelId,
       toolCalls: toolCallsLog.length > 0 ? toolCallsLog : undefined,
@@ -954,6 +970,7 @@ export class ReactEngine {
     permissionMode: PermissionMode;
     desktopMode: DesktopMode;
     planMode?: boolean;
+    reasoningEffort?: ReasoningEffort;
     emit: (event: ServerWsMessage) => void;
     signal?: AbortSignal;
     depth: number;
@@ -962,7 +979,7 @@ export class ReactEngine {
     toolCallsLog: ToolCallRecord[];
     subagentsLog: SubagentActivity[];
     blocksLog?: ChatMessageBlock[];
-  }): Promise<{ text: string; usage: { inputTokens: number; outputTokens: number } }> {
+  }): Promise<{ text: string; reasoning: string; usage: { inputTokens: number; outputTokens: number } }> {
     const config = this.configStore.get();
     const effectiveWorkspaceRoot = params.workspaceRoot ?? config.workspacePath;
     const projectInstructions =
@@ -1075,6 +1092,7 @@ export class ReactEngine {
     const readArtifactVersions = this.getSessionReadArtifactsMap(params.sessionId);
     const readPlanVersions = this.getSessionReadPlansMap(params.sessionId);
     let finalText = "";
+    let finalReasoning = "";
     let totalInputTokens = 0;
     let totalOutputTokens = 0;
 
@@ -1209,22 +1227,47 @@ export class ReactEngine {
             messages: compacted,
           })
         : { systemPrompt, messages: compacted, totalRedactions: 0, categories: {} };
+      const modelSpec = this.modelCatalog?.getSpec(params.modelId);
+      const effectiveEffort = resolveSupportedEffort(
+        params.reasoningEffort,
+        modelSpec?.reasoningLevels ?? []
+      );
+      const { providerOptions, omitTemperature } = buildReasoningProviderOptions(
+        resolved.providerId,
+        resolved.modelName,
+        effectiveEffort
+      );
       const stream = streamText({
         model: resolved.languageModel,
         system: shielded.systemPrompt,
         messages: shielded.messages,
         tools: Object.keys(aiTools).length > 0 ? aiTools : undefined,
-        temperature: params.agent.temperature ?? 0.3,
+        ...(omitTemperature ? {} : { temperature: params.agent.temperature ?? 0.3 }),
+        ...(providerOptions
+          ? { providerOptions: providerOptions as Parameters<typeof streamText>[0]["providerOptions"] }
+          : {}),
         abortSignal: params.signal,
       });
 
       let stepText = "";
+      let stepReasoning = "";
       let generatingToolName = "";
       let generatingToolBytes = 0;
       let lastGenStatusAt = 0;
 
       for await (const part of stream.fullStream) {
-        if (part.type === "text-delta") {
+        if (part.type === "reasoning") {
+          stepReasoning += part.textDelta;
+          if (!isChild) {
+            params.emit({
+              type: "chat.reasoning",
+              sessionId: params.sessionId,
+              runId: params.runId,
+              text: part.textDelta,
+              subagentId: params.subagentId,
+            });
+          }
+        } else if (part.type === "text-delta") {
           stepText += part.textDelta;
           if (!isChild) {
             params.emit({
@@ -1264,6 +1307,15 @@ export class ReactEngine {
       const [toolCalls, usage] = await Promise.all([stream.toolCalls, stream.usage]);
       totalInputTokens += Number.isFinite(usage.promptTokens) ? usage.promptTokens : 0;
       totalOutputTokens += Number.isFinite(usage.completionTokens) ? usage.completionTokens : 0;
+
+      if (stepReasoning.trim()) {
+        finalReasoning = finalReasoning
+          ? `${finalReasoning}\n\n${stepReasoning.trim()}`
+          : stepReasoning.trim();
+        if (!isChild && params.blocksLog) {
+          params.blocksLog.push({ kind: "reasoning", text: stepReasoning.trim() });
+        }
+      }
 
       if (stepText.trim()) {
         finalText = finalText ? `${finalText}\n\n${stepText}` : stepText;
@@ -1498,6 +1550,7 @@ export class ReactEngine {
 
     return {
       text: finalText,
+      reasoning: finalReasoning.trim(),
       usage: {
         inputTokens: totalInputTokens,
         outputTokens: totalOutputTokens,

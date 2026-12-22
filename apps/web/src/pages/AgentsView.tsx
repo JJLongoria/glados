@@ -1,12 +1,24 @@
-import { useMemo, useState } from "react";
-import { Bot, Cpu, Lock, Plus, Save, Sparkles, Trash2 } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { Bot, Brain, Cpu, Lock, Plus, Save, Sparkles, Trash2 } from "lucide-react";
 import type {
   AgentDefinition,
   GladosConfig,
+  ModelSpec,
   PublicProviderStatus,
+  ReasoningEffort,
   ToolDescriptor,
 } from "@glados/shared";
 import { api } from "../api.js";
+
+const EFFORT_LABELS: Record<ReasoningEffort, string> = {
+  off: "Desactivado (Off)",
+  low: "Bajo (Low)",
+  medium: "Medio (Medium)",
+  high: "Alto (High)",
+  xhigh: "Extra Alto (XHigh)",
+  max: "Máximo (Max)",
+  on: "Activado (On)",
+};
 
 interface AgentsViewProps {
   config: GladosConfig;
@@ -38,6 +50,7 @@ export function AgentsView({
   const [description, setDescription] = useState("");
   const [model, setModel] = useState("");
   const [temperature, setTemperature] = useState(0.3);
+  const [reasoningEffort, setReasoningEffort] = useState<"" | ReasoningEffort>("");
   const [selectedTools, setSelectedTools] = useState<string[]>([]);
   const [instructions, setInstructions] = useState("");
   const [saving, setSaving] = useState(false);
@@ -63,6 +76,7 @@ export function AgentsView({
     setDescription(agent.description);
     setModel(agent.model ?? "");
     setTemperature(agent.temperature ?? 0.3);
+    setReasoningEffort(agent.reasoningEffort ?? "");
     setSelectedTools(agent.tools);
     setInstructions(agent.instructions);
     setError(null);
@@ -77,6 +91,7 @@ export function AgentsView({
     setDescription("Agente personalizado de Aperture Labs");
     setModel("");
     setTemperature(0.4);
+    setReasoningEffort("");
     setSelectedTools(["fs_read", "fs_glob", "fs_grep", "vault_search", "vault_read"]);
     setInstructions("Eres un agente especialista diseñado por el usuario.");
     setError(null);
@@ -94,12 +109,17 @@ export function AgentsView({
     setError(null);
     setFeedback(null);
     try {
+      const effectiveEffortToSave =
+        supportedLevels.length > 0 && reasoningEffort && supportedLevels.includes(reasoningEffort)
+          ? reasoningEffort
+          : undefined;
       const saved = await api.saveAgent({
         name: name.trim().toLowerCase(),
         displayName: displayName.trim(),
         description: description.trim(),
         model: model.trim() || undefined,
         temperature,
+        reasoningEffort: effectiveEffortToSave,
         tools: selectedTools,
         instructions: instructions.trim(),
       });
@@ -125,7 +145,37 @@ export function AgentsView({
   const isEditingSystemWorker = !creating && selected?.kind === "system_worker";
 
   const [systemModelDraft, setSystemModelDraft] = useState("");
+  const [systemEffortDraft, setSystemEffortDraft] = useState<"" | ReasoningEffort>("");
   const [savingSystemModel, setSavingSystemModel] = useState(false);
+  const [modelSpec, setModelSpec] = useState<ModelSpec | null>(null);
+
+  const effectiveTargetModel = useMemo(() => {
+    if (isEditingSystemWorker) {
+      return systemModelDraft.trim() || config.fastModel?.trim() || config.defaultModel;
+    }
+    return model.trim() || config.defaultModel;
+  }, [isEditingSystemWorker, systemModelDraft, model, config.fastModel, config.defaultModel]);
+
+  useEffect(() => {
+    if (isEditingGlados) return;
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      void api
+        .getModelSpec(effectiveTargetModel)
+        .then((res) => {
+          if (!cancelled) setModelSpec(res.spec);
+        })
+        .catch(() => {
+          if (!cancelled) setModelSpec(null);
+        });
+    }, 160);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [effectiveTargetModel, isEditingGlados]);
+
+  const supportedLevels = modelSpec?.reasoningLevels ?? [];
 
   const coreAgents = useMemo(() => agents.filter((a) => a.kind === "core" || a.name === "glados"), [agents]);
   const systemWorkers = useMemo(() => agents.filter((a) => a.kind === "system_worker"), [agents]);
@@ -137,6 +187,7 @@ export function AgentsView({
   const selectAgentCard = (agent: AgentDefinition) => {
     loadIntoForm(agent);
     setSystemModelDraft(agent.model ?? "");
+    setSystemEffortDraft(agent.reasoningEffort ?? "");
   };
 
   const handleSaveSystemWorkerModel = async () => {
@@ -145,9 +196,17 @@ export function AgentsView({
     setError(null);
     setFeedback(null);
     try {
-      await api.setSystemAgentModel(selected.name, systemModelDraft.trim() || null);
+      const effectiveSystemEffort =
+        supportedLevels.length > 0 && systemEffortDraft && supportedLevels.includes(systemEffortDraft)
+          ? systemEffortDraft
+          : null;
+      await api.setSystemAgentModel(
+        selected.name,
+        systemModelDraft.trim() || null,
+        effectiveSystemEffort
+      );
       await onRefreshAgents();
-      setFeedback(`Modelo del agente de sistema "${selected.displayName}" actualizado.`);
+      setFeedback(`Configuración del agente de sistema "${selected.displayName}" actualizada.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -332,8 +391,42 @@ export function AgentsView({
                     className="px-4 py-2 rounded-lg bg-[#ff8c1a] hover:bg-[#ff9c38] text-[#0b0d11] text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                   >
                     <Save className="w-3.5 h-3.5" />
-                    Guardar modelo
+                    Guardar
                   </button>
+                </div>
+                <div className="pt-2">
+                  <label className="block text-xs font-medium text-slate-300 mb-1 flex items-center gap-1.5">
+                    <Brain className="w-3.5 h-3.5 text-cyan-300" />
+                    Nivel de razonamiento por defecto ({effectiveTargetModel})
+                  </label>
+                  {supportedLevels.length > 0 ? (
+                    <select
+                      value={
+                        systemEffortDraft && supportedLevels.includes(systemEffortDraft)
+                          ? systemEffortDraft
+                          : ""
+                      }
+                      onChange={(e) => setSystemEffortDraft(e.target.value as "" | ReasoningEffort)}
+                      className="w-full max-w-xs px-3 py-2 rounded-lg bg-[#151a25] border border-[#252e40] text-xs text-white focus:outline-none focus:border-[#00c8ff]"
+                    >
+                      <option value="">
+                        Auto (
+                        {modelSpec?.defaultReasoningEffort
+                          ? EFFORT_LABELS[modelSpec.defaultReasoningEffort]
+                          : "por defecto del modelo"}
+                        )
+                      </option>
+                      {supportedLevels.map((lvl) => (
+                        <option key={lvl} value={lvl}>
+                          {EFFORT_LABELS[lvl]}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <div className="px-3 py-2 rounded-lg bg-[#0d1119] border border-[#222b3d] text-[11px] text-slate-400">
+                      El modelo <code className="text-cyan-300">{effectiveTargetModel}</code> no soporta niveles de razonamiento configurables.
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -475,6 +568,41 @@ export function AgentsView({
                   className="w-full mt-2 accent-[#ff8c1a]"
                 />
               </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-300 mb-1 flex items-center gap-1.5">
+                <Brain className="w-3.5 h-3.5 text-cyan-300" />
+                Nivel de razonamiento / esfuerzo por defecto ({effectiveTargetModel})
+              </label>
+              {supportedLevels.length > 0 ? (
+                <select
+                  value={
+                    reasoningEffort && supportedLevels.includes(reasoningEffort)
+                      ? reasoningEffort
+                      : ""
+                  }
+                  onChange={(e) => setReasoningEffort(e.target.value as "" | ReasoningEffort)}
+                  className="w-full max-w-sm px-3 py-2 rounded-lg bg-[#151a25] border border-[#252e40] text-xs text-white focus:outline-none focus:border-[#00c8ff]"
+                >
+                  <option value="">
+                    Auto (
+                    {modelSpec?.defaultReasoningEffort
+                      ? EFFORT_LABELS[modelSpec.defaultReasoningEffort]
+                      : "por defecto del modelo"}
+                    )
+                  </option>
+                  {supportedLevels.map((lvl) => (
+                    <option key={lvl} value={lvl}>
+                      {EFFORT_LABELS[lvl]}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <div className="px-3 py-2 rounded-lg bg-[#0d1119] border border-[#222b3d] text-[11px] text-slate-400">
+                  El modelo <code className="text-cyan-300">{effectiveTargetModel}</code> no soporta niveles de razonamiento configurables. Cambia a un modelo con razonamiento (p. ej. Sonnet/Opus, GPT-5, Gemini 2.5 Pro/Flash o DeepSeek R1/Qwen3) para elegir el nivel aquí.
+                </div>
+              )}
             </div>
 
             <div>

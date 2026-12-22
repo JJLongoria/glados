@@ -22,6 +22,7 @@ import type {
   PlanStep,
   PlanStepStatus,
   PlanVersion,
+  ReasoningEffort,
   SessionCompaction,
   SessionPlan,
   SubagentActivity,
@@ -128,6 +129,7 @@ interface SessionRow {
   model_override: string | null;
   project_id: string | null;
   plan_mode: number | null;
+  reasoning_effort: ReasoningEffort | null;
   created_at: string;
   updated_at: string;
 }
@@ -166,6 +168,7 @@ interface MessageRow {
   session_id: string;
   role: "user" | "assistant" | "system";
   content: string;
+  reasoning: string | null;
   agent_name: string | null;
   model: string | null;
   tool_calls_json: string | null;
@@ -435,12 +438,18 @@ export class GladosDatabase {
     if (!cols.some((c) => c.name === "plan_mode")) {
       this.db.exec(`ALTER TABLE sessions ADD COLUMN plan_mode INTEGER NOT NULL DEFAULT 0;`);
     }
+    if (!cols.some((c) => c.name === "reasoning_effort")) {
+      this.db.exec(`ALTER TABLE sessions ADD COLUMN reasoning_effort TEXT;`);
+    }
 
     const msgCols = this.db
       .prepare(`PRAGMA table_info(messages)`)
       .all() as unknown as Array<{ name: string }>;
     if (!msgCols.some((c) => c.name === "blocks_json")) {
       this.db.exec(`ALTER TABLE messages ADD COLUMN blocks_json TEXT;`);
+    }
+    if (!msgCols.some((c) => c.name === "reasoning")) {
+      this.db.exec(`ALTER TABLE messages ADD COLUMN reasoning TEXT;`);
     }
 
     const artCols = this.db
@@ -497,6 +506,7 @@ export class GladosDatabase {
       modelOverride: modelOverride ?? undefined,
       projectId,
       planMode: false,
+      reasoningEffort: null,
       createdAt: now,
       updatedAt: now,
     };
@@ -513,6 +523,7 @@ export class GladosDatabase {
       modelOverride: row.model_override ?? undefined,
       projectId: row.project_id ?? null,
       planMode: Boolean(row.plan_mode),
+      reasoningEffort: row.reasoning_effort ?? null,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     }));
@@ -530,6 +541,7 @@ export class GladosDatabase {
       modelOverride: row.model_override ?? undefined,
       projectId: row.project_id ?? null,
       planMode: Boolean(row.plan_mode),
+      reasoningEffort: row.reasoning_effort ?? null,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -543,6 +555,7 @@ export class GladosDatabase {
       modelOverride?: string | null;
       projectId?: string | null;
       planMode?: boolean;
+      reasoningEffort?: ReasoningEffort | null;
     }
   ): ChatSession | undefined {
     const existing = this.getSession(id);
@@ -558,13 +571,17 @@ export class GladosDatabase {
       patch.projectId === undefined ? existing.projectId ?? null : patch.projectId;
     const planMode =
       patch.planMode === undefined ? (existing.planMode ? 1 : 0) : patch.planMode ? 1 : 0;
+    const reasoningEffort =
+      patch.reasoningEffort === undefined
+        ? existing.reasoningEffort ?? null
+        : patch.reasoningEffort;
 
     this.db
       .prepare(
-        `UPDATE sessions SET title = ?, agent_name = ?, model_override = ?, project_id = ?, plan_mode = ?, updated_at = ?
+        `UPDATE sessions SET title = ?, agent_name = ?, model_override = ?, project_id = ?, plan_mode = ?, reasoning_effort = ?, updated_at = ?
          WHERE id = ?`
       )
-      .run(title, agentName, modelOverride, projectId, planMode, now, id);
+      .run(title, agentName, modelOverride, projectId, planMode, reasoningEffort, now, id);
 
     return this.getSession(id);
   }
@@ -582,6 +599,7 @@ export class GladosDatabase {
     sessionId: string;
     role: "user" | "assistant" | "system";
     content: string;
+    reasoning?: string;
     agentName?: string;
     model?: string;
     toolCalls?: ToolCallRecord[];
@@ -599,14 +617,15 @@ export class GladosDatabase {
 
     this.db
       .prepare(
-        `INSERT INTO messages (id, session_id, role, content, agent_name, model, tool_calls_json, subagents_json, blocks_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO messages (id, session_id, role, content, reasoning, agent_name, model, tool_calls_json, subagents_json, blocks_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
         input.sessionId,
         input.role,
         input.content,
+        input.reasoning?.trim() || null,
         input.agentName ?? null,
         input.model ?? null,
         toolCallsJson,
@@ -626,6 +645,7 @@ export class GladosDatabase {
       sessionId: input.sessionId,
       role: input.role,
       content: input.content,
+      reasoning: input.reasoning?.trim() || undefined,
       agentName: input.agentName,
       model: input.model,
       toolCalls: input.toolCalls,
@@ -645,6 +665,7 @@ export class GladosDatabase {
       sessionId: row.session_id,
       role: row.role,
       content: row.content,
+      reasoning: row.reasoning ?? undefined,
       agentName: row.agent_name ?? undefined,
       model: row.model ?? undefined,
       toolCalls: row.tool_calls_json

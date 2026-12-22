@@ -17,6 +17,7 @@ import {
   ArtifactTypeSchema,
   ProjectTypeSchema,
   ProviderEntrySchema,
+  ReasoningEffortSchema,
   RewindModeSchema,
   type SystemTelemetry,
   WebSearchProviderSchema,
@@ -120,6 +121,7 @@ const ConfigPatchSchema = z.object({
 
 const SystemAgentModelPatchSchema = z.object({
   model: z.string().nullable(),
+  reasoningEffort: ReasoningEffortSchema.nullable().optional(),
 });
 
 const CompactSessionBodySchema = z.object({
@@ -148,6 +150,7 @@ const SessionPatchSchema = z.object({
   agentName: z.string().min(1).optional(),
   modelOverride: z.string().nullable().optional(),
   projectId: z.string().nullable().optional(),
+  reasoningEffort: ReasoningEffortSchema.nullable().optional(),
 });
 
 const ProjectCreateSchema = z.object({
@@ -384,6 +387,28 @@ export function createHonoApp(deps: AppDependencies): Hono {
     return c.json(result, result.ok ? 200 : 400);
   });
 
+  app.get("/api/models/spec", (c) => {
+    const modelId = c.req.query("model")?.trim() || deps.configStore.get().defaultModel;
+    if (!deps.modelCatalog) {
+      return c.json({
+        spec: {
+          id: modelId,
+          providerId: modelId.split("/")[0] || "unknown",
+          modelKey: modelId.split("/").slice(1).join("/") || modelId,
+          name: modelId,
+          contextWindow: 128_000,
+          maxOutputTokens: 8192,
+          vision: false,
+          toolCall: true,
+          reasoning: false,
+          reasoningLevels: [],
+          source: "builtin",
+        },
+      });
+    }
+    return c.json({ spec: deps.modelCatalog.getSpec(modelId) });
+  });
+
   app.get("/api/models/catalog", (c) => {
     if (!deps.modelCatalog) {
       return c.json({
@@ -472,7 +497,11 @@ export function createHonoApp(deps: AppDependencies): Hono {
   app.patch("/api/agents/system/:name/model", async (c) => {
     const name = c.req.param("name");
     const body = SystemAgentModelPatchSchema.parse(await c.req.json());
-    const agent = deps.agentRegistry.setSystemAgentModel(name, body.model);
+    const agent = deps.agentRegistry.setSystemAgentModel(
+      name,
+      body.model,
+      body.reasoningEffort
+    );
     return c.json({ agent });
   });
 
