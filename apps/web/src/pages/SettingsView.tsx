@@ -64,6 +64,8 @@ interface SettingsViewProps {
   overlayBusy: boolean;
   onToggleOverlay: () => Promise<void>;
   onRefreshConfig: () => Promise<void>;
+  externalSectionRequest?: { section: SettingsSection; nonce: number } | null;
+  onSelectSection?: (section: SettingsSection) => void;
 }
 
 export function SettingsView({
@@ -76,8 +78,18 @@ export function SettingsView({
   overlayBusy,
   onToggleOverlay,
   onRefreshConfig,
+  externalSectionRequest,
+  onSelectSection,
 }: SettingsViewProps) {
-  const [section, setSection] = useState<SettingsSection>("general");
+  const [section, setSection] = useState<SettingsSection>(
+    () => externalSectionRequest?.section ?? "general"
+  );
+
+  useEffect(() => {
+    if (externalSectionRequest?.section) {
+      setSection(externalSectionRequest.section);
+    }
+  }, [externalSectionRequest]);
 
   // General & Paths
   const [vaultPath, setVaultPath] = useState(config.vaultPath);
@@ -496,7 +508,10 @@ export function SettingsView({
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setSection(item.id)}
+                onClick={() => {
+                  setSection(item.id);
+                  onSelectSection?.(item.id);
+                }}
                 className={`w-full text-left px-3 py-2.5 rounded-xl border transition cursor-pointer flex items-start gap-2.5 ${
                   active
                     ? "bg-[#1a2232] border-[#ff8c1a]/50 text-white"

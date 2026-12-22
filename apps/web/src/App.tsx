@@ -46,18 +46,16 @@ import { ModelsView } from "./pages/ModelsView.js";
 import { SettingsView } from "./pages/SettingsView.js";
 import { OverlayView } from "./pages/OverlayView.js";
 import { CommandPalette, type PaletteAction } from "./components/CommandPalette.js";
-
-type NavTab =
-  | "chat"
-  | "projects"
-  | "vault"
-  | "agents"
-  | "skills"
-  | "mcp"
-  | "cron"
-  | "channels"
-  | "models"
-  | "settings";
+import {
+  isOverlayLocation,
+  readCurrentRoute,
+  syncBrowserUrl,
+  type GladosRoute,
+  type NavTab,
+  type ProjectExplorerTab,
+  type SettingsSection,
+  type VaultViewMode,
+} from "./router.js";
 
 interface ProactiveToast {
   runId: string;
@@ -68,7 +66,8 @@ interface ProactiveToast {
 }
 
 export function App() {
-  const [tab, setTab] = useState<NavTab>("chat");
+  const [initialRoute] = useState<GladosRoute>(() => readCurrentRoute());
+  const [tab, setTab] = useState<NavTab>(initialRoute.tab);
   const [config, setConfig] = useState<GladosConfig | null>(null);
   const [providers, setProviders] = useState<PublicProviderStatus[]>([]);
   const [agents, setAgents] = useState<AgentDefinition[]>([]);
@@ -82,17 +81,169 @@ export function App() {
   const [proactiveToasts, setProactiveToasts] = useState<ProactiveToast[]>([]);
   const [unreadCronCount, setUnreadCronCount] = useState(0);
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [chatSelectRequest, setChatSelectRequest] = useState<{ id: string; nonce: number } | null>(null);
-  const [newChatNonce, setNewChatNonce] = useState(0);
-  const [openProjectRequest, setOpenProjectRequest] = useState<{ id: string; nonce: number } | null>(
-    null
+  const [chatSelectRequest, setChatSelectRequest] = useState<{ id: string; nonce: number } | null>(
+    () =>
+      initialRoute.tab === "chat" && initialRoute.sessionId
+        ? { id: initialRoute.sessionId, nonce: 1 }
+        : null
   );
-  const [vaultNoteRequest, setVaultNoteRequest] = useState<{ path: string; nonce: number } | null>(null);
-  const [vaultModeRequest, setVaultModeRequest] = useState<{
-    mode: "editor" | "graph" | "split";
+  const [newChatNonce, setNewChatNonce] = useState(0);
+  const [openProjectRequest, setOpenProjectRequest] = useState<{
+    id: string | null;
+    sessionId?: string;
+    tab?: ProjectExplorerTab;
     nonce: number;
-  } | null>(null);
+  } | null>(() =>
+    initialRoute.tab === "projects" && initialRoute.projectId
+      ? {
+          id: initialRoute.projectId,
+          sessionId: initialRoute.sessionId,
+          tab: initialRoute.projectTab,
+          nonce: 1,
+        }
+      : null
+  );
+  const [vaultNoteRequest, setVaultNoteRequest] = useState<{ path: string; nonce: number } | null>(
+    () =>
+      initialRoute.tab === "vault" && initialRoute.notePath
+        ? { path: initialRoute.notePath, nonce: 1 }
+        : null
+  );
+  const [vaultModeRequest, setVaultModeRequest] = useState<{
+    mode: VaultViewMode;
+    nonce: number;
+  } | null>(() =>
+    initialRoute.tab === "vault" && initialRoute.vaultMode
+      ? { mode: initialRoute.vaultMode, nonce: 1 }
+      : null
+  );
   const [vaultConsolidateNonce, setVaultConsolidateNonce] = useState(0);
+  const [agentSelectRequest, setAgentSelectRequest] = useState<{
+    name: string;
+    nonce: number;
+  } | null>(() =>
+    initialRoute.tab === "agents" && initialRoute.agentName
+      ? { name: initialRoute.agentName, nonce: 1 }
+      : null
+  );
+  const [settingsSectionRequest, setSettingsSectionRequest] = useState<{
+    section: SettingsSection;
+    nonce: number;
+  } | null>(() =>
+    initialRoute.tab === "settings" && initialRoute.settingsSection
+      ? { section: initialRoute.settingsSection, nonce: 1 }
+      : null
+  );
+
+  const tabRef = useRef<NavTab>(tab);
+  tabRef.current = tab;
+  const applyingPopstateRef = useRef(false);
+  const rememberedRouteRef = useRef<{
+    chatSessionId?: string;
+    projectId?: string | null;
+    projectSessionId?: string;
+    projectTab?: ProjectExplorerTab;
+    vaultNote?: string;
+    vaultMode?: VaultViewMode;
+    agentName?: string;
+    settingsSection?: SettingsSection;
+  }>({
+    chatSessionId: initialRoute.tab === "chat" ? initialRoute.sessionId : undefined,
+    projectId: initialRoute.tab === "projects" ? (initialRoute.projectId ?? null) : null,
+    projectSessionId: initialRoute.tab === "projects" ? initialRoute.sessionId : undefined,
+    projectTab: initialRoute.tab === "projects" ? initialRoute.projectTab : undefined,
+    vaultNote: initialRoute.tab === "vault" ? initialRoute.notePath : undefined,
+    vaultMode: initialRoute.tab === "vault" ? initialRoute.vaultMode : undefined,
+    agentName: initialRoute.tab === "agents" ? initialRoute.agentName : undefined,
+    settingsSection: initialRoute.tab === "settings" ? initialRoute.settingsSection : undefined,
+  });
+
+  const buildRouteForTab = useCallback((nextTab: NavTab): GladosRoute => {
+    const mem = rememberedRouteRef.current;
+    switch (nextTab) {
+      case "chat":
+        return { tab: "chat", sessionId: mem.chatSessionId };
+      case "projects":
+        return {
+          tab: "projects",
+          projectId: mem.projectId ?? undefined,
+          sessionId: mem.projectId ? mem.projectSessionId : undefined,
+          projectTab: mem.projectId ? mem.projectTab : undefined,
+        };
+      case "vault":
+        return { tab: "vault", notePath: mem.vaultNote, vaultMode: mem.vaultMode };
+      case "agents":
+        return { tab: "agents", agentName: mem.agentName };
+      case "settings":
+        return { tab: "settings", settingsSection: mem.settingsSection };
+      default:
+        return { tab: nextTab };
+    }
+  }, []);
+
+  const navigateTab = useCallback(
+    (nextTab: NavTab, mode: "push" | "replace" = "push") => {
+      setTab(nextTab);
+      if (nextTab === "cron") setUnreadCronCount(0);
+      if (!applyingPopstateRef.current) {
+        syncBrowserUrl(buildRouteForTab(nextTab), mode);
+      }
+    },
+    [buildRouteForTab]
+  );
+
+  // Normalize initial browser URL & handle native Browser Back / Forward (`popstate`)
+  useEffect(() => {
+    if (isOverlayLocation()) return;
+    syncBrowserUrl(initialRoute, "replace");
+
+    const onPopState = () => {
+      const next = readCurrentRoute();
+      applyingPopstateRef.current = true;
+      setTab(next.tab);
+      if (next.tab === "cron") setUnreadCronCount(0);
+      const nonce = Date.now();
+
+      if (next.tab === "chat" && next.sessionId) {
+        rememberedRouteRef.current.chatSessionId = next.sessionId;
+        setChatSelectRequest({ id: next.sessionId, nonce });
+      } else if (next.tab === "projects") {
+        rememberedRouteRef.current.projectId = next.projectId ?? null;
+        rememberedRouteRef.current.projectSessionId = next.sessionId;
+        rememberedRouteRef.current.projectTab = next.projectTab;
+        setOpenProjectRequest({
+          id: next.projectId ?? null,
+          sessionId: next.sessionId,
+          tab: next.projectTab,
+          nonce,
+        });
+      } else if (next.tab === "vault") {
+        if (next.notePath) {
+          rememberedRouteRef.current.vaultNote = next.notePath;
+          setVaultNoteRequest({ path: next.notePath, nonce });
+        }
+        if (next.vaultMode) {
+          rememberedRouteRef.current.vaultMode = next.vaultMode;
+          setVaultModeRequest({ mode: next.vaultMode, nonce });
+        }
+      } else if (next.tab === "agents" && next.agentName) {
+        rememberedRouteRef.current.agentName = next.agentName;
+        setAgentSelectRequest({ name: next.agentName, nonce });
+      } else if (next.tab === "settings") {
+        const sec = next.settingsSection ?? "general";
+        rememberedRouteRef.current.settingsSection = sec;
+        setSettingsSectionRequest({ section: sec, nonce });
+      }
+
+      syncBrowserUrl(next, "replace");
+      setTimeout(() => {
+        applyingPopstateRef.current = false;
+      }, 0);
+    };
+
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [initialRoute]);
 
   const overlayRunningRef = useRef(overlayRunning);
   overlayRunningRef.current = overlayRunning;
@@ -188,27 +339,39 @@ export function App() {
     (action: PaletteAction) => {
       switch (action.kind) {
         case "navigate":
-          setTab(action.tab);
-          if (action.tab === "cron") setUnreadCronCount(0);
+          navigateTab(action.tab, "push");
           break;
         case "open_vault_note":
+          rememberedRouteRef.current.vaultNote = action.path;
           setTab("vault");
           setVaultNoteRequest({ path: action.path, nonce: Date.now() });
+          syncBrowserUrl(
+            { tab: "vault", notePath: action.path, vaultMode: rememberedRouteRef.current.vaultMode },
+            "push"
+          );
           break;
         case "open_vault_graph":
+          rememberedRouteRef.current.vaultMode = "graph";
           setTab("vault");
           setVaultModeRequest({ mode: "graph", nonce: Date.now() });
+          syncBrowserUrl(
+            { tab: "vault", notePath: rememberedRouteRef.current.vaultNote, vaultMode: "graph" },
+            "push"
+          );
           break;
         case "open_chat_session":
+          rememberedRouteRef.current.chatSessionId = action.sessionId;
           setTab("chat");
           setChatSelectRequest({ id: action.sessionId, nonce: Date.now() });
+          syncBrowserUrl({ tab: "chat", sessionId: action.sessionId }, "push");
           break;
         case "new_chat":
           setTab("chat");
           setNewChatNonce((n) => n + 1);
+          syncBrowserUrl({ tab: "chat" }, "push");
           break;
         case "consolidate_memory":
-          setTab("vault");
+          navigateTab("vault", "push");
           setVaultConsolidateNonce((n) => n + 1);
           break;
         case "toggle_overlay":
@@ -216,7 +379,7 @@ export function App() {
           break;
       }
     },
-    [toggleOverlay]
+    [navigateTab, toggleOverlay]
   );
 
   // Keep Overlay HUD status synced when tab regains focus or periodically
@@ -352,9 +515,7 @@ export function App() {
     );
   }
 
-  const isOverlayMode =
-    typeof window !== "undefined" &&
-    new URLSearchParams(window.location.search).get("mode") === "overlay";
+  const isOverlayMode = isOverlayLocation();
 
   if (isOverlayMode) {
     return (
@@ -422,10 +583,7 @@ export function App() {
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => {
-                    setTab(item.id);
-                    if (item.id === "cron") setUnreadCronCount(0);
-                  }}
+                  onClick={() => navigateTab(item.id, "push")}
                   className={`relative w-12 h-12 rounded-xl flex flex-col items-center justify-center gap-1 transition cursor-pointer ${
                     active
                       ? "bg-[#1a2232] text-[#ff8c1a] border border-[#ff8c1a]/50"
@@ -449,7 +607,7 @@ export function App() {
         <div className="flex flex-col items-center gap-3">
           <button
             type="button"
-            onClick={() => setTab("settings")}
+            onClick={() => navigateTab("settings", "push")}
             className={`w-12 h-12 rounded-xl flex flex-col items-center justify-center gap-1 transition cursor-pointer border ${
               tab === "settings"
                 ? "bg-[#1a2232] text-[#ff8c1a] border-[#ff8c1a]/50"
@@ -517,7 +675,17 @@ export function App() {
             onOpenProjects={(projectId) => {
               setTab("projects");
               if (projectId) {
+                rememberedRouteRef.current.projectId = projectId;
                 setOpenProjectRequest({ id: projectId, nonce: Date.now() });
+                syncBrowserUrl({ tab: "projects", projectId }, "push");
+              } else {
+                syncBrowserUrl(buildRouteForTab("projects"), "push");
+              }
+            }}
+            onActiveSessionChange={(sessionId, mode) => {
+              rememberedRouteRef.current.chatSessionId = sessionId;
+              if (tabRef.current === "chat" && !applyingPopstateRef.current) {
+                syncBrowserUrl({ tab: "chat", sessionId }, mode);
               }
             }}
             sendWs={sendWs}
@@ -539,6 +707,26 @@ export function App() {
             subscribeWs={subscribeWs}
             wsConnected={wsConnected}
             externalOpenProject={openProjectRequest}
+            onProjectRouteChange={(info, mode) => {
+              rememberedRouteRef.current.projectId = info.projectId;
+              if (info.sessionId !== undefined) {
+                rememberedRouteRef.current.projectSessionId = info.sessionId;
+              }
+              if (info.tab !== undefined) {
+                rememberedRouteRef.current.projectTab = info.tab;
+              }
+              if (tabRef.current === "projects" && !applyingPopstateRef.current) {
+                syncBrowserUrl(
+                  {
+                    tab: "projects",
+                    projectId: info.projectId ?? undefined,
+                    sessionId: info.projectId ? info.sessionId : undefined,
+                    projectTab: info.projectId ? info.tab : undefined,
+                  },
+                  mode
+                );
+              }
+            }}
           />
         </div>
         {tab === "vault" && (
@@ -546,6 +734,20 @@ export function App() {
             externalNoteRequest={vaultNoteRequest}
             externalViewMode={vaultModeRequest}
             triggerConsolidateNonce={vaultConsolidateNonce}
+            onRouteChange={(info, mode) => {
+              if (info.notePath !== undefined) rememberedRouteRef.current.vaultNote = info.notePath;
+              if (info.viewMode !== undefined) rememberedRouteRef.current.vaultMode = info.viewMode;
+              if (tabRef.current === "vault" && !applyingPopstateRef.current) {
+                syncBrowserUrl(
+                  {
+                    tab: "vault",
+                    notePath: info.notePath ?? rememberedRouteRef.current.vaultNote,
+                    vaultMode: info.viewMode ?? rememberedRouteRef.current.vaultMode,
+                  },
+                  mode
+                );
+              }
+            }}
           />
         )}
         {tab === "agents" && (
@@ -555,7 +757,14 @@ export function App() {
             agents={agents}
             tools={tools}
             onRefreshAgents={refreshAgents}
-            onOpenVaultSoul={() => setTab("vault")}
+            onOpenVaultSoul={() => navigateTab("vault", "push")}
+            externalAgentRequest={agentSelectRequest}
+            onSelectAgent={(agentName) => {
+              rememberedRouteRef.current.agentName = agentName;
+              if (tabRef.current === "agents" && !applyingPopstateRef.current) {
+                syncBrowserUrl({ tab: "agents", agentName }, "push");
+              }
+            }}
           />
         )}
         {tab === "skills" && <SkillsView />}
@@ -582,6 +791,13 @@ export function App() {
             overlayBusy={overlayBusy}
             onToggleOverlay={toggleOverlay}
             onRefreshConfig={refreshConfig}
+            externalSectionRequest={settingsSectionRequest}
+            onSelectSection={(settingsSection) => {
+              rememberedRouteRef.current.settingsSection = settingsSection;
+              if (tabRef.current === "settings" && !applyingPopstateRef.current) {
+                syncBrowserUrl({ tab: "settings", settingsSection }, "push");
+              }
+            }}
           />
         )}
       </main>
@@ -636,8 +852,7 @@ export function App() {
                 <button
                   type="button"
                   onClick={() => {
-                    setTab("cron");
-                    setUnreadCronCount(0);
+                    navigateTab("cron", "push");
                     setProactiveToasts((prev) => prev.filter((t) => t.runId !== toast.runId));
                   }}
                   className="text-[10px] font-semibold text-[#00c8ff] hover:underline cursor-pointer"

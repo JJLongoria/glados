@@ -40,6 +40,10 @@ interface VaultViewProps {
   externalNoteRequest?: { path: string; nonce: number } | null;
   externalViewMode?: { mode: ViewMode; nonce: number } | null;
   triggerConsolidateNonce?: number;
+  onRouteChange?: (
+    info: { notePath?: string; viewMode?: ViewMode },
+    mode: "push" | "replace"
+  ) => void;
 }
 
 interface TreeFolderNode {
@@ -114,6 +118,7 @@ export function VaultView({
   externalNoteRequest,
   externalViewMode,
   triggerConsolidateNonce,
+  onRouteChange,
 }: VaultViewProps = {}) {
   const [vaultPath, setVaultPath] = useState("");
   const [notes, setNotes] = useState<VaultNoteSummary[]>([]);
@@ -169,18 +174,22 @@ export function VaultView({
     [includePhantoms, includeTagEdges]
   );
 
-  const openNote = useCallback(async (notePath: string) => {
-    try {
-      const res = await api.readVaultNote(notePath);
-      setSelectedNote(res.note);
-      setDraftContent(res.note.content);
-      setDirty(false);
-      setMovingNote(false);
-      setErrorMsg(null);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    }
-  }, []);
+  const openNote = useCallback(
+    async (notePath: string, pushHistory = false) => {
+      try {
+        const res = await api.readVaultNote(notePath);
+        setSelectedNote(res.note);
+        setDraftContent(res.note.content);
+        setDirty(false);
+        setMovingNote(false);
+        setErrorMsg(null);
+        onRouteChange?.({ notePath: res.note.path }, pushHistory ? "push" : "replace");
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [onRouteChange]
+  );
 
   const loadVault = useCallback(
     async (selectPath?: string) => {
@@ -306,7 +315,7 @@ export function VaultView({
   }, [triggerConsolidateNonce]);
 
   useEffect(() => {
-    void loadVault();
+    void loadVault(externalNoteRequest?.path);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -501,7 +510,7 @@ export function VaultView({
                 <button
                   key={note.path}
                   type="button"
-                  onClick={() => void openNote(note.path)}
+                  onClick={() => void openNote(note.path, true)}
                   style={{ paddingLeft: `${24 + depth * 12}px` }}
                   className={`w-full text-left pr-2.5 py-1.5 rounded-lg text-xs flex items-center gap-2 transition cursor-pointer ${
                     active
@@ -640,7 +649,7 @@ export function VaultView({
                 <button
                   key={hit.path}
                   type="button"
-                  onClick={() => void openNote(hit.path)}
+                  onClick={() => void openNote(hit.path, true)}
                   className={`w-full text-left p-2.5 rounded-lg border transition cursor-pointer ${
                     selectedNote?.path === hit.path
                       ? "bg-[#1a2232] border-[#ff8c1a]/60"
@@ -718,7 +727,10 @@ export function VaultView({
           <div className="flex items-center gap-1 bg-[#090b10] p-1 rounded-xl border border-[#252e40]">
             <button
               type="button"
-              onClick={() => setViewMode("editor")}
+              onClick={() => {
+                setViewMode("editor");
+                onRouteChange?.({ viewMode: "editor" }, "push");
+              }}
               className={`px-3 py-1 rounded-lg text-xs font-medium flex items-center gap-1.5 cursor-pointer ${
                 viewMode === "editor"
                   ? "bg-[#1a2232] text-[#ff8c1a]"
@@ -730,7 +742,10 @@ export function VaultView({
             </button>
             <button
               type="button"
-              onClick={() => setViewMode("split")}
+              onClick={() => {
+                setViewMode("split");
+                onRouteChange?.({ viewMode: "split" }, "push");
+              }}
               className={`px-3 py-1 rounded-lg text-xs font-medium flex items-center gap-1.5 cursor-pointer ${
                 viewMode === "split"
                   ? "bg-[#1a2232] text-[#00c8ff]"
@@ -742,7 +757,10 @@ export function VaultView({
             </button>
             <button
               type="button"
-              onClick={() => setViewMode("graph")}
+              onClick={() => {
+                setViewMode("graph");
+                onRouteChange?.({ viewMode: "graph" }, "push");
+              }}
               className={`px-3 py-1 rounded-lg text-xs font-medium flex items-center gap-1.5 cursor-pointer ${
                 viewMode === "graph"
                   ? "bg-[#1a2232] text-[#00c8ff]"

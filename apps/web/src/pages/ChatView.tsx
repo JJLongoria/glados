@@ -106,6 +106,7 @@ interface ChatViewProps {
   externalInjectText?: { text: string; nonce: number } | null;
   hideSessionsSidebar?: boolean;
   onSessionsSync?: (sessions: ChatSession[], activeSessionId: string | null) => void;
+  onActiveSessionChange?: (sessionId: string, mode: "push" | "replace") => void;
   onCanvasOpenChange?: (open: boolean) => void;
 }
 
@@ -429,10 +430,12 @@ export function ChatView({
   externalInjectText,
   hideSessionsSidebar = false,
   onSessionsSync,
+  onActiveSessionChange,
   onCanvasOpenChange,
 }: ChatViewProps) {
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const nextSessionNavModeRef = useRef<"push" | "replace">("replace");
   const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -586,12 +589,14 @@ export function ChatView({
     }
     setSessions(scoped);
     const keepCurrent = activeSessionId && scoped.some((s) => s.id === activeSessionId);
+    const requestedId = selectId ?? (!keepCurrent ? externalSelectSession?.id : undefined);
     const targetId =
-      selectId && scoped.some((s) => s.id === selectId)
-        ? selectId
+      requestedId && scoped.some((s) => s.id === requestedId)
+        ? requestedId
         : keepCurrent
           ? activeSessionId
           : scoped[0]!.id;
+    nextSessionNavModeRef.current = "replace";
     setActiveSessionId(targetId);
   };
 
@@ -703,6 +708,14 @@ export function ChatView({
   useEffect(() => {
     onSessionsSync?.(sessions, activeSessionId);
   }, [sessions, activeSessionId, onSessionsSync]);
+
+  useEffect(() => {
+    if (!activeSessionId) return;
+    const mode = nextSessionNavModeRef.current;
+    nextSessionNavModeRef.current = "replace";
+    onActiveSessionChange?.(activeSessionId, mode);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSessionId]);
 
   useEffect(() => {
     if (externalNewSessionNonce && externalNewSessionNonce > 0) {
@@ -1254,6 +1267,7 @@ export function ChatView({
       projectId: projectScope ? projectScope.id : (selectedProjectId || null),
     });
     setSessions((prev) => [created.session, ...prev]);
+    nextSessionNavModeRef.current = "push";
     setActiveSessionId(created.session.id);
     setMessages([]);
     setCompactions([]);
@@ -1758,7 +1772,10 @@ export function ChatView({
             return (
               <div
                 key={session.id}
-                onClick={() => setActiveSessionId(session.id)}
+                onClick={() => {
+                  nextSessionNavModeRef.current = "push";
+                  setActiveSessionId(session.id);
+                }}
                 className={`group flex items-center justify-between px-3 py-2 rounded-lg text-xs cursor-pointer transition ${
                   active
                     ? "bg-[#1a2232] text-white border border-[#ff8c1a]/50"

@@ -27,6 +27,8 @@ interface AgentsViewProps {
   tools: ToolDescriptor[];
   onRefreshAgents: () => Promise<void>;
   onOpenVaultSoul: () => void;
+  externalAgentRequest?: { name: string; nonce: number } | null;
+  onSelectAgent?: (name: string) => void;
 }
 
 export function AgentsView({
@@ -36,8 +38,12 @@ export function AgentsView({
   tools,
   onRefreshAgents,
   onOpenVaultSoul,
+  externalAgentRequest,
+  onSelectAgent,
 }: AgentsViewProps) {
-  const [selectedName, setSelectedName] = useState<string>("glados");
+  const [selectedName, setSelectedName] = useState<string>(
+    () => externalAgentRequest?.name || "glados"
+  );
   const [creating, setCreating] = useState(false);
 
   const selected = useMemo(
@@ -214,6 +220,19 @@ export function AgentsView({
     }
   };
 
+  useEffect(() => {
+    if (!externalAgentRequest?.name) return;
+    const found = agents.find(
+      (a) => a.name.toLowerCase() === externalAgentRequest.name.toLowerCase()
+    );
+    if (found) {
+      loadIntoForm(found);
+      setSystemModelDraft(found.model ?? "");
+      setSystemEffortDraft(found.reasoningEffort ?? "");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [externalAgentRequest, agents]);
+
   const renderAgentCard = (agent: AgentDefinition) => {
     const active = !creating && selected?.name === agent.name;
     const isWorker = agent.kind === "system_worker";
@@ -221,7 +240,10 @@ export function AgentsView({
       <button
         key={agent.name}
         type="button"
-        onClick={() => selectAgentCard(agent)}
+        onClick={() => {
+          selectAgentCard(agent);
+          onSelectAgent?.(agent.name);
+        }}
         className={`w-full text-left p-3 rounded-xl border transition cursor-pointer ${
           active
             ? "bg-[#1a2232] border-[#ff8c1a]/60 text-white"

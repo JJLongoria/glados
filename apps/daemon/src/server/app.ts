@@ -2619,19 +2619,24 @@ export function createHonoApp(deps: AppDependencies): Hono {
   });
 
   // --------------------------------------------------------------------------
-  // Serve compiled Web SPA in production (single-port architecture)
+  // Serve compiled Web SPA in production (single-port architecture + Phase 23 deep-link fallback)
   // --------------------------------------------------------------------------
+
+  app.all("/api/*", (c) => c.json({ error: `API route not found: ${c.req.path}` }, 404));
 
   if (deps.webDistDir && fs.existsSync(deps.webDistDir)) {
     const distRoot = path.resolve(deps.webDistDir);
+    const indexHtmlPath = path.join(distRoot, "index.html");
     app.get("*", (c) => {
       const reqPath = c.req.path === "/" ? "/index.html" : c.req.path;
       const candidate = path.resolve(distRoot, `.${reqPath}`);
       const rel = path.relative(distRoot, candidate);
-      let fileToServe = path.join(distRoot, "index.html");
+      let fileToServe = indexHtmlPath;
+      let isSpaFallback = true;
 
       if (!rel.startsWith("..") && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
         fileToServe = candidate;
+        isSpaFallback = fileToServe === indexHtmlPath;
       }
 
       const ext = path.extname(fileToServe).toLowerCase();
@@ -2639,7 +2644,10 @@ export function createHonoApp(deps: AppDependencies): Hono {
       const content = fs.readFileSync(fileToServe);
       return new Response(content, {
         status: 200,
-        headers: { "Content-Type": mime },
+        headers: {
+          "Content-Type": mime,
+          "Cache-Control": isSpaFallback ? "no-cache" : "public, max-age=31536000, immutable",
+        },
       });
     });
   }

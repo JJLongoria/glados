@@ -69,6 +69,7 @@ import { CodeFileEditor } from "../components/CodeFileEditor.js";
 import { GitDiffViewer } from "../components/GitDiffViewer.js";
 import { CodeGraphCanvas } from "../components/CodeGraphCanvas.js";
 import { WorkflowsPanel } from "../components/WorkflowsPanel.js";
+import type { ProjectExplorerTab } from "../router.js";
 
 interface ProjectsViewProps {
   config: GladosConfig;
@@ -80,7 +81,16 @@ interface ProjectsViewProps {
   sendWs: (payload: unknown) => void;
   subscribeWs: (handler: (msg: ServerWsMessage) => void) => () => void;
   wsConnected: boolean;
-  externalOpenProject?: { id: string; nonce: number } | null;
+  externalOpenProject?: {
+    id: string | null;
+    sessionId?: string;
+    tab?: ProjectExplorerTab;
+    nonce: number;
+  } | null;
+  onProjectRouteChange?: (
+    info: { projectId: string | null; sessionId?: string; tab?: ProjectExplorerTab },
+    mode: "push" | "replace"
+  ) => void;
 }
 
 const TYPE_LABELS: Record<ProjectType, { label: string; color: string }> = {
@@ -139,8 +149,11 @@ export function ProjectsView({
   subscribeWs,
   wsConnected,
   externalOpenProject,
+  onProjectRouteChange,
 }: ProjectsViewProps) {
-  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(
+    () => externalOpenProject?.id ?? null
+  );
   const [allSessions, setAllSessions] = useState<ChatSession[]>([]);
 
   // Modal state for creating/editing a project
@@ -308,10 +321,21 @@ export function ProjectsView({
       .catch(() => {});
   }, [activeProjectId, projects]);
 
-  // Honor external request to open a specific project (e.g. clicking project badge in Console)
+  // Honor external request to open/close a specific project (e.g. URL deep-link, Back/Forward, or Console badge)
   useEffect(() => {
-    if (externalOpenProject?.id) {
-      setActiveProjectId(externalOpenProject.id);
+    if (!externalOpenProject) return;
+    setActiveProjectId(externalOpenProject.id);
+    if (externalOpenProject.id) {
+      if (externalOpenProject.tab) {
+        setExplorerTab(externalOpenProject.tab);
+        setExplorerOpen(true);
+      }
+      if (externalOpenProject.sessionId) {
+        setSelectThreadReq({
+          id: externalOpenProject.sessionId,
+          nonce: externalOpenProject.nonce,
+        });
+      }
     }
   }, [externalOpenProject]);
 
@@ -1822,7 +1846,10 @@ export function ProjectsView({
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
-              onClick={() => setActiveProjectId(null)}
+              onClick={() => {
+                setActiveProjectId(null);
+                onProjectRouteChange?.({ projectId: null }, "push");
+              }}
               className="px-2.5 py-1.5 rounded-lg bg-[#151b27] hover:bg-[#1d2638] border border-[#252e40] text-xs text-slate-200 flex items-center gap-1.5 cursor-pointer shrink-0"
               title="Volver a la lista de proyectos"
             >
@@ -1985,6 +2012,14 @@ export function ProjectsView({
                     } else {
                       setExplorerTab(item.id);
                       setExplorerOpen(true);
+                      onProjectRouteChange?.(
+                        {
+                          projectId: activeProject.id,
+                          sessionId: activeThreadId ?? undefined,
+                          tab: item.id,
+                        },
+                        "push"
+                      );
                       if (item.id === "standards") {
                         void loadStandards(activeProject.id);
                       } else if (item.id === "git") {
@@ -2118,9 +2153,17 @@ export function ProjectsView({
                       return (
                         <div
                           key={session.id}
-                          onClick={() =>
-                            setSelectThreadReq({ id: session.id, nonce: Date.now() })
-                          }
+                          onClick={() => {
+                            setSelectThreadReq({ id: session.id, nonce: Date.now() });
+                            onProjectRouteChange?.(
+                              {
+                                projectId: activeProject.id,
+                                sessionId: session.id,
+                                tab: explorerTab,
+                              },
+                              "push"
+                            );
+                          }}
                           className={`group flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs cursor-pointer transition ${
                             active
                               ? "bg-[#1a2232] border border-[#ff8c1a]/60 text-white"
@@ -3503,6 +3546,16 @@ export function ProjectsView({
               externalNewSessionNonce={newThreadNonce}
               externalRefreshSessionsNonce={refreshThreadsNonce}
               onSessionsSync={handleSessionsSync}
+              onActiveSessionChange={(sid, mode) => {
+                onProjectRouteChange?.(
+                  {
+                    projectId: activeProject.id,
+                    sessionId: sid,
+                    tab: explorerTab,
+                  },
+                  mode
+                );
+              }}
               onRefreshConfig={onRefreshConfig}
               sendWs={sendWs}
               subscribeWs={subscribeWs}
@@ -3885,7 +3938,13 @@ export function ProjectsView({
               return (
                 <div
                   key={project.id}
-                  onClick={() => setActiveProjectId(project.id)}
+                  onClick={() => {
+                    setActiveProjectId(project.id);
+                    onProjectRouteChange?.(
+                      { projectId: project.id, tab: explorerTab },
+                      "push"
+                    );
+                  }}
                   className="group p-5 rounded-2xl bg-[#11151e] border border-[#252e40] hover:border-[#ff8c1a]/70 hover:bg-[#141a26] transition flex flex-col justify-between gap-4 cursor-pointer"
                 >
                   <div className="space-y-2.5">

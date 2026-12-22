@@ -4305,5 +4305,70 @@ process.stdin.on("end", () => {
     expect(cronRun.status).toBe("ok");
     expect(cronRun.output).toBe("claude-ok:seguridad-nocturna");
   });
+
+  it("supports Phase 23 SPA deep-link fallback in Hono while keeping unknown /api/* routes returning JSON 404", async () => {
+    const paths = resolveGladosPaths(tmpDir);
+    const secrets = new SecretsStore(paths.secretsFile);
+    const oauthManager = new OAuthManager(secrets);
+    const configStore = new ConfigStore(paths, secrets, oauthManager);
+    db = new GladosDatabase(paths.dbFile);
+    vault = new VaultService(configStore.get().vaultPath, db);
+    const registry = new AgentRegistry(paths.agentsDir, vault, configStore);
+    const hitl = new HitlGate();
+    const toolCatalog = new ToolCatalog(vault, registry, hitl);
+    const modelResolver = new ModelResolver(configStore, secrets, oauthManager);
+
+    const fakeDist = path.join(tmpDir, "fake-web-dist");
+    fs.mkdirSync(path.join(fakeDist, "assets"), { recursive: true });
+    fs.writeFileSync(
+      path.join(fakeDist, "index.html"),
+      "<!doctype html><html><body><div id=\"root\">GLADOS_SPA</div></body></html>",
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(fakeDist, "assets", "bundle.js"),
+      "console.log('glados');",
+      "utf8"
+    );
+
+    const app = createHonoApp({
+      configStore,
+      secrets,
+      oauthManager,
+      database: db,
+      vault,
+      modelResolver,
+      agentRegistry: registry,
+      toolCatalog,
+      hitlGate: hitl,
+      webDistDir: fakeDist,
+    });
+
+    // Deep-link routes all serve index.html cleanly with no-cache
+    for (const deepUrl of [
+      "/chat/sess-123",
+      "/projects/proj-99/chat/sess-456?tab=git",
+      "/vault?note=Notas%2FGLaDOS.md&view=split",
+      "/agents/coder",
+      "/settings/voice",
+    ]) {
+      const res = await app.request(deepUrl);
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toContain("text/html");
+      expect(res.headers.get("cache-control")).toBe("no-cache");
+      expect(await res.text()).toContain("GLADOS_SPA");
+    }
+
+    // Static assets still served directly with immutable cache
+    const assetRes = await app.request("/assets/bundle.js");
+    expect(assetRes.status).toBe(200);
+    expect(assetRes.headers.get("content-type")).toContain("javascript");
+    expect(assetRes.headers.get("cache-control")).toContain("immutable");
+
+    // Unknown /api/* routes return JSON 404 instead of SPA index.html
+    const missingApi = await app.request("/api/does-not-exist");
+    expect(missingApi.status).toBe(404);
+    expect(missingApi.headers.get("content-type")).toContain("application/json");
+  });
 });
 
