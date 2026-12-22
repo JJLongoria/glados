@@ -86,8 +86,14 @@ export function parseUnifiedPatch(patchText: string): ParsedFilePatch[] {
         }
         if (hl.startsWith(" ") || hl.startsWith("+") || hl.startsWith("-")) {
           hunkLines.push(hl);
-        } else if (hl === "" && i < rawLines.length - 1) {
-          // Tolerate trailing blank context line inside hunk
+        } else if (
+          hl === "" &&
+          i < rawLines.length - 1 &&
+          !rawLines[i + 1]!.startsWith("--- ") &&
+          !rawLines[i + 1]!.startsWith("diff --git ") &&
+          !rawLines[i + 1]!.startsWith("@@ ")
+        ) {
+          // Tolerate blank context line inside hunk (but never blank separator before next file/hunk)
           hunkLines.push(" ");
         }
         i++;

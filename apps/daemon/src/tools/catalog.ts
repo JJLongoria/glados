@@ -28,6 +28,11 @@ import type { MemoryConsolidator } from "../memory/consolidator.js";
 import type { SessionCompactor } from "../engine/compactor.js";
 import type { ProjectStandardsService } from "../standards/manager.js";
 import type { CodeGraphService } from "../code/graph.js";
+import type {
+  WorkflowChildWorkerParams,
+  WorkflowChildWorkerResult,
+  WorkflowEngine,
+} from "../workflows/engine.js";
 import { editTypeScriptSymbol } from "../code/ast-edit.js";
 import { applyUnifiedPatchAtomic } from "../code/patch.js";
 import { runCodeDiagnostics } from "../code/diagnostics.js";
@@ -69,6 +74,9 @@ export interface ToolExecutionContext {
   permissionMode: PermissionMode;
   desktopMode: DesktopMode;
   planMode?: boolean;
+  workflowsEnabled?: boolean;
+  projectId?: string | null;
+  defaultModel?: string;
   setPlanMode?: (enabled: boolean, reason?: string) => void;
   readFiles: Map<string, ReadFileRecord>;
   readArtifactVersions?: Map<string, number>;
@@ -93,6 +101,7 @@ export interface ToolExecutionContext {
     modelOverride?: string;
     temperature?: number;
   }) => Promise<string>;
+  runChildWorker?: (params: WorkflowChildWorkerParams) => Promise<WorkflowChildWorkerResult>;
 }
 
 export interface GladosToolDefinition<TInput = unknown> {
@@ -273,6 +282,7 @@ export class ToolCatalog {
   private secretsStore?: SecretsStore;
   private standardsService?: ProjectStandardsService;
   private codeGraphService?: CodeGraphService;
+  private workflowEngine?: WorkflowEngine;
 
   constructor(
     private readonly vault: VaultService,
@@ -318,6 +328,10 @@ export class ToolCatalog {
 
   setCodeGraphService(codeGraph: CodeGraphService): void {
     this.codeGraphService = codeGraph;
+  }
+
+  setWorkflowEngine(engine: WorkflowEngine): void {
+    this.workflowEngine = engine;
   }
 
   private register<T>(def: GladosToolDefinition<T>): void {
@@ -3133,6 +3147,296 @@ export class ToolCatalog {
         });
         ctx.readFiles.delete(target);
         return `Deleted file ${target} (reversible via Rewind).`;
+      },
+    });
+
+    // ---- Dynamic Workflows & Parallel Subagent Orchestration / UltraCode (Phase 21 + 21.5 Pro) ----
+
+    this.register({
+      descriptor: {
+        name: "workflow_run",
+        description:
+          "Execute a dynamic sandboxed orchestration workflow (UltraCode Pro) that fans out isolated subagents in parallel (up to 16) with FinOps budget caps, structured JSON `schema`, `git worktree` isolation, durable Lobster `approve()` gates, and optional non-blocking `background: true` mode. Provide either a `script` using async primitives (`phase`/`stage`, `parallel`, `pipeline`, `agent`/`spawnAgent`, `approve`, `callTool`, `aggregate`, `inputs`) or a saved `templateId`.",
+        category: "workflows",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        name: z.string().min(1).max(120).optional().describe("Display name for this workflow run"),
+        description: z.string().max(300).optional(),
+        script: z
+          .string()
+          .optional()
+          .describe(
+            "Async JS body using phase/stage(name, fn), parallel(items, fn, {concurrency, onError}), pipeline(steps, init), agent/spawnAgent({role, goal, agentName?, model?, tools?, schema?, worktree?, retries?, maxSteps?}), approve({id?, title, summary?, preview?, risk?}), callTool(name, args), aggregate(results, {header?}), and inputs"
+          ),
+        templateId: z
+          .string()
+          .optional()
+          .describe("Optional saved workflow template ID (from workflow_list_templates)"),
+        inputs: z.record(z.string(), z.unknown()).optional().describe("Optional input object passed as `inputs`"),
+        maxConcurrency: z.number().int().min(1).max(16).optional().describe("Max parallel workers (default 4, max 16)"),
+        maxBudgetUsd: z.number().min(0).max(50).optional().describe("FinOps cost ceiling in USD (default 1.0)"),
+        background: z
+          .boolean()
+          .optional()
+          .describe("If true, launch asynchronously in background without blocking the chat turn (check later with workflow_status / workflow_steer)"),
+      }),
+      execute: async (args, ctx) => {
+        if (!this.workflowEngine) {
+          throw new Error("WorkflowEngine not initialized.");
+        }
+        if (ctx.depth > 0) {
+          throw new Error("Nested workflow_run inside a child worker is not allowed.");
+        }
+        const wfExecCtx = {
+          sessionId: ctx.sessionId,
+          projectId: ctx.projectId ?? null,
+          workspaceRoot: ctx.workspaceRoot,
+          defaultModel: ctx.defaultModel ?? "default",
+          emit: ctx.emit,
+          signal: ctx.signal,
+          runChildWorker: async (workerParams: WorkflowChildWorkerParams): Promise<WorkflowChildWorkerResult> => {
+            if (ctx.runChildWorker) {
+              return ctx.runChildWorker(workerParams);
+            }
+            const text = await ctx.runChildAgent({
+              agentName: workerParams.agentName || "subagent",
+              goal: workerParams.goal,
+              instructions: workerParams.instructions,
+              tools: workerParams.tools,
+              modelOverride: workerParams.model,
+              temperature: workerParams.temperature,
+            });
+            return {
+              text,
+              model: workerParams.model ?? ctx.defaultModel ?? "default",
+              inputTokens: 0,
+              outputTokens: 0,
+              toolCallsCount: 0,
+            };
+          },
+          callTool: async (toolName: string, toolArgs: unknown) => {
+            if (toolName === "workflow_run") {
+              return { output: "Recursive workflow_run is not permitted.", isError: true };
+            }
+            const def = this.get(toolName);
+            if (!def) {
+              if (toolName.startsWith("mcp__")) {
+                return this.invokeMcpToolWithGuards(toolName, toolArgs, ctx);
+              }
+              return { output: `Unknown tool: ${toolName}`, isError: true };
+            }
+            return this.invokeWithGuards(def, toolArgs, ctx);
+          },
+        };
+
+        if (args.background) {
+          const { run } = await this.workflowEngine.startBackgroundWorkflow(args, wfExecCtx);
+          return JSON.stringify({
+            workflowRunId: run.id,
+            name: run.name,
+            status: run.status,
+            background: true,
+            message:
+              "Workflow lanzado en segundo plano. El usuario puede seguir conversando y ver el progreso en vivo en el panel de Workflows. Usa `workflow_status` para consultar su estado o `workflow_steer` para enviar directrices en vivo.",
+          });
+        }
+
+        const run = await this.workflowEngine.executeWorkflow(args, wfExecCtx);
+
+        if (run.status === "paused_approval") {
+          return JSON.stringify({
+            workflowRunId: run.id,
+            name: run.name,
+            status: "paused_approval",
+            stagesCount: run.stages.length,
+            workersCount: run.workers.length,
+            totalCostUsd: Number(run.totalCostUsd.toFixed(5)),
+            pendingApproval: run.pendingApproval,
+            message:
+              "El workflow se ha pausado en un punto de aprobación (Approval Gate). Informa al usuario del resumen/vista previa para que apruebe y reanude desde el panel de Workflows sin re-ejecutar las fases previas.",
+          });
+        }
+
+        if (run.status === "failed" || run.status === "cancelled") {
+          throw new Error(run.error || `Workflow ${run.status}.`);
+        }
+
+        return JSON.stringify({
+          workflowRunId: run.id,
+          name: run.name,
+          status: run.status,
+          stagesCount: run.stages.length,
+          workersCount: run.workers.length,
+          totalInputTokens: run.totalInputTokens,
+          totalOutputTokens: run.totalOutputTokens,
+          totalCostUsd: Number(run.totalCostUsd.toFixed(5)),
+          worktreeWorkers: run.workers
+            .filter((w) => w.worktreeUsed && w.worktreeFiles?.length)
+            .map((w) => ({ workerId: w.id, role: w.role, files: w.worktreeFiles })),
+          output: run.finalOutput ?? "",
+        });
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "workflow_status",
+        description:
+          "Inspect the live status, stages, workers, FinOps cost, pending approvals, or final output of a running/paused/completed workflow (or list recent workflows in this session).",
+        category: "workflows",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        runId: z.string().optional().describe("Specific workflowRunId to inspect; omit to list recent runs in this session"),
+        limit: z.number().int().min(1).max(20).optional(),
+      }),
+      execute: async (args, ctx) => {
+        if (!this.database) throw new Error("Database not available.");
+        if (args.runId?.trim()) {
+          const run = this.database.getWorkflowRun(args.runId.trim());
+          if (!run) throw new Error(`Workflow run not found: ${args.runId}`);
+          return JSON.stringify(
+            {
+              workflowRunId: run.id,
+              name: run.name,
+              status: run.status,
+              background: run.background,
+              stages: run.stages.map((s) => ({
+                name: s.name,
+                status: s.status,
+                workers: s.workerIds.length,
+                summary: s.summary,
+              })),
+              workers: run.workers.map((w) => ({
+                id: w.id,
+                role: w.role,
+                status: w.status,
+                model: w.model,
+                toolCallsCount: w.toolCallsCount,
+                worktreeFiles: w.worktreeFiles,
+                error: w.error,
+              })),
+              totalInputTokens: run.totalInputTokens,
+              totalOutputTokens: run.totalOutputTokens,
+              totalCostUsd: Number(run.totalCostUsd.toFixed(5)),
+              pendingApproval: run.pendingApproval ?? null,
+              steeringNotes: run.steeringNotes ?? [],
+              finalOutput: run.finalOutput,
+              error: run.error,
+            },
+            null,
+            2
+          );
+        }
+        const runs = this.database.listWorkflowRuns({
+          sessionId: ctx.sessionId,
+          limit: args.limit ?? 10,
+        });
+        if (runs.length === 0) return "No hay ejecuciones de workflows en esta sesión.";
+        return JSON.stringify(
+          runs.map((r) => ({
+            workflowRunId: r.id,
+            name: r.name,
+            status: r.status,
+            background: r.background,
+            stagesCount: r.stages.length,
+            workersCount: r.workers.length,
+            totalCostUsd: Number(r.totalCostUsd.toFixed(5)),
+            hasPendingApproval: Boolean(r.pendingApproval),
+            updatedAt: r.updatedAt,
+          })),
+          null,
+          2
+        );
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "workflow_steer",
+        description:
+          "Send a live steering directive to an active/paused workflow (injected automatically into subsequent workers) or cancel it.",
+        category: "workflows",
+        readOnly: false,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        runId: z.string().min(1).describe("Workflow run ID to steer or cancel"),
+        action: z.enum(["steer", "cancel"]).default("steer"),
+        instruction: z.string().optional().describe("Live steering directive when action='steer'"),
+      }),
+      execute: async (args, ctx) => {
+        if (!this.workflowEngine) throw new Error("WorkflowEngine not initialized.");
+        const action = args.action ?? "steer";
+        if (action === "cancel") {
+          const ok = this.workflowEngine.cancelRun(args.runId);
+          return ok
+            ? `Workflow ${args.runId} cancelado.`
+            : `No se pudo cancelar ${args.runId} (puede que ya haya finalizado).`;
+        }
+        if (!args.instruction?.trim()) {
+          throw new Error("Debes proporcionar `instruction` cuando action='steer'.");
+        }
+        const { note } = this.workflowEngine.steerRun(args.runId, args.instruction, ctx.emit);
+        return `Directriz de steering registrada (${note.id}) para el workflow ${args.runId}: "${note.text}".`;
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "workflow_list_templates",
+        description:
+          "List reusable workflow templates saved in ~/.glados/workflows/, .glados/workflows/, ~/.claude/workflows/, and .claude/workflows/.",
+        category: "workflows",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({}),
+      execute: async (_args, ctx) => {
+        if (!this.workflowEngine) return "WorkflowEngine not initialized.";
+        const templates = this.workflowEngine.listTemplates(ctx.workspaceRoot);
+        if (templates.length === 0) return "No workflow templates available.";
+        return templates
+          .map(
+            (t) =>
+              `- \`${t.id}\` (${t.scope}/${t.origin}) — **${t.name}**: ${t.description} [maxConcurrency=${t.maxConcurrency}, maxBudgetUsd=$${t.maxBudgetUsd}]`
+          )
+          .join("\n");
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "workflow_save_template",
+        description:
+          "Save a reusable workflow orchestration script as a template in .glados/workflows/ (project) or ~/.glados/workflows/ (global).",
+        category: "workflows",
+        readOnly: false,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        id: z.string().optional(),
+        name: z.string().min(1).max(120),
+        description: z.string().optional(),
+        script: z.string().min(1),
+        maxConcurrency: z.number().int().min(1).max(16).optional(),
+        maxBudgetUsd: z.number().min(0).max(50).optional(),
+        scope: z.enum(["global", "project"]).optional(),
+      }),
+      execute: async (args, ctx) => {
+        if (!this.workflowEngine) {
+          throw new Error("WorkflowEngine not initialized.");
+        }
+        const saved = this.workflowEngine.saveTemplate(args, ctx.workspaceRoot);
+        return `Saved workflow template "${saved.name}" (id: ${saved.id}, scope: ${saved.scope}) at ${saved.filePath}.`;
       },
     });
   }

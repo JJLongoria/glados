@@ -27,6 +27,12 @@ import type {
   SessionPlan,
   SubagentActivity,
   ToolCallRecord,
+  WorkflowApprovalGate,
+  WorkflowRun,
+  WorkflowRunStatus,
+  WorkflowStageRecord,
+  WorkflowSteeringNote,
+  WorkflowWorkerRecord,
 } from "@glados/shared";
 
 interface ArtifactRow {
@@ -101,6 +107,8 @@ interface CronJobRow {
   speak_result: number;
   open_hud: number;
   append_to_daily: number;
+  workflow_template_id: string | null;
+  project_id: string | null;
   last_run_at: string | null;
   next_run_at: string | null;
   last_status: "ok" | "error" | null;
@@ -129,9 +137,39 @@ interface SessionRow {
   model_override: string | null;
   project_id: string | null;
   plan_mode: number | null;
+  workflows_enabled: number | null;
   reasoning_effort: ReasoningEffort | null;
   created_at: string;
   updated_at: string;
+}
+
+interface WorkflowRunRow {
+  id: string;
+  session_id: string;
+  project_id: string | null;
+  name: string;
+  description: string;
+  mode: "script" | "template";
+  status: WorkflowRunStatus;
+  background: number | null;
+  max_concurrency: number;
+  max_budget_usd: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_cost_usd: number;
+  stages_json: string;
+  workers_json: string;
+  script: string | null;
+  inputs_json: string | null;
+  phase_cache_json: string | null;
+  pending_approval_json: string | null;
+  approvals_json: string | null;
+  steering_notes_json: string | null;
+  final_output: string | null;
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+  finished_at: string | null;
 }
 
 interface SessionPlanRow {
@@ -440,6 +478,31 @@ export class GladosDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_code_graph_files_root
         ON code_graph_files(root_path);
+
+      CREATE TABLE IF NOT EXISTS workflow_runs (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        project_id TEXT,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        mode TEXT NOT NULL DEFAULT 'script',
+        status TEXT NOT NULL DEFAULT 'running',
+        max_concurrency INTEGER NOT NULL DEFAULT 4,
+        max_budget_usd REAL NOT NULL DEFAULT 1.0,
+        total_input_tokens INTEGER NOT NULL DEFAULT 0,
+        total_output_tokens INTEGER NOT NULL DEFAULT 0,
+        total_cost_usd REAL NOT NULL DEFAULT 0,
+        stages_json TEXT NOT NULL DEFAULT '[]',
+        workers_json TEXT NOT NULL DEFAULT '[]',
+        final_output TEXT,
+        error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        finished_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_workflow_runs_session_created
+        ON workflow_runs(session_id, created_at DESC);
     `);
 
     // Idempotent column migrations for existing SQLite databases
@@ -451,6 +514,9 @@ export class GladosDatabase {
     }
     if (!cols.some((c) => c.name === "plan_mode")) {
       this.db.exec(`ALTER TABLE sessions ADD COLUMN plan_mode INTEGER NOT NULL DEFAULT 0;`);
+    }
+    if (!cols.some((c) => c.name === "workflows_enabled")) {
+      this.db.exec(`ALTER TABLE sessions ADD COLUMN workflows_enabled INTEGER NOT NULL DEFAULT 0;`);
     }
     if (!cols.some((c) => c.name === "reasoning_effort")) {
       this.db.exec(`ALTER TABLE sessions ADD COLUMN reasoning_effort TEXT;`);
@@ -478,6 +544,33 @@ export class GladosDatabase {
       .all() as unknown as Array<{ name: string }>;
     if (!artVerCols.some((c) => c.name === "author")) {
       this.db.exec(`ALTER TABLE artifact_versions ADD COLUMN author TEXT NOT NULL DEFAULT 'assistant';`);
+    }
+
+    // Idempotent migrations for Phase 21.5 (Workflows Pro + Cron Workflows)
+    const wfCols = this.db
+      .prepare(`PRAGMA table_info(workflow_runs)`)
+      .all() as unknown as Array<{ name: string }>;
+    const addWfCol = (col: string, def: string) => {
+      if (!wfCols.some((c) => c.name === col)) {
+        this.db.exec(`ALTER TABLE workflow_runs ADD COLUMN ${col} ${def};`);
+      }
+    };
+    addWfCol("background", "INTEGER NOT NULL DEFAULT 0");
+    addWfCol("script", "TEXT");
+    addWfCol("inputs_json", "TEXT");
+    addWfCol("phase_cache_json", "TEXT");
+    addWfCol("pending_approval_json", "TEXT");
+    addWfCol("approvals_json", "TEXT");
+    addWfCol("steering_notes_json", "TEXT");
+
+    const cronCols = this.db
+      .prepare(`PRAGMA table_info(cron_jobs)`)
+      .all() as unknown as Array<{ name: string }>;
+    if (!cronCols.some((c) => c.name === "workflow_template_id")) {
+      this.db.exec(`ALTER TABLE cron_jobs ADD COLUMN workflow_template_id TEXT;`);
+    }
+    if (!cronCols.some((c) => c.name === "project_id")) {
+      this.db.exec(`ALTER TABLE cron_jobs ADD COLUMN project_id TEXT;`);
     }
   }
 
@@ -520,6 +613,7 @@ export class GladosDatabase {
       modelOverride: modelOverride ?? undefined,
       projectId,
       planMode: false,
+      workflowsEnabled: false,
       reasoningEffort: null,
       createdAt: now,
       updatedAt: now,
@@ -537,6 +631,7 @@ export class GladosDatabase {
       modelOverride: row.model_override ?? undefined,
       projectId: row.project_id ?? null,
       planMode: Boolean(row.plan_mode),
+      workflowsEnabled: Boolean(row.workflows_enabled),
       reasoningEffort: row.reasoning_effort ?? null,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
@@ -555,6 +650,7 @@ export class GladosDatabase {
       modelOverride: row.model_override ?? undefined,
       projectId: row.project_id ?? null,
       planMode: Boolean(row.plan_mode),
+      workflowsEnabled: Boolean(row.workflows_enabled),
       reasoningEffort: row.reasoning_effort ?? null,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
@@ -569,6 +665,7 @@ export class GladosDatabase {
       modelOverride?: string | null;
       projectId?: string | null;
       planMode?: boolean;
+      workflowsEnabled?: boolean;
       reasoningEffort?: ReasoningEffort | null;
     }
   ): ChatSession | undefined {
@@ -585,6 +682,14 @@ export class GladosDatabase {
       patch.projectId === undefined ? existing.projectId ?? null : patch.projectId;
     const planMode =
       patch.planMode === undefined ? (existing.planMode ? 1 : 0) : patch.planMode ? 1 : 0;
+    const workflowsEnabled =
+      patch.workflowsEnabled === undefined
+        ? existing.workflowsEnabled
+          ? 1
+          : 0
+        : patch.workflowsEnabled
+          ? 1
+          : 0;
     const reasoningEffort =
       patch.reasoningEffort === undefined
         ? existing.reasoningEffort ?? null
@@ -592,10 +697,20 @@ export class GladosDatabase {
 
     this.db
       .prepare(
-        `UPDATE sessions SET title = ?, agent_name = ?, model_override = ?, project_id = ?, plan_mode = ?, reasoning_effort = ?, updated_at = ?
+        `UPDATE sessions SET title = ?, agent_name = ?, model_override = ?, project_id = ?, plan_mode = ?, workflows_enabled = ?, reasoning_effort = ?, updated_at = ?
          WHERE id = ?`
       )
-      .run(title, agentName, modelOverride, projectId, planMode, reasoningEffort, now, id);
+      .run(
+        title,
+        agentName,
+        modelOverride,
+        projectId,
+        planMode,
+        workflowsEnabled,
+        reasoningEffort,
+        now,
+        id
+      );
 
     return this.getSession(id);
   }
@@ -910,6 +1025,8 @@ export class GladosDatabase {
       speakResult: row.speak_result === 1,
       openHud: row.open_hud === 1,
       appendToDaily: row.append_to_daily === 1,
+      workflowTemplateId: row.workflow_template_id ?? null,
+      projectId: row.project_id ?? null,
       lastRunAt: row.last_run_at,
       nextRunAt: row.next_run_at,
       lastStatus: row.last_status,
@@ -961,6 +1078,8 @@ export class GladosDatabase {
     speakResult?: boolean;
     openHud?: boolean;
     appendToDaily?: boolean;
+    workflowTemplateId?: string | null;
+    projectId?: string | null;
     nextRunAt?: string | null;
   }): CronJob {
     const id = crypto.randomUUID();
@@ -970,8 +1089,8 @@ export class GladosDatabase {
         `INSERT INTO cron_jobs (
           id, name, prompt, schedule_type, cron_expr, run_at, enabled,
           agent_name, model_override, allow_mutations, speak_result, open_hud,
-          append_to_daily, next_run_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          append_to_daily, workflow_template_id, project_id, next_run_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
@@ -987,6 +1106,8 @@ export class GladosDatabase {
         input.speakResult ? 1 : 0,
         input.openHud ? 1 : 0,
         input.appendToDaily ? 1 : 0,
+        input.workflowTemplateId ?? null,
+        input.projectId ?? null,
         input.nextRunAt ?? null,
         now,
         now
@@ -1009,6 +1130,8 @@ export class GladosDatabase {
       speakResult: boolean;
       openHud: boolean;
       appendToDaily: boolean;
+      workflowTemplateId: string | null;
+      projectId: string | null;
       lastRunAt: string | null;
       nextRunAt: string | null;
       lastStatus: "ok" | "error" | null;
@@ -1028,6 +1151,7 @@ export class GladosDatabase {
           name = ?, prompt = ?, schedule_type = ?, cron_expr = ?, run_at = ?,
           enabled = ?, agent_name = ?, model_override = ?, allow_mutations = ?,
           speak_result = ?, open_hud = ?, append_to_daily = ?,
+          workflow_template_id = ?, project_id = ?,
           last_run_at = ?, next_run_at = ?, last_status = ?, last_error = ?,
           updated_at = ?
          WHERE id = ?`
@@ -1045,6 +1169,8 @@ export class GladosDatabase {
         merged.speakResult ? 1 : 0,
         merged.openHud ? 1 : 0,
         merged.appendToDaily ? 1 : 0,
+        merged.workflowTemplateId ?? null,
+        merged.projectId ?? null,
         merged.lastRunAt,
         merged.nextRunAt,
         merged.lastStatus,
@@ -2433,6 +2559,125 @@ export class GladosDatabase {
 
   clearCachedCodeGraph(rootPath: string): void {
     this.db.prepare(`DELETE FROM code_graph_files WHERE root_path = ?`).run(rootPath);
+  }
+
+  // ==========================================================================
+  // Dynamic Workflow Runs History & Telemetry (Phase 21)
+  // ==========================================================================
+
+  private mapWorkflowRunRow(row: WorkflowRunRow): WorkflowRun {
+    const parseJson = <T,>(raw: string | null | undefined, fallback: T): T => {
+      if (!raw) return fallback;
+      try {
+        return JSON.parse(raw) as T;
+      } catch {
+        return fallback;
+      }
+    };
+    return {
+      id: row.id,
+      sessionId: row.session_id,
+      projectId: row.project_id,
+      name: row.name,
+      description: row.description,
+      mode: row.mode,
+      status: row.status,
+      background: row.background === 1,
+      maxConcurrency: Number(row.max_concurrency),
+      maxBudgetUsd: Number(row.max_budget_usd),
+      totalInputTokens: Number(row.total_input_tokens),
+      totalOutputTokens: Number(row.total_output_tokens),
+      totalCostUsd: Number(row.total_cost_usd),
+      stages: parseJson<WorkflowStageRecord[]>(row.stages_json, []),
+      workers: parseJson<WorkflowWorkerRecord[]>(row.workers_json, []),
+      script: row.script ?? undefined,
+      inputs: parseJson<Record<string, unknown> | undefined>(row.inputs_json, undefined),
+      phaseCache: parseJson<Record<string, unknown> | undefined>(row.phase_cache_json, undefined),
+      pendingApproval: parseJson<WorkflowApprovalGate | null>(row.pending_approval_json, null),
+      approvals: parseJson<WorkflowApprovalGate[]>(row.approvals_json, []),
+      steeringNotes: parseJson<WorkflowSteeringNote[]>(row.steering_notes_json, []),
+      finalOutput: row.final_output ?? undefined,
+      error: row.error ?? undefined,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      finishedAt: row.finished_at ?? undefined,
+    };
+  }
+
+  upsertWorkflowRun(run: WorkflowRun): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO workflow_runs
+         (id, session_id, project_id, name, description, mode, status, background, max_concurrency, max_budget_usd,
+          total_input_tokens, total_output_tokens, total_cost_usd, stages_json, workers_json,
+          script, inputs_json, phase_cache_json, pending_approval_json, approvals_json, steering_notes_json,
+          final_output, error, created_at, updated_at, finished_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        run.id,
+        run.sessionId,
+        run.projectId ?? null,
+        run.name,
+        run.description ?? "",
+        run.mode,
+        run.status,
+        run.background ? 1 : 0,
+        run.maxConcurrency,
+        run.maxBudgetUsd,
+        run.totalInputTokens,
+        run.totalOutputTokens,
+        run.totalCostUsd,
+        JSON.stringify(run.stages),
+        JSON.stringify(run.workers),
+        run.script ?? null,
+        run.inputs ? JSON.stringify(run.inputs) : null,
+        run.phaseCache ? JSON.stringify(run.phaseCache) : null,
+        run.pendingApproval ? JSON.stringify(run.pendingApproval) : null,
+        JSON.stringify(run.approvals ?? []),
+        JSON.stringify(run.steeringNotes ?? []),
+        run.finalOutput ?? null,
+        run.error ?? null,
+        run.createdAt,
+        run.updatedAt,
+        run.finishedAt ?? null
+      );
+  }
+
+  getWorkflowRun(id: string): WorkflowRun | undefined {
+    const row = this.db
+      .prepare(`SELECT * FROM workflow_runs WHERE id = ?`)
+      .get(id) as unknown as WorkflowRunRow | undefined;
+    return row ? this.mapWorkflowRunRow(row) : undefined;
+  }
+
+  listWorkflowRuns(filter?: {
+    sessionId?: string;
+    projectId?: string;
+    limit?: number;
+  }): WorkflowRun[] {
+    const limit = Math.min(100, Math.max(1, filter?.limit ?? 30));
+    if (filter?.sessionId) {
+      const rows = this.db
+        .prepare(`SELECT * FROM workflow_runs WHERE session_id = ? ORDER BY created_at DESC LIMIT ?`)
+        .all(filter.sessionId, limit) as unknown as WorkflowRunRow[];
+      return rows.map((r) => this.mapWorkflowRunRow(r));
+    }
+    if (filter?.projectId) {
+      const rows = this.db
+        .prepare(`SELECT * FROM workflow_runs WHERE project_id = ? ORDER BY created_at DESC LIMIT ?`)
+        .all(filter.projectId, limit) as unknown as WorkflowRunRow[];
+      return rows.map((r) => this.mapWorkflowRunRow(r));
+    }
+    const rows = this.db
+      .prepare(`SELECT * FROM workflow_runs ORDER BY created_at DESC LIMIT ?`)
+      .all(limit) as unknown as WorkflowRunRow[];
+    return rows.map((r) => this.mapWorkflowRunRow(r));
+  }
+
+  deleteWorkflowRun(id: string): boolean {
+    const res = this.db.prepare(`DELETE FROM workflow_runs WHERE id = ?`).run(id);
+    return Number(res.changes) > 0;
   }
 }
 

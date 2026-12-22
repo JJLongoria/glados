@@ -231,6 +231,7 @@ export const ChatSessionSchema = z.object({
   modelOverride: z.string().optional(),
   projectId: z.string().nullable().optional(),
   planMode: z.boolean().optional(),
+  workflowsEnabled: z.boolean().optional(),
   reasoningEffort: ReasoningEffortSchema.nullable().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -340,6 +341,8 @@ export const CronJobSchema = z.object({
   speakResult: z.boolean().default(false),
   openHud: z.boolean().default(false),
   appendToDaily: z.boolean().default(false),
+  workflowTemplateId: z.string().nullable().default(null),
+  projectId: z.string().nullable().default(null),
   lastRunAt: z.string().nullable().default(null),
   nextRunAt: z.string().nullable().default(null),
   lastStatus: z.enum(["ok", "error"]).nullable().default(null),
@@ -516,6 +519,7 @@ export const ClientWsMessageSchema = z.discriminatedUnion("type", [
     permissionMode: PermissionModeSchema.optional(),
     desktopMode: DesktopModeSchema.optional(),
     planMode: z.boolean().optional(),
+    workflowsEnabled: z.boolean().optional(),
     reasoningEffort: ReasoningEffortSchema.optional(),
   }),
   z.object({
@@ -760,6 +764,140 @@ export const CodeDiagnosticSchema = z.object({
 });
 export type CodeDiagnostic = z.infer<typeof CodeDiagnosticSchema>;
 
+// ============================================================================
+// Dynamic Workflows & Parallel Subagent Orchestration / UltraCode (Phase 21)
+// ============================================================================
+
+export const WorkflowRunStatusSchema = z.enum([
+  "running",
+  "paused_approval",
+  "completed",
+  "failed",
+  "cancelled",
+]);
+export type WorkflowRunStatus = z.infer<typeof WorkflowRunStatusSchema>;
+
+export const WorkflowApprovalGateSchema = z.object({
+  id: z.string(),
+  resumeToken: z.string(),
+  title: z.string(),
+  summary: z.string().default(""),
+  preview: z.string().optional(),
+  risk: z.enum(["low", "medium", "high"]).default("medium"),
+  status: z.enum(["pending", "approved", "rejected"]).default("pending"),
+  note: z.string().optional(),
+  requestedAt: z.string(),
+  decidedAt: z.string().optional(),
+});
+export type WorkflowApprovalGate = z.infer<typeof WorkflowApprovalGateSchema>;
+
+export const WorkflowSteeringNoteSchema = z.object({
+  id: z.string(),
+  text: z.string(),
+  createdAt: z.string(),
+});
+export type WorkflowSteeringNote = z.infer<typeof WorkflowSteeringNoteSchema>;
+
+export const WorkflowStageStatusSchema = z.enum([
+  "pending",
+  "running",
+  "completed",
+  "failed",
+  "cancelled",
+]);
+export type WorkflowStageStatus = z.infer<typeof WorkflowStageStatusSchema>;
+
+export const WorkflowWorkerStatusSchema = z.enum([
+  "queued",
+  "running",
+  "completed",
+  "failed",
+  "cancelled",
+]);
+export type WorkflowWorkerStatus = z.infer<typeof WorkflowWorkerStatusSchema>;
+
+export const WorkflowWorkerRecordSchema = z.object({
+  id: z.string(),
+  stageId: z.string(),
+  role: z.string(),
+  agentName: z.string(),
+  goal: z.string(),
+  model: z.string(),
+  status: WorkflowWorkerStatusSchema,
+  startedAt: z.string().optional(),
+  finishedAt: z.string().optional(),
+  durationMs: z.number().nonnegative().optional(),
+  toolCallsCount: z.number().int().nonnegative().default(0),
+  inputTokens: z.number().int().nonnegative().default(0),
+  outputTokens: z.number().int().nonnegative().default(0),
+  estimatedCostUsd: z.number().nonnegative().default(0),
+  output: z.string().optional(),
+  structuredOutput: z.unknown().optional(),
+  worktreeUsed: z.boolean().optional(),
+  worktreeFiles: z.array(z.string()).optional(),
+  worktreePatch: z.string().optional(),
+  worktreePatchApplied: z.boolean().optional(),
+  attempts: z.number().int().positive().optional(),
+  error: z.string().optional(),
+});
+export type WorkflowWorkerRecord = z.infer<typeof WorkflowWorkerRecordSchema>;
+
+export const WorkflowStageRecordSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  order: z.number().int().nonnegative(),
+  status: WorkflowStageStatusSchema,
+  startedAt: z.string().optional(),
+  finishedAt: z.string().optional(),
+  workerIds: z.array(z.string()).default([]),
+  summary: z.string().optional(),
+});
+export type WorkflowStageRecord = z.infer<typeof WorkflowStageRecordSchema>;
+
+export const WorkflowRunSchema = z.object({
+  id: z.string(),
+  sessionId: z.string(),
+  projectId: z.string().nullable().default(null),
+  name: z.string(),
+  description: z.string().default(""),
+  mode: z.enum(["script", "template"]).default("script"),
+  status: WorkflowRunStatusSchema,
+  background: z.boolean().default(false),
+  maxConcurrency: z.number().int().positive().default(4),
+  maxBudgetUsd: z.number().nonnegative().default(1),
+  totalInputTokens: z.number().int().nonnegative().default(0),
+  totalOutputTokens: z.number().int().nonnegative().default(0),
+  totalCostUsd: z.number().nonnegative().default(0),
+  stages: z.array(WorkflowStageRecordSchema).default([]),
+  workers: z.array(WorkflowWorkerRecordSchema).default([]),
+  script: z.string().optional(),
+  inputs: z.record(z.string(), z.unknown()).optional(),
+  phaseCache: z.record(z.string(), z.unknown()).optional(),
+  pendingApproval: WorkflowApprovalGateSchema.nullable().optional(),
+  approvals: z.array(WorkflowApprovalGateSchema).default([]),
+  steeringNotes: z.array(WorkflowSteeringNoteSchema).default([]),
+  finalOutput: z.string().optional(),
+  error: z.string().optional(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  finishedAt: z.string().optional(),
+});
+export type WorkflowRun = z.infer<typeof WorkflowRunSchema>;
+
+export const WorkflowTemplateSchema = z.object({
+  id: z.string(),
+  name: z.string().min(1),
+  description: z.string().default(""),
+  script: z.string().min(1),
+  maxConcurrency: z.number().int().min(1).max(16).default(4),
+  maxBudgetUsd: z.number().min(0).max(50).default(1),
+  scope: z.enum(["global", "project"]).default("global"),
+  origin: z.enum(["glados", "claude"]).default("glados"),
+  filePath: z.string().optional(),
+  updatedAt: z.string().optional(),
+});
+export type WorkflowTemplate = z.infer<typeof WorkflowTemplateSchema>;
+
 export const ServerWsMessageSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("chat.started"),
@@ -892,6 +1030,47 @@ export const ServerWsMessageSchema = z.discriminatedUnion("type", [
     plan: SessionPlanSchema,
   }),
   z.object({
+    type: z.literal("chat.workflows_mode"),
+    sessionId: z.string(),
+    enabled: z.boolean(),
+  }),
+  z.object({
+    type: z.literal("workflow.started"),
+    sessionId: z.string(),
+    run: WorkflowRunSchema,
+  }),
+  z.object({
+    type: z.literal("workflow.stage"),
+    sessionId: z.string(),
+    runId: z.string(),
+    stage: WorkflowStageRecordSchema,
+  }),
+  z.object({
+    type: z.literal("workflow.worker_update"),
+    sessionId: z.string(),
+    runId: z.string(),
+    worker: WorkflowWorkerRecordSchema,
+  }),
+  z.object({
+    type: z.literal("workflow.paused"),
+    sessionId: z.string(),
+    runId: z.string(),
+    approval: WorkflowApprovalGateSchema,
+    run: WorkflowRunSchema,
+  }),
+  z.object({
+    type: z.literal("workflow.steered"),
+    sessionId: z.string(),
+    runId: z.string(),
+    note: WorkflowSteeringNoteSchema,
+  }),
+  z.object({
+    type: z.literal("workflow.completed"),
+    sessionId: z.string(),
+    runId: z.string(),
+    run: WorkflowRunSchema,
+  }),
+  z.object({
     type: z.literal("cron.notification"),
     jobId: z.string(),
     runId: z.string(),
@@ -935,6 +1114,7 @@ export const ToolDescriptorSchema = z.object({
     "artifacts",
     "plan",
     "code",
+    "workflows",
   ]),
   readOnly: z.boolean(),
   requiresApproval: z.boolean(),

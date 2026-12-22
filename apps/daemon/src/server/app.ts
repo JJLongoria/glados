@@ -52,6 +52,8 @@ import type { JanitorService } from "../system/janitor.js";
 import type { ProjectStandardsService } from "../standards/manager.js";
 import type { CodeGraphService } from "../code/graph.js";
 import { runCodeDiagnostics } from "../code/diagnostics.js";
+import type { WorkflowEngine } from "../workflows/engine.js";
+import type { ReactEngine } from "../engine/react-loop.js";
 
 export interface AppDependencies {
   configStore: ConfigStore;
@@ -77,6 +79,8 @@ export interface AppDependencies {
   janitor?: JanitorService;
   standardsService?: ProjectStandardsService;
   codeGraphService?: CodeGraphService;
+  workflowEngine?: WorkflowEngine;
+  reactEngine?: ReactEngine;
   toolCatalog: ToolCatalog;
   hitlGate: HitlGate;
   stt?: LocalWhisperStt;
@@ -244,6 +248,8 @@ const CronCreateSchema = z.object({
   speakResult: z.boolean().optional(),
   openHud: z.boolean().optional(),
   appendToDaily: z.boolean().optional(),
+  workflowTemplateId: z.string().nullable().optional(),
+  projectId: z.string().nullable().optional(),
 });
 
 const CronPatchSchema = CronCreateSchema.partial();
@@ -1043,6 +1049,180 @@ export function createHonoApp(deps: AppDependencies): Hono {
     const id = c.req.param("id");
     const ok = deps.database.deletePlan(id);
     if (!ok) return c.json({ error: "Plan not found" }, 404);
+    return c.json({ ok: true });
+  });
+
+  // --------------------------------------------------------------------------
+  // Dynamic Workflows & Parallel Subagents / UltraCode (Phase 21)
+  // --------------------------------------------------------------------------
+
+  app.put("/api/sessions/:id/workflows-mode", async (c) => {
+    const id = c.req.param("id");
+    const session = deps.database.getSession(id);
+    if (!session) return c.json({ error: "Session not found" }, 404);
+    const body = z.object({ enabled: z.boolean() }).parse(await c.req.json());
+    const updated = deps.database.updateSession(id, { workflowsEnabled: body.enabled });
+    deps.broadcastWs?.({
+      type: "chat.workflows_mode",
+      sessionId: id,
+      enabled: body.enabled,
+    });
+    return c.json({ session: updated, workflowsEnabled: body.enabled });
+  });
+
+  app.get("/api/workflows/runs", (c) => {
+    const sessionId = c.req.query("sessionId") || undefined;
+    const projectId = c.req.query("projectId") || undefined;
+    const limit = Number(c.req.query("limit") ?? 25) || 25;
+    const runs = deps.database.listWorkflowRuns({ sessionId, projectId, limit });
+    return c.json({ runs });
+  });
+
+  app.get("/api/workflows/runs/:runId", (c) => {
+    const run = deps.database.getWorkflowRun(c.req.param("runId"));
+    if (!run) return c.json({ error: "Workflow run not found" }, 404);
+    return c.json({ run });
+  });
+
+  app.post("/api/workflows/runs/:runId/cancel", (c) => {
+    const runId = c.req.param("runId");
+    const cancelled = deps.workflowEngine?.cancelRun(runId) ?? false;
+    const run = deps.database.getWorkflowRun(runId) ?? null;
+    if (cancelled && run && run.status === "cancelled") {
+      deps.broadcastWs?.({
+        type: "workflow.completed",
+        sessionId: run.sessionId,
+        runId: run.id,
+        run,
+      });
+    }
+    return c.json({ ok: cancelled, cancelled, run });
+  });
+
+  app.post("/api/workflows/runs/:runId/steer", async (c) => {
+    if (!deps.workflowEngine) {
+      return c.json({ error: "WorkflowEngine not initialized" }, 503);
+    }
+    const runId = c.req.param("runId");
+    const body = z.object({ text: z.string().min(1).max(2000) }).parse(await c.req.json());
+    try {
+      const { note, run } = deps.workflowEngine.steerRun(runId, body.text, deps.broadcastWs);
+      return c.json({ note, run });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+
+  app.post("/api/workflows/runs/:runId/resume", async (c) => {
+    if (!deps.workflowEngine) {
+      return c.json({ error: "WorkflowEngine not initialized" }, 503);
+    }
+    const runId = c.req.param("runId");
+    const existing = deps.database.getWorkflowRun(runId);
+    if (!existing) return c.json({ error: "Workflow run not found" }, 404);
+    const body = z
+      .object({
+        resumeToken: z.string().min(1),
+        decision: z.enum(["approve", "reject"]),
+        note: z.string().max(1000).optional(),
+      })
+      .parse(await c.req.json());
+
+    const session = deps.database.getSession(existing.sessionId);
+    const project = existing.projectId ? deps.projectManager?.get(existing.projectId) : undefined;
+    const wfCtx = deps.reactEngine
+      ? deps.reactEngine.createWorkflowExecutionContext({
+          sessionId: existing.sessionId,
+          projectId: existing.projectId,
+          workspaceRoot: project?.rootPath,
+          modelOverride: session?.modelOverride ?? undefined,
+          planMode: Boolean(session?.planMode),
+          emit: (ev) => deps.broadcastWs?.(ev),
+        })
+      : {
+          sessionId: existing.sessionId,
+          projectId: existing.projectId,
+          workspaceRoot: project?.rootPath ?? deps.configStore.get().workspacePath,
+          defaultModel: deps.configStore.get().defaultModel,
+          emit: (ev: import("@glados/shared").ServerWsMessage) => deps.broadcastWs?.(ev),
+          runChildWorker: async () => {
+            throw new Error("ReactEngine not available to spawn workers during resume.");
+          },
+          callTool: async () => ({ output: "Tool execution unavailable.", isError: true }),
+        };
+
+    try {
+      const run = await deps.workflowEngine.resumeWorkflow(runId, body, wfCtx);
+      return c.json({ run });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+
+  app.post("/api/workflows/runs/:runId/workers/:workerId/apply-patch", (c) => {
+    if (!deps.workflowEngine) {
+      return c.json({ error: "WorkflowEngine not initialized" }, 503);
+    }
+    const runId = c.req.param("runId");
+    const workerId = c.req.param("workerId");
+    const existing = deps.database.getWorkflowRun(runId);
+    if (!existing) return c.json({ error: "Workflow run not found" }, 404);
+    const project = existing.projectId ? deps.projectManager?.get(existing.projectId) : undefined;
+    const workspaceRoot = project?.rootPath ?? deps.configStore.get().workspacePath;
+    try {
+      const { applied, run } = deps.workflowEngine.applyWorkerPatch(
+        runId,
+        workerId,
+        workspaceRoot
+      );
+      return c.json({
+        applied: applied.map((a) => ({ path: a.relativePath, action: a.action })),
+        run,
+      });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+
+  app.get("/api/workflows/templates", (c) => {
+    if (!deps.workflowEngine) return c.json({ templates: [] });
+    const projectId = c.req.query("projectId") || undefined;
+    const project = projectId ? deps.projectManager?.get(projectId) : undefined;
+    const templates = deps.workflowEngine.listTemplates(project?.rootPath);
+    return c.json({ templates });
+  });
+
+  app.post("/api/workflows/templates", async (c) => {
+    if (!deps.workflowEngine) {
+      return c.json({ error: "WorkflowEngine not initialized" }, 503);
+    }
+    const body = z
+      .object({
+        id: z.string().optional(),
+        name: z.string().min(1).max(120),
+        description: z.string().optional(),
+        script: z.string().min(1),
+        maxConcurrency: z.number().int().min(1).max(16).optional(),
+        maxBudgetUsd: z.number().min(0).max(50).optional(),
+        scope: z.enum(["global", "project"]).optional(),
+        projectId: z.string().optional(),
+      })
+      .parse(await c.req.json());
+    const project = body.projectId ? deps.projectManager?.get(body.projectId) : undefined;
+    const template = deps.workflowEngine.saveTemplate(body, project?.rootPath);
+    return c.json({ template }, 201);
+  });
+
+  app.delete("/api/workflows/templates/:id", (c) => {
+    if (!deps.workflowEngine) {
+      return c.json({ error: "WorkflowEngine not initialized" }, 503);
+    }
+    const id = c.req.param("id");
+    const scope = c.req.query("scope") === "project" ? "project" : "global";
+    const projectId = c.req.query("projectId") || undefined;
+    const project = projectId ? deps.projectManager?.get(projectId) : undefined;
+    const ok = deps.workflowEngine.deleteTemplate(id, scope, project?.rootPath);
+    if (!ok) return c.json({ error: "Template not found" }, 404);
     return c.json({ ok: true });
   });
 

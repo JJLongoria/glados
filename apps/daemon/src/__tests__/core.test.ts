@@ -55,6 +55,7 @@ import {
 import { AgentRegistry } from "../agents/loader.js";
 import { HitlGate } from "../engine/hitl.js";
 import { ToolCatalog, type ToolExecutionContext } from "../tools/catalog.js";
+import { WorkflowEngine } from "../workflows/engine.js";
 import { createHonoApp } from "../server/app.js";
 
 describe("GLaDOS Daemon Core E2E", () => {
@@ -3675,6 +3676,634 @@ process.stdin.on("end", () => {
       `/api/projects/${project.id}/code-graph/impact?target=src%2Fcore%2Fuser.ts`
     );
     expect(apiImpact.status).toBe(200);
+  });
+
+  it("supports Phase 21 dynamic sandboxed workflows (UltraCode), bounded parallelism, FinOps budget cap, live cancel, templates, and REST/WS API", async () => {
+    const paths = resolveGladosPaths(tmpDir);
+    const secrets = new SecretsStore(paths.secretsFile);
+    const oauthManager = new OAuthManager(secrets);
+    const configStore = new ConfigStore(paths, secrets, oauthManager);
+    db = new GladosDatabase(paths.dbFile);
+    vault = new VaultService(configStore.get().vaultPath, db);
+    const registry = new AgentRegistry(paths.agentsDir, vault, configStore);
+    const hitl = new HitlGate();
+    const projectManager = new ProjectManager(paths.projectsFile, configStore);
+    const modelCatalog = new ModelCatalogService(paths.homeDir);
+    const workflowEngine = new WorkflowEngine(paths.homeDir, db, modelCatalog);
+    const toolCatalog = new ToolCatalog(vault, registry, hitl);
+    toolCatalog.setWorkflowEngine(workflowEngine);
+    const modelResolver = new ModelResolver(configStore, secrets, oauthManager);
+
+    const repoDir = path.join(tmpDir, "wf-repo");
+    fs.mkdirSync(repoDir, { recursive: true });
+    fs.writeFileSync(path.join(repoDir, "README.md"), "# Aperture Lab\nTarget for parallel review.\n", "utf8");
+    const project = projectManager.create({ name: "Phase21Workflows", rootPath: repoDir });
+    const session = db.createSession({ title: "Workflow Session", projectId: project.id });
+
+    // 1. Starter templates seeded automatically + project template CRUD
+    const initialTemplates = workflowEngine.listTemplates(repoDir);
+    expect(initialTemplates.some((t) => t.id === "parallel-code-audit")).toBe(true);
+    expect(initialTemplates.some((t) => t.id === "multi-perspective-research")).toBe(true);
+
+    const savedTpl = workflowEngine.saveTemplate(
+      {
+        id: "custom-check",
+        name: "Custom Check",
+        description: "Test project template",
+        script: "return 'ok:' + (inputs.tag || 'none');",
+        maxConcurrency: 2,
+        maxBudgetUsd: 0.5,
+        scope: "project",
+      },
+      repoDir
+    );
+    expect(savedTpl.scope).toBe("project");
+    expect(fs.existsSync(path.join(repoDir, ".glados", "workflows", "custom-check.json"))).toBe(true);
+
+    // 2. Multi-stage parallel workflow via workflow_run with bounded concurrency & sandbox check
+    const events: Array<{ type: string }> = [];
+    let currentConcurrent = 0;
+    let maxObservedConcurrent = 0;
+
+    const wfCtx: ToolExecutionContext = {
+      sessionId: session.id,
+      projectId: project.id,
+      runId: "run-21",
+      workspaceRoot: repoDir,
+      defaultModel: "anthropic/claude-sonnet-4-6",
+      permissionMode: "auto",
+      desktopMode: "off",
+      planMode: false,
+      workflowsEnabled: true,
+      readFiles: new Map(),
+      emit: (ev) => {
+        events.push({ type: ev.type });
+      },
+      depth: 0,
+      runChildAgent: async () => "fallback",
+      runChildWorker: async ({ role, goal, model }) => {
+        currentConcurrent += 1;
+        maxObservedConcurrent = Math.max(maxObservedConcurrent, currentConcurrent);
+        await new Promise((r) => setTimeout(r, 25));
+        currentConcurrent -= 1;
+        return {
+          text: `[${role}] Analyzed: ${goal}`,
+          model: model ?? "anthropic/claude-sonnet-4-6",
+          inputTokens: 1200,
+          outputTokens: 400,
+          toolCallsCount: 1,
+        };
+      },
+    };
+
+    const wfScript = `
+      const sandboxOk = (typeof process === "undefined") && (typeof require === "undefined");
+      if (!sandboxOk) throw new Error("Sandbox leaked Node globals!");
+
+      const readme = await stage("Lectura inicial", async () => {
+        return await callTool("fs_read", { path: "README.md" });
+      });
+
+      const items = ["seguridad", "arquitectura", "rendimiento", "tests"];
+      const analyses = await stage("Revisión paralela", () =>
+        parallel(items, async (topic) => {
+          const text = await spawnAgent({
+            role: "Auditor " + topic,
+            goal: "Revisar " + topic,
+            agentName: "researcher",
+          });
+          return { label: topic, text };
+        }, { concurrency: 2 })
+      );
+
+      return aggregate(analyses, { header: "Reporte (" + (readme.includes("Aperture") ? "OK" : "ERR") + ")" });
+    `;
+
+    const runRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("workflow_run")!,
+      {
+        name: "Auditoría 4x",
+        description: "Prueba paralela controlada",
+        script: wfScript,
+        maxConcurrency: 2,
+        maxBudgetUsd: 2.0,
+      },
+      wfCtx
+    );
+    expect(runRes.isError).toBe(false);
+    const parsed = JSON.parse(runRes.output) as {
+      workflowRunId: string;
+      status: string;
+      stagesCount: number;
+      workersCount: number;
+      totalInputTokens: number;
+      totalOutputTokens: number;
+      output: string;
+    };
+    expect(parsed.status).toBe("completed");
+    expect(parsed.stagesCount).toBe(2);
+    expect(parsed.workersCount).toBe(4);
+    expect(parsed.totalInputTokens).toBe(4800);
+    expect(parsed.totalOutputTokens).toBe(1600);
+    expect(parsed.output).toContain("Reporte (OK)");
+    expect(parsed.output).toContain("Auditor seguridad");
+    expect(maxObservedConcurrent).toBeLessThanOrEqual(2);
+    expect(maxObservedConcurrent).toBeGreaterThanOrEqual(2);
+
+    // WS events emitted & SQLite persisted
+    expect(events.some((e) => e.type === "workflow.started")).toBe(true);
+    expect(events.some((e) => e.type === "workflow.stage")).toBe(true);
+    expect(events.some((e) => e.type === "workflow.worker_update")).toBe(true);
+    expect(events.some((e) => e.type === "workflow.completed")).toBe(true);
+    const storedRun = db.getWorkflowRun(parsed.workflowRunId);
+    expect(storedRun?.status).toBe("completed");
+    expect(storedRun?.workers).toHaveLength(4);
+
+    // 3. FinOps budget cap enforcement
+    const budgetRun = await workflowEngine.executeWorkflow(
+      {
+        name: "Budget Test",
+        maxConcurrency: 1,
+        maxBudgetUsd: 0.0001,
+        script: `
+          await stage("Step 1", async () => {
+            await spawnAgent({ role: "W1", goal: "First" });
+            await spawnAgent({ role: "W2", goal: "Second should hit budget" });
+          });
+        `,
+      },
+      {
+        sessionId: session.id,
+        projectId: project.id,
+        workspaceRoot: repoDir,
+        defaultModel: "anthropic/claude-opus-4-6",
+        emit: () => {},
+        runChildWorker: async () => ({
+          text: "expensive",
+          model: "anthropic/claude-opus-4-6",
+          inputTokens: 50000,
+          outputTokens: 10000,
+          toolCallsCount: 0,
+        }),
+        callTool: async () => ({ output: "", isError: false }),
+      }
+    );
+    expect(budgetRun.status).toBe("failed");
+    expect(budgetRun.error).toMatch(/Presupuesto FinOps/i);
+
+    // 4. Live cancellation via cancelRun(runId)
+    let startedRunId = "";
+    const cancelPromise = workflowEngine.executeWorkflow(
+      {
+        name: "Cancellable Run",
+        maxConcurrency: 1,
+        maxBudgetUsd: 1,
+        script: `
+          await stage("Slow stage", async () => {
+            await spawnAgent({ role: "Slow", goal: "Wait" });
+          });
+        `,
+      },
+      {
+        sessionId: session.id,
+        projectId: project.id,
+        workspaceRoot: repoDir,
+        defaultModel: "anthropic/claude-sonnet-4-6",
+        emit: (ev) => {
+          if (ev.type === "workflow.started") {
+            startedRunId = ev.run.id;
+            setTimeout(() => {
+              workflowEngine.cancelRun(startedRunId);
+            }, 25);
+          }
+        },
+        runChildWorker: async ({ signal }) =>
+          new Promise((resolve, reject) => {
+            const t = setTimeout(
+              () =>
+                resolve({
+                  text: "done",
+                  model: "anthropic/claude-sonnet-4-6",
+                  inputTokens: 10,
+                  outputTokens: 10,
+                  toolCallsCount: 0,
+                }),
+              3000
+            );
+            signal?.addEventListener("abort", () => {
+              clearTimeout(t);
+              reject(new Error("Workflow cancelado por el usuario."));
+            });
+          }),
+        callTool: async () => ({ output: "", isError: false }),
+      }
+    );
+    const cancelledRun = await cancelPromise;
+    expect(cancelledRun.status).toBe("cancelled");
+
+    // 5. REST API endpoints (mode toggle independent of planMode/effort, runs & templates)
+    const app = createHonoApp({
+      configStore,
+      secrets,
+      oauthManager,
+      database: db,
+      vault,
+      modelResolver,
+      agentRegistry: registry,
+      projectManager,
+      workflowEngine,
+      toolCatalog,
+      hitlGate: hitl,
+    });
+
+    const toggleRes = await app.request(`/api/sessions/${session.id}/workflows-mode`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: true }),
+    });
+    expect(toggleRes.status).toBe(200);
+    const toggleJson = (await toggleRes.json()) as {
+      session: { workflowsEnabled?: boolean; planMode?: boolean };
+      workflowsEnabled: boolean;
+    };
+    expect(toggleJson.workflowsEnabled).toBe(true);
+    expect(toggleJson.session.workflowsEnabled).toBe(true);
+    expect(toggleJson.session.planMode).toBe(false);
+
+    const runsApi = await app.request(`/api/workflows/runs?sessionId=${session.id}`);
+    expect(runsApi.status).toBe(200);
+    const runsJson = (await runsApi.json()) as { runs: Array<{ id: string }> };
+    expect(runsJson.runs.length).toBeGreaterThanOrEqual(3);
+
+    const tplListApi = await app.request(`/api/workflows/templates?projectId=${project.id}`);
+    expect(tplListApi.status).toBe(200);
+    const tplListJson = (await tplListApi.json()) as { templates: Array<{ id: string }> };
+    expect(tplListJson.templates.some((t) => t.id === "custom-check")).toBe(true);
+
+    const delTplApi = await app.request(
+      `/api/workflows/templates/custom-check?scope=project&projectId=${project.id}`,
+      { method: "DELETE" }
+    );
+    expect(delTplApi.status).toBe(200);
+    expect(fs.existsSync(path.join(repoDir, ".glados", "workflows", "custom-check.json"))).toBe(false);
+  });
+
+  it("supports Phase 21.5 Workflows Pro: JSON schema auto-retry, pipeline/onError/.claude interop, git worktree + apply-patch, durable approve/resume, background + steer, and Cron scheduled workflows", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const paths = resolveGladosPaths(tmpDir);
+    const secrets = new SecretsStore(paths.secretsFile);
+    const oauthManager = new OAuthManager(secrets);
+    const configStore = new ConfigStore(paths, secrets, oauthManager);
+    db = new GladosDatabase(paths.dbFile);
+    vault = new VaultService(configStore.get().vaultPath, db);
+    const registry = new AgentRegistry(paths.agentsDir, vault, configStore);
+    const hitl = new HitlGate();
+    const projectManager = new ProjectManager(paths.projectsFile, configStore);
+    const modelCatalog = new ModelCatalogService(paths.homeDir);
+    const workflowEngine = new WorkflowEngine(paths.homeDir, db, modelCatalog, {
+      includeExternalUserHomes: false,
+    });
+    const toolCatalog = new ToolCatalog(vault, registry, hitl);
+    toolCatalog.setDatabase(db);
+    toolCatalog.setWorkflowEngine(workflowEngine);
+    const modelResolver = new ModelResolver(configStore, secrets, oauthManager);
+
+    // Prepare real Git repository in tmpDir for worktree isolation test
+    const repoDir = path.join(tmpDir, "wf-pro-repo");
+    fs.mkdirSync(path.join(repoDir, ".claude", "workflows"), { recursive: true });
+    fs.writeFileSync(path.join(repoDir, "app.ts"), "export const answer = 41;\n", "utf8");
+    fs.writeFileSync(
+      path.join(repoDir, ".claude", "workflows", "claude-smoke.js"),
+      "// Workflow importado de Claude\nreturn 'claude-ok:' + (inputs.topic || 'default');\n",
+      "utf8"
+    );
+    execFileSync("git", ["init", "-b", "main"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "test@aperture.local"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "GLaDOS Test"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["add", "."], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "initial"], { cwd: repoDir, stdio: "ignore" });
+
+    const project = projectManager.create({ name: "Phase21Pro", rootPath: repoDir });
+    const session = db.createSession({ title: "Pro Workflow Session", projectId: project.id });
+
+    // 1. Interop with .claude/workflows/*.js
+    const tpls = workflowEngine.listTemplates(repoDir);
+    const claudeTpl = tpls.find((t) => t.id === "claude-smoke");
+    expect(claudeTpl).toBeDefined();
+    expect(claudeTpl?.origin).toBe("claude");
+    expect(tpls.some((t) => t.id === "gated-worktree-refactor")).toBe(true);
+
+    // 2. JSON Schema validation + automatic retry + pipeline() + parallel(onError: "continue")
+    let schemaAttempts = 0;
+    const schemaRun = await workflowEngine.executeWorkflow(
+      {
+        name: "Schema + Pipeline",
+        maxConcurrency: 4,
+        script: `
+          const structured = await phase("Extract", async () => {
+            return await agent("Analiza severidad", {
+              role: "Structured Extractor",
+              schema: {
+                type: "object",
+                required: ["severity", "items"],
+                properties: {
+                  severity: { type: "string", enum: ["low", "medium", "high"] },
+                  items: { type: "array", minItems: 1, items: { type: "string" } }
+                }
+              }
+            });
+          });
+          const batch = await parallel(["ok-item", "fail-item"], async (it) => {
+            if (it === "fail-item") throw new Error("boom");
+            return it.toUpperCase();
+          }, { onError: "continue" });
+          const piped = await pipeline([
+            (v) => v + ":" + structured.severity,
+            (v) => v + ":" + structured.items.length + ":" + batch[0] + ":" + (batch[1].ok === false ? "HANDLED" : "ERR")
+          ], "START");
+          return piped;
+        `,
+      },
+      {
+        sessionId: session.id,
+        projectId: project.id,
+        workspaceRoot: repoDir,
+        defaultModel: "anthropic/claude-sonnet-4-6",
+        emit: () => {},
+        runChildWorker: async () => {
+          schemaAttempts += 1;
+          if (schemaAttempts === 1) {
+            return {
+              text: "Not valid JSON at all",
+              model: "anthropic/claude-sonnet-4-6",
+              inputTokens: 100,
+              outputTokens: 20,
+              toolCallsCount: 0,
+            };
+          }
+          return {
+            text: '```json\n{"severity": "high", "items": ["auth-bypass"]}\n```',
+            model: "anthropic/claude-sonnet-4-6",
+            inputTokens: 120,
+            outputTokens: 30,
+            toolCallsCount: 0,
+          };
+        },
+        callTool: async () => ({ output: "", isError: false }),
+      }
+    );
+    expect(schemaRun.status).toBe("completed");
+    expect(schemaAttempts).toBe(2);
+    expect(schemaRun.workers[0]?.attempts).toBe(2);
+    expect(schemaRun.workers[0]?.structuredOutput).toEqual({
+      severity: "high",
+      items: ["auth-bypass"],
+    });
+    expect(schemaRun.finalOutput).toBe("START:high:1:OK-ITEM:HANDLED");
+
+    // 3. Isolated Git Worktree (worktree: true) + Apply Diff via REST API
+    const wtRun = await workflowEngine.executeWorkflow(
+      {
+        name: "Worktree Isolation",
+        script: `
+          return await phase("Isolated Edit", async () => {
+            return await agent({
+              role: "Worktree Coder",
+              goal: "Update answer to 42 and add helper.ts",
+              worktree: true
+            });
+          });
+        `,
+      },
+      {
+        sessionId: session.id,
+        projectId: project.id,
+        workspaceRoot: repoDir,
+        defaultModel: "anthropic/claude-sonnet-4-6",
+        emit: () => {},
+        runChildWorker: async (wp) => {
+          expect(wp.workspaceRoot).toBeDefined();
+          expect(path.resolve(wp.workspaceRoot!)).not.toBe(path.resolve(repoDir));
+          fs.writeFileSync(path.join(wp.workspaceRoot!, "app.ts"), "export const answer = 42;\n", "utf8");
+          fs.writeFileSync(path.join(wp.workspaceRoot!, "helper.ts"), "export const ok = true;\n", "utf8");
+          return {
+            text: "Edited inside isolated worktree.",
+            model: "anthropic/claude-sonnet-4-6",
+            inputTokens: 80,
+            outputTokens: 20,
+            toolCallsCount: 2,
+          };
+        },
+        callTool: async () => ({ output: "", isError: false }),
+      }
+    );
+    expect(wtRun.status).toBe("completed");
+    const wtWorker = wtRun.workers[0]!;
+    expect(wtWorker.worktreeUsed).toBe(true);
+    expect(wtWorker.worktreeFiles).toContain("app.ts");
+    expect(wtWorker.worktreeFiles).toContain("helper.ts");
+    expect(wtWorker.worktreePatch).toContain("export const answer = 42;");
+    // Main repo MUST remain untouched until user clicks Apply Diff!
+    expect(fs.readFileSync(path.join(repoDir, "app.ts"), "utf8")).toContain("41");
+    expect(fs.existsSync(path.join(repoDir, "helper.ts"))).toBe(false);
+
+    const app = createHonoApp({
+      configStore,
+      secrets,
+      oauthManager,
+      database: db,
+      vault,
+      modelResolver,
+      agentRegistry: registry,
+      projectManager,
+      workflowEngine,
+      toolCatalog,
+      hitlGate: hitl,
+    });
+
+    const applyRes = await app.request(
+      `/api/workflows/runs/${wtRun.id}/workers/${wtWorker.id}/apply-patch`,
+      { method: "POST" }
+    );
+    expect(applyRes.status).toBe(200);
+    expect(fs.readFileSync(path.join(repoDir, "app.ts"), "utf8")).toContain("42");
+    expect(fs.readFileSync(path.join(repoDir, "helper.ts"), "utf8")).toContain("ok = true");
+
+    // 4. OpenClaw Lobster Durable Approval Gate + Zero-Token Phase Memoization Resume
+    let phase1Runs = 0;
+    let phase2Runs = 0;
+    const pausedEvents: string[] = [];
+    const gatedScript = `
+      const analysis = await phase("Fase 1 Analisis", async () => {
+        return await agent({ role: "Analyst", goal: "Compute plan" });
+      });
+      const gate = await approve({
+        id: "deploy-gate",
+        title: "Confirmar despliegue",
+        summary: "Basado en: " + analysis,
+        preview: "diff preview...",
+        risk: "high"
+      });
+      const finalRes = await phase("Fase 2 Ejecucion", async () => {
+        return await agent({ role: "Executor", goal: "Run with note: " + (gate.note || "") });
+      });
+      return analysis + " => " + finalRes;
+    `;
+    const gatedCtx = {
+      sessionId: session.id,
+      projectId: project.id,
+      workspaceRoot: repoDir,
+      defaultModel: "anthropic/claude-sonnet-4-6",
+      emit: (ev: { type: string }) => {
+        if (ev.type === "workflow.paused") pausedEvents.push(ev.type);
+      },
+      runChildWorker: async ({ role, goal }: { role: string; goal: string }) => {
+        if (role === "Analyst") {
+          phase1Runs += 1;
+          return { text: "PLAN_READY", model: "anthropic/claude-sonnet-4-6", inputTokens: 50, outputTokens: 20, toolCallsCount: 0 };
+        }
+        phase2Runs += 1;
+        return { text: `EXECUTED(${goal})`, model: "anthropic/claude-sonnet-4-6", inputTokens: 40, outputTokens: 15, toolCallsCount: 0 };
+      },
+      callTool: async () => ({ output: "", isError: false }),
+    };
+
+    const pausedRun = await workflowEngine.executeWorkflow(
+      { name: "Gated Lobster Flow", script: gatedScript },
+      gatedCtx
+    );
+    expect(pausedRun.status).toBe("paused_approval");
+    expect(pausedRun.pendingApproval?.id).toBe("deploy-gate");
+    expect(pausedRun.pendingApproval?.resumeToken).toBeTruthy();
+    expect(pausedEvents).toHaveLength(1);
+    expect(phase1Runs).toBe(1);
+    expect(phase2Runs).toBe(0);
+
+    // Resume with approval -> Phase 1 MUST NOT re-execute (zero extra LLM calls)!
+    const resumedRun = await workflowEngine.resumeWorkflow(
+      pausedRun.id,
+      {
+        resumeToken: pausedRun.pendingApproval!.resumeToken,
+        decision: "approve",
+        note: "Adelante!",
+      },
+      gatedCtx
+    );
+    expect(resumedRun.status).toBe("completed");
+    expect(phase1Runs).toBe(1); // Cached! Zero re-execution!
+    expect(phase2Runs).toBe(1);
+    expect(resumedRun.finalOutput).toContain("PLAN_READY => EXECUTED(Run with note: Adelante!)");
+
+    // 5. Async Background Mode + Live Steering (Hermes-style) + workflow_status / workflow_steer tools
+    let capturedSecondWorkerInstructions = "";
+    const bgCtx: ToolExecutionContext = {
+      sessionId: session.id,
+      projectId: project.id,
+      runId: "run-bg",
+      workspaceRoot: repoDir,
+      defaultModel: "anthropic/claude-sonnet-4-6",
+      permissionMode: "auto",
+      desktopMode: "off",
+      planMode: false,
+      workflowsEnabled: true,
+      readFiles: new Map(),
+      emit: () => {},
+      depth: 0,
+      runChildAgent: async () => "ok",
+      runChildWorker: async ({ role, instructions }) => {
+        if (role === "First") {
+          await new Promise((r) => setTimeout(r, 80));
+          return { text: "first-done", model: "anthropic/claude-sonnet-4-6", inputTokens: 20, outputTokens: 10, toolCallsCount: 0 };
+        }
+        capturedSecondWorkerInstructions = instructions ?? "";
+        return { text: "second-done", model: "anthropic/claude-sonnet-4-6", inputTokens: 20, outputTokens: 10, toolCallsCount: 0 };
+      },
+    };
+
+    const bgLaunch = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("workflow_run")!,
+      {
+        name: "Background Steerable Flow",
+        background: true,
+        script: `
+          await phase("P1", () => agent({ role: "First", goal: "Step 1" }));
+          await phase("P2", () => agent({ role: "Second", goal: "Step 2" }));
+          return "BG_COMPLETE";
+        `,
+      },
+      bgCtx
+    );
+    expect(bgLaunch.isError).toBe(false);
+    const bgMeta = JSON.parse(bgLaunch.output) as { workflowRunId: string; background: boolean; status: string };
+    expect(bgMeta.background).toBe(true);
+    expect(bgMeta.status).toBe("running");
+
+    // Inject live steering note while P1 is running
+    const steerRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("workflow_steer")!,
+      { runId: bgMeta.workflowRunId, action: "steer", instruction: "Enfócate en seguridad OAuth" },
+      bgCtx
+    );
+    expect(steerRes.isError).toBe(false);
+
+    // Wait briefly for background workflow to complete
+    for (let i = 0; i < 40; i++) {
+      const check = db.getWorkflowRun(bgMeta.workflowRunId);
+      if (check?.status === "completed") break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    const statusRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("workflow_status")!,
+      { runId: bgMeta.workflowRunId },
+      bgCtx
+    );
+    expect(statusRes.isError).toBe(false);
+    expect(statusRes.output).toContain("BG_COMPLETE");
+    expect(capturedSecondWorkerInstructions).toContain("Enfócate en seguridad OAuth");
+
+    // 6. Scheduled Workflow Template inside CronScheduler
+    const cronScheduler = new CronScheduler(db, vault, () => {}, {
+      customExecutor: async (job) => {
+        if (job.workflowTemplateId) {
+          const run = await workflowEngine.executeWorkflow(
+            {
+              templateId: job.workflowTemplateId,
+              inputs: { topic: job.prompt },
+            },
+            {
+              sessionId: session.id,
+              projectId: job.projectId ?? null,
+              workspaceRoot: repoDir,
+              defaultModel: "anthropic/claude-sonnet-4-6",
+              emit: () => {},
+              runChildWorker: async () => ({
+                text: "cron-worker",
+                model: "anthropic/claude-sonnet-4-6",
+                inputTokens: 10,
+                outputTokens: 10,
+                toolCallsCount: 0,
+              }),
+              callTool: async () => ({ output: "", isError: false }),
+            }
+          );
+          return { output: run.finalOutput ?? "", sessionId: session.id };
+        }
+        return { output: "plain", sessionId: null };
+      },
+    });
+    const scheduledJob = cronScheduler.createJob({
+      name: "Scheduled Claude Workflow",
+      prompt: "seguridad-nocturna",
+      scheduleType: "cron",
+      cronExpr: "0 3 * * *",
+      workflowTemplateId: "claude-smoke",
+      projectId: project.id,
+    });
+    expect(scheduledJob.workflowTemplateId).toBe("claude-smoke");
+    expect(scheduledJob.projectId).toBe(project.id);
+    const cronRun = await cronScheduler.runJobNow(scheduledJob.id, false);
+    expect(cronRun.status).toBe("ok");
+    expect(cronRun.output).toBe("claude-ok:seguridad-nocturna");
   });
 });
 

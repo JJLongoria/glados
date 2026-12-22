@@ -14,6 +14,7 @@ import {
   ShieldAlert,
   Trash2,
   Volume2,
+  Workflow,
   XCircle,
 } from "lucide-react";
 import type {
@@ -22,7 +23,9 @@ import type {
   CronRun,
   CronScheduleType,
   GladosConfig,
+  ProjectDefinition,
   PublicProviderStatus,
+  WorkflowTemplate,
 } from "@glados/shared";
 import { api } from "../api.js";
 
@@ -147,6 +150,10 @@ export function CronView({ config, providers, agents }: CronViewProps) {
   const [speakResult, setSpeakResult] = useState(false);
   const [openHud, setOpenHud] = useState(false);
   const [appendToDaily, setAppendToDaily] = useState(false);
+  const [workflowTemplateId, setWorkflowTemplateId] = useState("");
+  const [projectId, setProjectId] = useState("");
+  const [workflowTemplates, setWorkflowTemplates] = useState<WorkflowTemplate[]>([]);
+  const [projects, setProjects] = useState<ProjectDefinition[]>([]);
 
   const [busy, setBusy] = useState(false);
   const [runningId, setRunningId] = useState<string | null>(null);
@@ -180,6 +187,8 @@ export function CronView({ config, providers, agents }: CronViewProps) {
     setSpeakResult(job.speakResult);
     setOpenHud(job.openHud);
     setAppendToDaily(job.appendToDaily);
+    setWorkflowTemplateId(job.workflowTemplateId ?? "");
+    setProjectId(job.projectId ?? "");
   }, []);
 
   const loadCronData = useCallback(
@@ -209,6 +218,14 @@ export function CronView({ config, providers, agents }: CronViewProps) {
 
   useEffect(() => {
     void loadCronData();
+    void api
+      .listWorkflowTemplates()
+      .then((res) => setWorkflowTemplates(res.templates))
+      .catch(() => {});
+    void api
+      .listProjects()
+      .then((res) => setProjects(res.projects))
+      .catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -233,6 +250,8 @@ export function CronView({ config, providers, agents }: CronViewProps) {
       setSpeakResult(preset.speakResult);
       setOpenHud(preset.openHud);
       setAppendToDaily(preset.appendToDaily);
+      setWorkflowTemplateId("");
+      setProjectId("");
     } else {
       setName("Nueva rutina");
       setPrompt("");
@@ -248,6 +267,8 @@ export function CronView({ config, providers, agents }: CronViewProps) {
       setSpeakResult(false);
       setOpenHud(false);
       setAppendToDaily(false);
+      setWorkflowTemplateId("");
+      setProjectId("");
     }
   };
 
@@ -273,6 +294,8 @@ export function CronView({ config, providers, agents }: CronViewProps) {
         speakResult,
         openHud,
         appendToDaily,
+        workflowTemplateId: workflowTemplateId.trim() || null,
+        projectId: projectId.trim() || null,
       };
 
       const res =
@@ -328,6 +351,8 @@ export function CronView({ config, providers, agents }: CronViewProps) {
           speakResult,
           openHud,
           appendToDaily,
+          workflowTemplateId: workflowTemplateId.trim() || null,
+          projectId: projectId.trim() || null,
         });
       }
       const res = await api.runCronJobNow(job.id);
@@ -697,6 +722,45 @@ export function CronView({ config, providers, agents }: CronViewProps) {
                   placeholder="/daily-briefing Resume mis prioridades de hoy..."
                   className="w-full px-3 py-2.5 rounded-xl bg-[#090b10] border border-[#252e40] focus:border-[#ff8c1a] text-xs text-slate-100 focus:outline-none"
                 />
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 p-3.5 rounded-xl bg-[#0b111b] border border-[#1e2d44]">
+                <div>
+                  <label className="block text-xs font-medium text-cyan-200 mb-1 flex items-center gap-1.5">
+                    <Workflow className="w-3.5 h-3.5 text-[#00c8ff]" />
+                    Plantilla de Workflow (opcional · OpenClaw style)
+                  </label>
+                  <select
+                    value={workflowTemplateId}
+                    onChange={(e) => setWorkflowTemplateId(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg bg-[#090b10] border border-[#252e40] focus:border-[#00c8ff] text-xs text-white focus:outline-none"
+                  >
+                    <option value="">Ejecución estándar (prompt a agente)</option>
+                    {workflowTemplates.map((tpl) => (
+                      <option key={`${tpl.scope}:${tpl.id}`} value={tpl.id}>
+                        {tpl.name} ({tpl.id})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-300 mb-1">
+                    Proyecto objetivo (opcional)
+                  </label>
+                  <select
+                    value={projectId}
+                    onChange={(e) => setProjectId(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg bg-[#090b10] border border-[#252e40] focus:border-[#00c8ff] text-xs text-white focus:outline-none"
+                  >
+                    <option value="">Workspace global</option>
+                    {projects.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">

@@ -41,6 +41,7 @@ import {
   Terminal,
   Trash2,
   Webhook,
+  Workflow,
   X,
 } from "lucide-react";
 import type {
@@ -58,6 +59,8 @@ import type {
   ProjectType,
   PublicProviderStatus,
   ServerWsMessage,
+  WorkflowRun,
+  WorkflowTemplate,
 } from "@glados/shared";
 import { api } from "../api.js";
 import { ChatView } from "./ChatView.js";
@@ -65,6 +68,7 @@ import { RichMarkdown } from "../components/RichMarkdown.js";
 import { CodeFileEditor } from "../components/CodeFileEditor.js";
 import { GitDiffViewer } from "../components/GitDiffViewer.js";
 import { CodeGraphCanvas } from "../components/CodeGraphCanvas.js";
+import { WorkflowsPanel } from "../components/WorkflowsPanel.js";
 
 interface ProjectsViewProps {
   config: GladosConfig;
@@ -162,7 +166,7 @@ export function ProjectsView({
   // Active Project Workspace Explorer state (VSCode-style Activity Bar + single drawer)
   const [explorerOpen, setExplorerOpen] = useState(true);
   const [explorerTab, setExplorerTab] = useState<
-    "threads" | "files" | "instructions" | "git" | "graph" | "standards"
+    "threads" | "files" | "instructions" | "git" | "graph" | "workflows" | "standards"
   >("files");
   const [projectSessions, setProjectSessions] = useState<ChatSession[]>([]);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
@@ -253,6 +257,13 @@ export function ProjectsView({
   const [diagnostics, setDiagnostics] = useState<CodeDiagnostic[] | null>(null);
   const [diagnosticsRunner, setDiagnosticsRunner] = useState<string>("");
   const [diagnosticsLoading, setDiagnosticsLoading] = useState(false);
+
+  // Phase 21: Project Workflows state
+  const [projectWorkflowRuns, setProjectWorkflowRuns] = useState<WorkflowRun[]>([]);
+  const [selectedProjectWorkflowId, setSelectedProjectWorkflowId] = useState<string | null>(null);
+  const [projectWorkflowTemplates, setProjectWorkflowTemplates] = useState<WorkflowTemplate[]>([]);
+  const [workflowsDrawerOpen, setWorkflowsDrawerOpen] = useState(false);
+  const [loadingProjectWorkflows, setLoadingProjectWorkflows] = useState(false);
 
   // Inject file mentions / prompts into the embedded project ChatView
   const [injectTextReq, setInjectTextReq] = useState<{ text: string; nonce: number } | null>(null);
@@ -378,6 +389,25 @@ export function ProjectsView({
     [codeGraphView]
   );
 
+  const loadProjectWorkflows = useCallback(async (projectId: string) => {
+    setLoadingProjectWorkflows(true);
+    try {
+      const [runsRes, tplRes] = await Promise.all([
+        api.listWorkflowRuns({ projectId, limit: 30 }),
+        api.listWorkflowTemplates(projectId),
+      ]);
+      setProjectWorkflowRuns(runsRes.runs);
+      setProjectWorkflowTemplates(tplRes.templates);
+      setSelectedProjectWorkflowId((prev) =>
+        prev && runsRes.runs.some((r) => r.id === prev) ? prev : (runsRes.runs[0]?.id ?? null)
+      );
+    } catch {
+      // ignore
+    } finally {
+      setLoadingProjectWorkflows(false);
+    }
+  }, []);
+
   const handleRunDiagnostics = async () => {
     if (!activeProject || diagnosticsLoading) return;
     setDiagnosticsLoading(true);
@@ -480,11 +510,77 @@ export function ProjectsView({
     setCodeGraph(null);
     setCodeGraphOpen(false);
     setDiagnostics(null);
+    setWorkflowsDrawerOpen(false);
+    setProjectWorkflowRuns([]);
+    setSelectedProjectWorkflowId(null);
     void loadDir(activeProject.id, "");
     void loadInstructions(activeProject.id);
     void loadGit(activeProject.id);
     void loadStandards(activeProject.id);
-  }, [activeProject?.id, loadDir, loadInstructions, loadGit, loadStandards]);
+    void loadProjectWorkflows(activeProject.id);
+  }, [activeProject?.id, loadDir, loadInstructions, loadGit, loadStandards, loadProjectWorkflows]);
+
+  // Keep project workflows live via WS
+  useEffect(() => {
+    if (!activeProject) return;
+    return subscribeWs((msg) => {
+      if (msg.type === "workflow.started") {
+        if (msg.run.projectId === activeProject.id) {
+          setProjectWorkflowRuns((prev) => [msg.run, ...prev.filter((r) => r.id !== msg.run.id)]);
+          setSelectedProjectWorkflowId(msg.run.id);
+        }
+      } else if (msg.type === "workflow.stage") {
+        setProjectWorkflowRuns((prev) =>
+          prev.map((r) => {
+            if (r.id !== msg.runId) return r;
+            const idx = r.stages.findIndex((s) => s.id === msg.stage.id);
+            const nextStages =
+              idx >= 0 ? r.stages.map((s, i) => (i === idx ? msg.stage : s)) : [...r.stages, msg.stage];
+            return { ...r, stages: nextStages };
+          })
+        );
+      } else if (msg.type === "workflow.worker_update") {
+        setProjectWorkflowRuns((prev) =>
+          prev.map((r) => {
+            if (r.id !== msg.runId) return r;
+            const idx = r.workers.findIndex((w) => w.id === msg.worker.id);
+            const nextWorkers =
+              idx >= 0 ? r.workers.map((w, i) => (i === idx ? msg.worker : w)) : [...r.workers, msg.worker];
+            return {
+              ...r,
+              workers: nextWorkers,
+              totalInputTokens: nextWorkers.reduce((s, w) => s + (w.inputTokens ?? 0), 0),
+              totalOutputTokens: nextWorkers.reduce((s, w) => s + (w.outputTokens ?? 0), 0),
+              totalCostUsd: nextWorkers.reduce((s, w) => s + (w.estimatedCostUsd ?? 0), 0),
+            };
+          })
+        );
+      } else if (msg.type === "workflow.paused") {
+        if (msg.run.projectId === activeProject.id) {
+          setProjectWorkflowRuns((prev) => [msg.run, ...prev.filter((r) => r.id !== msg.run.id)]);
+          setSelectedProjectWorkflowId(msg.run.id);
+        }
+      } else if (msg.type === "workflow.steered") {
+        setProjectWorkflowRuns((prev) =>
+          prev.map((r) =>
+            r.id === msg.runId
+              ? {
+                  ...r,
+                  steeringNotes: [
+                    ...(r.steeringNotes ?? []).filter((n) => n.id !== msg.note.id),
+                    msg.note,
+                  ],
+                }
+              : r
+          )
+        );
+      } else if (msg.type === "workflow.completed") {
+        if (msg.run.projectId === activeProject.id) {
+          setProjectWorkflowRuns((prev) => [msg.run, ...prev.filter((r) => r.id !== msg.run.id)]);
+        }
+      }
+    });
+  }, [activeProject?.id, subscribeWs]);
 
   // Interactive drag-resize handler for the right-hand File Editor / Git Diff drawer
   useEffect(() => {
@@ -706,6 +802,7 @@ export function ProjectsView({
     setLoadingFile(true);
     setActiveDiff(null);
     setCodeGraphOpen(false);
+    setWorkflowsDrawerOpen(false);
     setFileSaveMsg(null);
     try {
       const res = await api.readProjectFile(activeProject.id, relPath);
@@ -751,6 +848,7 @@ export function ProjectsView({
     setLoadingDiff(true);
     setPreviewFile(null);
     setCodeGraphOpen(false);
+    setWorkflowsDrawerOpen(false);
     setFileSaveMsg(null);
     try {
       const res = await api.getProjectGitDiff(activeProject.id, relPath, staged);
@@ -1861,6 +1959,12 @@ export function ProjectsView({
                   badgeCount: codeGraph?.overview.fileCount ?? 0,
                 },
                 {
+                  id: "workflows",
+                  label: "Workflows / UltraCode (Subagentes paralelos)",
+                  icon: Workflow,
+                  badgeCount: projectWorkflowRuns.length,
+                },
+                {
                   id: "standards",
                   label: "Estándares agénticos, Permisos y Hooks",
                   icon: ShieldCheck,
@@ -1888,10 +1992,17 @@ export function ProjectsView({
                       } else if (item.id === "graph") {
                         setPreviewFile(null);
                         setActiveDiff(null);
+                        setWorkflowsDrawerOpen(false);
                         setCodeGraphOpen(true);
                         if (!codeGraph) {
                           void loadCodeGraph(activeProject.id);
                         }
+                      } else if (item.id === "workflows") {
+                        setPreviewFile(null);
+                        setActiveDiff(null);
+                        setCodeGraphOpen(false);
+                        setWorkflowsDrawerOpen(true);
+                        void loadProjectWorkflows(activeProject.id);
                       }
                     }
                   }}
@@ -1934,7 +2045,9 @@ export function ProjectsView({
                           ? "Control de código (Git)"
                           : explorerTab === "graph"
                             ? "Grafo de Código"
-                            : "Estándares agénticos"}
+                            : explorerTab === "workflows"
+                              ? "Workflows · UltraCode"
+                              : "Estándares agénticos"}
                 </span>
                 <div className="flex items-center gap-0.5 shrink-0">
                   {explorerTab === "files" && (
@@ -2827,6 +2940,133 @@ export function ProjectsView({
                 </div>
               )}
 
+              {/* Tab 3.75: Project Workflows & Reusable Templates (Phase 21) */}
+              {explorerTab === "workflows" && (
+                <div className="flex-1 overflow-y-auto p-3 space-y-4 text-xs">
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPreviewFile(null);
+                        setActiveDiff(null);
+                        setCodeGraphOpen(false);
+                        setWorkflowsDrawerOpen(true);
+                      }}
+                      className="flex-1 py-1.5 px-2.5 rounded-lg bg-[#162336] hover:bg-[#1e304a] border border-cyan-700/50 text-cyan-100 text-[11px] font-medium flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Workflow className="w-3.5 h-3.5 text-[#00c8ff]" />
+                      {workflowsDrawerOpen ? "Panel abierto" : "Abrir Panel Workflows"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={loadingProjectWorkflows}
+                      onClick={() => void loadProjectWorkflows(activeProject.id)}
+                      title="Refrescar ejecuciones y plantillas"
+                      className="p-1.5 rounded-lg bg-[#151c29] hover:bg-[#1e283b] border border-[#252e40] text-slate-300 hover:text-white cursor-pointer disabled:opacity-40"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${loadingProjectWorkflows ? "animate-spin" : ""}`}
+                      />
+                    </button>
+                  </div>
+
+                  {/* Project Runs List */}
+                  <div className="space-y-1.5">
+                    <div className="text-[10px] uppercase tracking-wider text-slate-500">
+                      Ejecuciones del proyecto ({projectWorkflowRuns.length})
+                    </div>
+                    {projectWorkflowRuns.length === 0 ? (
+                      <div className="p-3 rounded-xl bg-[#0e131e] border border-dashed border-[#243047] text-[11px] text-slate-400">
+                        Sin ejecuciones aún. Activa <strong>Workflows</strong> en el chat o lanza una plantilla abajo.
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {projectWorkflowRuns.slice(0, 12).map((run) => (
+                          <button
+                            key={run.id}
+                            type="button"
+                            onClick={() => {
+                              setSelectedProjectWorkflowId(run.id);
+                              setPreviewFile(null);
+                              setActiveDiff(null);
+                              setCodeGraphOpen(false);
+                              setWorkflowsDrawerOpen(true);
+                            }}
+                            className={`w-full p-2 rounded-lg border text-left space-y-0.5 cursor-pointer transition ${
+                              selectedProjectWorkflowId === run.id && workflowsDrawerOpen
+                                ? "bg-[#17243a] border-[#00c8ff]/60"
+                                : "bg-[#11151e] hover:bg-[#171f2e] border-[#1f283a]"
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-1.5">
+                              <span className="font-medium text-slate-100 truncate">
+                                {run.name}
+                              </span>
+                              <span
+                                className={`text-[9px] px-1.5 py-0.5 rounded font-mono shrink-0 ${
+                                  run.status === "running"
+                                    ? "bg-cyan-950/70 text-cyan-200"
+                                    : run.status === "completed"
+                                      ? "bg-emerald-950/60 text-emerald-300"
+                                      : run.status === "failed"
+                                        ? "bg-red-950/60 text-red-300"
+                                        : "bg-amber-950/60 text-amber-300"
+                                }`}
+                              >
+                                {run.status}
+                              </span>
+                            </div>
+                            <div className="text-[10px] font-mono text-slate-500 flex items-center justify-between">
+                              <span>
+                                {run.stages.length} etapas · {run.workers.length} workers
+                              </span>
+                              <span className="text-emerald-300/80">
+                                ${run.totalCostUsd.toFixed(4)}
+                              </span>
+                            </div>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Quick Template Launcher */}
+                  <div className="space-y-1.5 pt-2 border-t border-[#1e2638]">
+                    <div className="text-[10px] uppercase tracking-wider text-amber-300/90">
+                      Plantillas disponibles ({projectWorkflowTemplates.length})
+                    </div>
+                    <div className="space-y-1.5">
+                      {projectWorkflowTemplates.map((tpl) => (
+                        <div
+                          key={`${tpl.scope}:${tpl.id}`}
+                          className="p-2 rounded-lg bg-[#11151e] border border-[#1f283a] space-y-1"
+                        >
+                          <div className="flex items-center justify-between gap-1.5">
+                            <span className="font-medium text-slate-200 truncate">{tpl.name}</span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                injectIntoChat(
+                                  `/workflow Usa la plantilla "${tpl.id}" (${tpl.name}) con workflow_run sobre este proyecto.`
+                                )
+                              }
+                              className="px-2 py-0.5 rounded bg-[#00c8ff]/20 hover:bg-[#00c8ff]/30 border border-[#00c8ff]/50 text-[10px] text-cyan-200 shrink-0 cursor-pointer"
+                            >
+                              Lanzar
+                            </button>
+                          </div>
+                          {tpl.description && (
+                            <div className="text-[10px] text-slate-400 line-clamp-2">
+                              {tpl.description}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
+
               {/* Tab 4: Open Agentic Standards (.glados, .claude, .agents, .gemini, .cursor, .mcp.json, Permissions & Hooks) */}
               {explorerTab === "standards" && (
                 <div className="flex-1 overflow-y-auto p-3 space-y-4 text-xs">
@@ -3273,13 +3513,14 @@ export function ProjectsView({
                   setPreviewFile(null);
                   setActiveDiff(null);
                   setCodeGraphOpen(false);
+                  setWorkflowsDrawerOpen(false);
                 }
               }}
             />
           </div>
 
-          {/* Right Resizable Inspector Drawer: CodeMirror 6 File Editor, Git Diff Viewer OR Code Graph */}
-          {(previewFile || loadingFile || activeDiff || loadingDiff || codeGraphOpen) && (
+          {/* Right Resizable Inspector Drawer: CodeMirror 6 File Editor, Git Diff Viewer, Code Graph OR Workflows */}
+          {(previewFile || loadingFile || activeDiff || loadingDiff || codeGraphOpen || workflowsDrawerOpen) && (
             <>
               <div
                 onMouseDown={(e) => {
@@ -3306,6 +3547,21 @@ export function ProjectsView({
                     <Loader2 className="w-4 h-4 animate-spin mr-2 text-[#00c8ff]" />
                     {loadingDiff ? "Calculando Git Diff…" : "Abriendo archivo…"}
                   </div>
+                ) : workflowsDrawerOpen ? (
+                  <WorkflowsPanel
+                    runs={projectWorkflowRuns}
+                    selectedRunId={selectedProjectWorkflowId}
+                    onSelectRun={(id) => setSelectedProjectWorkflowId(id)}
+                    onRefreshRuns={() => loadProjectWorkflows(activeProject.id)}
+                    onClose={() => setWorkflowsDrawerOpen(false)}
+                    projectId={activeProject.id}
+                    onLaunchTemplate={(tpl) =>
+                      injectIntoChat(
+                        `/workflow Usa la plantilla "${tpl.id}" (${tpl.name}) con workflow_run sobre este proyecto.`
+                      )
+                    }
+                    embedded={true}
+                  />
                 ) : codeGraphOpen && codeGraph ? (
                   <CodeGraphCanvas
                     graph={codeGraph}

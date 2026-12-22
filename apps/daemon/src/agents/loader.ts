@@ -82,6 +82,11 @@ export const ALL_GLADOS_TOOLS = [
   "desktop_scroll",
   "spawn_subagent",
   "delegate_to_agent",
+  "workflow_run",
+  "workflow_status",
+  "workflow_steer",
+  "workflow_list_templates",
+  "workflow_save_template",
 ] as const;
 
 const SYSTEM_COMPACTOR_INSTRUCTIONS = [

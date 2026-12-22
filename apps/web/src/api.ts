@@ -69,6 +69,9 @@ import type {
   VaultSemanticStatus,
   WebSearchProvider,
   WindowsIntegrationStatus,
+  WorkflowRun,
+  WorkflowSteeringNote,
+  WorkflowTemplate,
 } from "@glados/shared";
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -402,6 +405,91 @@ export const api = {
         body: JSON.stringify({ enabled, reason }),
       }
     ),
+
+  setSessionWorkflowsMode: (sessionId: string, enabled: boolean) =>
+    requestJson<{ session: ChatSession; workflowsEnabled: boolean }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/workflows-mode`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ enabled }),
+      }
+    ),
+
+  listWorkflowRuns: (params?: { sessionId?: string; projectId?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.sessionId) qs.set("sessionId", params.sessionId);
+    if (params?.projectId) qs.set("projectId", params.projectId);
+    if (params?.limit) qs.set("limit", String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<{ runs: WorkflowRun[] }>(`/api/workflows/runs${suffix}`);
+  },
+
+  getWorkflowRun: (runId: string) =>
+    requestJson<{ run: WorkflowRun }>(`/api/workflows/runs/${encodeURIComponent(runId)}`),
+
+  cancelWorkflowRun: (runId: string) =>
+    requestJson<{ ok: boolean; cancelled: boolean; run: WorkflowRun | null }>(
+      `/api/workflows/runs/${encodeURIComponent(runId)}/cancel`,
+      { method: "POST" }
+    ),
+
+  steerWorkflowRun: (runId: string, text: string) =>
+    requestJson<{ note: WorkflowSteeringNote; run: WorkflowRun }>(
+      `/api/workflows/runs/${encodeURIComponent(runId)}/steer`,
+      {
+        method: "POST",
+        body: JSON.stringify({ text }),
+      }
+    ),
+
+  resumeWorkflowRun: (
+    runId: string,
+    payload: { resumeToken: string; decision: "approve" | "reject"; note?: string }
+  ) =>
+    requestJson<{ run: WorkflowRun }>(
+      `/api/workflows/runs/${encodeURIComponent(runId)}/resume`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  applyWorkflowWorkerPatch: (runId: string, workerId: string) =>
+    requestJson<{ applied: Array<{ path: string; action: string }>; run: WorkflowRun }>(
+      `/api/workflows/runs/${encodeURIComponent(runId)}/workers/${encodeURIComponent(workerId)}/apply-patch`,
+      { method: "POST" }
+    ),
+
+  listWorkflowTemplates: (projectId?: string) =>
+    requestJson<{ templates: WorkflowTemplate[] }>(
+      projectId
+        ? `/api/workflows/templates?projectId=${encodeURIComponent(projectId)}`
+        : "/api/workflows/templates"
+    ),
+
+  saveWorkflowTemplate: (payload: {
+    id?: string;
+    name: string;
+    description?: string;
+    script: string;
+    maxConcurrency?: number;
+    maxBudgetUsd?: number;
+    scope?: "global" | "project";
+    projectId?: string | null;
+  }) =>
+    requestJson<{ template: WorkflowTemplate }>("/api/workflows/templates", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  deleteWorkflowTemplate: (id: string, scope: "global" | "project", projectId?: string) => {
+    const qs = new URLSearchParams({ scope });
+    if (projectId) qs.set("projectId", projectId);
+    return requestJson<{ ok: boolean }>(
+      `/api/workflows/templates/${encodeURIComponent(id)}?${qs.toString()}`,
+      { method: "DELETE" }
+    );
+  },
 
   getSessionPlan: (sessionId: string) =>
     requestJson<{
@@ -1036,6 +1124,8 @@ export const api = {
     speakResult?: boolean;
     openHud?: boolean;
     appendToDaily?: boolean;
+    workflowTemplateId?: string | null;
+    projectId?: string | null;
   }) =>
     requestJson<{ job: CronJob }>("/api/cron/jobs", {
       method: "POST",
@@ -1058,6 +1148,8 @@ export const api = {
       speakResult: boolean;
       openHud: boolean;
       appendToDaily: boolean;
+      workflowTemplateId: string | null;
+      projectId: string | null;
     }>
   ) =>
     requestJson<{ job: CronJob }>(`/api/cron/jobs/${encodeURIComponent(id)}`, {

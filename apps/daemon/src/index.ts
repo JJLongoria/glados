@@ -34,6 +34,7 @@ import { WindowsIntegrationService } from "./system/windows-integration.js";
 import { JanitorService } from "./system/janitor.js";
 import { ProjectStandardsService } from "./standards/manager.js";
 import { CodeGraphService } from "./code/graph.js";
+import { WorkflowEngine } from "./workflows/engine.js";
 import { createHonoApp } from "./server/app.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -90,6 +91,7 @@ export function startGladosDaemon(options?: {
   const privacyShield = new PrivacyShield(configStore);
   const standardsService = new ProjectStandardsService(paths.homeDir);
   const codeGraphService = new CodeGraphService(database);
+  const workflowEngine = new WorkflowEngine(paths.homeDir, database, modelCatalog);
   const janitor = new JanitorService(paths, configStore, database, projectManager);
   janitor.startAutoSchedule();
   const reactEngine = new ReactEngine(
@@ -114,6 +116,7 @@ export function startGladosDaemon(options?: {
   toolCatalog.setSessionCompactor(sessionCompactor);
   toolCatalog.setStandardsService(standardsService);
   toolCatalog.setCodeGraphService(codeGraphService);
+  toolCatalog.setWorkflowEngine(workflowEngine);
 
   // Locate compiled web SPA (works in both src/ and dist/ execution)
   const webDistCandidates = [
@@ -168,6 +171,8 @@ export function startGladosDaemon(options?: {
 
   const cronScheduler = new CronScheduler(database, vault, broadcast, {
     reactEngine,
+    workflowEngine,
+    projectManager,
     overlayManager,
     channelManager,
   });
@@ -206,6 +211,8 @@ export function startGladosDaemon(options?: {
     janitor,
     standardsService,
     codeGraphService,
+    workflowEngine,
+    reactEngine,
     toolCatalog,
     hitlGate,
     stt,
@@ -299,6 +306,7 @@ export function startGladosDaemon(options?: {
             permissionMode: msg.permissionMode,
             desktopMode: msg.desktopMode,
             planMode: msg.planMode,
+            workflowsEnabled: msg.workflowsEnabled,
             reasoningEffort: msg.reasoningEffort,
             emit: broadcast,
             signal: controller.signal,

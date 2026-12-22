@@ -4,6 +4,8 @@ import type { VaultService } from "../memory/vault.js";
 import type { ReactEngine } from "../engine/react-loop.js";
 import type { OverlayManager } from "../overlay/manager.js";
 import type { ChannelManager } from "../channels/manager.js";
+import type { WorkflowEngine } from "../workflows/engine.js";
+import type { ProjectManager } from "../projects/manager.js";
 
 interface ParsedCron {
   minutes: Set<number>;
@@ -180,6 +182,8 @@ export interface CreateCronJobInput {
   speakResult?: boolean;
   openHud?: boolean;
   appendToDaily?: boolean;
+  workflowTemplateId?: string | null;
+  projectId?: string | null;
 }
 
 export type CronJobExecutor = (job: CronJob) => Promise<{
@@ -203,6 +207,8 @@ export class CronScheduler {
     private readonly broadcast: (event: ServerWsMessage) => void,
     options?: {
       reactEngine?: ReactEngine;
+      workflowEngine?: WorkflowEngine;
+      projectManager?: ProjectManager;
       customExecutor?: CronJobExecutor;
       overlayManager?: OverlayManager;
       channelManager?: ChannelManager;
@@ -214,12 +220,54 @@ export class CronScheduler {
       this.executor = options.customExecutor;
     } else if (options?.reactEngine) {
       const engine = options.reactEngine;
+      const wfEngine = options.workflowEngine;
+      const projMgr = options.projectManager;
       this.executor = async (job) => {
         const session = this.database.createSession({
           title: `[Rutina] ${job.name}`,
           agentName: job.agentName || "glados",
           modelOverride: job.modelOverride ?? undefined,
+          projectId: job.projectId ?? null,
         });
+
+        // Phase 21.5: Direct Workflow Template Execution from Scheduled Cron Routines (OpenClaw style)
+        if (job.workflowTemplateId && wfEngine) {
+          const project = job.projectId ? projMgr?.get(job.projectId) : undefined;
+          const wfCtx = engine.createWorkflowExecutionContext({
+            sessionId: session.id,
+            projectId: job.projectId ?? null,
+            workspaceRoot: project?.rootPath,
+            modelOverride: job.modelOverride ?? undefined,
+            permissionMode: job.allowMutations ? "auto" : "deny",
+            planMode: !job.allowMutations,
+            emit: this.broadcast,
+          });
+          const run = await wfEngine.executeWorkflow(
+            {
+              templateId: job.workflowTemplateId,
+              name: `[Rutina] ${job.name}`,
+              inputs: {
+                prompt: job.prompt,
+                topic: job.prompt,
+                focus: job.prompt,
+                target: job.prompt,
+              },
+            },
+            wfCtx
+          );
+          if (run.status === "failed") {
+            throw new Error(run.error || "El workflow programado falló.");
+          }
+          const text =
+            run.status === "paused_approval"
+              ? `Workflow "${run.name}" pausado esperando tu aprobación: ${run.pendingApproval?.title ?? ""}`
+              : run.finalOutput || `Workflow "${run.name}" completado.`;
+          return {
+            output: text,
+            sessionId: session.id,
+          };
+        }
+
         const msg = await engine.runChatTurn({
           sessionId: session.id,
           userContent: job.prompt,
@@ -342,6 +390,8 @@ export class CronScheduler {
       speakResult: Boolean(input.speakResult),
       openHud: Boolean(input.openHud),
       appendToDaily: Boolean(input.appendToDaily),
+      workflowTemplateId: input.workflowTemplateId?.trim() || null,
+      projectId: input.projectId?.trim() || null,
       nextRunAt,
     });
   }
@@ -385,6 +435,14 @@ export class CronScheduler {
       openHud: patch.openHud !== undefined ? patch.openHud : existing.openHud,
       appendToDaily:
         patch.appendToDaily !== undefined ? patch.appendToDaily : existing.appendToDaily,
+      workflowTemplateId:
+        patch.workflowTemplateId !== undefined
+          ? patch.workflowTemplateId?.trim() || null
+          : existing.workflowTemplateId ?? null,
+      projectId:
+        patch.projectId !== undefined
+          ? patch.projectId?.trim() || null
+          : existing.projectId ?? null,
       nextRunAt,
     });
     return updated!;

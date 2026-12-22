@@ -43,6 +43,7 @@ import type { ProjectManager } from "../projects/manager.js";
 import type { CheckpointManager } from "./checkpoints.js";
 import type { PrivacyShield } from "./privacy-shield.js";
 import type { ProjectStandardsService } from "../standards/manager.js";
+import type { WorkflowExecutionContext } from "../workflows/engine.js";
 
 const MAX_MAIN_TURNS = 14;
 const MAX_CHILD_TURNS = 8;
@@ -57,6 +58,7 @@ export interface RunChatParams {
   permissionMode?: PermissionMode;
   desktopMode?: DesktopMode;
   planMode?: boolean;
+  workflowsEnabled?: boolean;
   reasoningEffort?: ReasoningEffort;
   emit: (event: ServerWsMessage) => void;
   signal?: AbortSignal;
@@ -121,6 +123,7 @@ function buildSystemPrompt(params: {
   sessionArtifacts?: Artifact[];
   activePlan?: SessionPlan | null;
   planMode?: boolean;
+  workflowsEnabled?: boolean;
   workspaceRoot: string;
   vaultRoot: string;
   permissionMode: PermissionMode;
@@ -231,6 +234,26 @@ function buildSystemPrompt(params: {
       "",
       "### Instrucciones y reglas del workspace (cascada de estándares)",
       params.standardsInstructionsBlock
+    );
+  }
+
+  if (params.workflowsEnabled && !params.isChild) {
+    dynamicParts.push(
+      "",
+      "## MODO WORKFLOWS / ULTRACODE PRO ACTIVO (Orquestación Paralela de Subagentes)",
+      "- Tienes disponibles `workflow_run`, `workflow_status`, `workflow_steer`, `workflow_list_templates` y `workflow_save_template` para orquestar flotas de subagentes aislados en paralelo (hasta 16 concurrentes) con presupuesto FinOps y pausas durables.",
+      "- Úsalo cuando una tarea se beneficie de dividir el trabajo en múltiples frentes paralelos (auditorías multi-ángulo, refactorización/análisis sobre muchos archivos, investigación multi-fuente, pipelines por fases).",
+      "- Primitivas disponibles dentro de `script` en `workflow_run`:",
+      "  - `await phase(nombre, async () => { ... })` (o `stage(...)`) — fase durable con caché automático (si el workflow se pausa y reanuda, las fases completadas no se re-ejecutan).",
+      "  - `await parallel(items, async (item, i) => { ... }, { concurrency: 4, onError: 'continue' })` — fan-out paralelo hasta 16 workers; con `onError: 'continue'` un fallo aislado no tumba el lote.",
+      "  - `await pipeline([step1, step2, ...], initialInput)` — encadena pasos secuenciales pasando la salida de cada uno al siguiente.",
+      "  - `await agent({ role, goal, agentName?, model?, tools?, instructions?, schema?, worktree?, retries?, maxSteps? })` (o `spawnAgent(...)`):",
+      "    - `schema`: JSON Schema para exigir salida JSON estructurada validada con reintento automático (devuelve el objeto/array parseado).",
+      "    - `worktree: true`: ejecuta al worker en un `git worktree` aislado para editar código en paralelo sin pisarse, capturando su `git diff` limpio.",
+      "  - `await approve({ id?, title, summary?, preview?, risk? })` — Approval Gate durable (estilo Lobster): pausa antes de acciones críticas y permite al usuario aprobar y reanudar sin re-ejecutar fases previas.",
+      "  - `await callTool(toolName, args)` y `aggregate(resultados, { header })`.",
+      "- Para workflows largos que no deban bloquear el chat, pasa `background: true` en `workflow_run` y usa `workflow_status` / `workflow_steer` para supervisarlos o redirigirlos en vivo.",
+      "- Devuelve al usuario una síntesis clara del resultado agregado (o del punto de aprobación si quedó pausado)."
     );
   }
 
@@ -491,6 +514,51 @@ export class ReactEngine {
       });
 
       return assistantMessage;
+    }
+
+    // Phase 21: Handle /workflow [goal] slash command right away
+    let effectiveWorkflowsEnabled =
+      params.workflowsEnabled ?? Boolean(session.workflowsEnabled);
+    const wfSlashMatch = effectiveUserText.match(/^\/workflow(?:s)?(?:\s+([\s\S]*))?$/i);
+    if (wfSlashMatch) {
+      effectiveWorkflowsEnabled = true;
+      this.database.updateSession(params.sessionId, { workflowsEnabled: true });
+      params.emit({
+        type: "chat.workflows_mode",
+        sessionId: params.sessionId,
+        enabled: true,
+      });
+      const wfGoal = wfSlashMatch[1]?.trim();
+      if (!wfGoal) {
+        this.database.appendMessage({
+          sessionId: params.sessionId,
+          role: "user",
+          content: "/workflow",
+        });
+        const assistantMessage = this.database.appendMessage({
+          sessionId: params.sessionId,
+          role: "assistant",
+          content:
+            "⚡ **Modo Workflows / UltraCode activado.** Ahora puedo compilar y ejecutar orquestaciones paralelas de subagentes con `workflow_run` (o lanzar tus plantillas en `.glados/workflows/`). Dime qué quieres abordar en paralelo.",
+          agentName: "glados",
+          model: session.modelOverride?.trim() || config.defaultModel,
+        });
+        params.emit({
+          type: "chat.done",
+          sessionId: params.sessionId,
+          runId: crypto.randomUUID(),
+          message: assistantMessage,
+        });
+        return assistantMessage;
+      }
+      effectiveUserText = wfGoal;
+    } else if (
+      params.workflowsEnabled !== undefined &&
+      params.workflowsEnabled !== Boolean(session.workflowsEnabled)
+    ) {
+      this.database.updateSession(params.sessionId, {
+        workflowsEnabled: params.workflowsEnabled,
+      });
     }
 
     // Phase 18: Handle /plan [topic] slash command right away
@@ -774,6 +842,7 @@ export class ReactEngine {
         permissionMode,
         desktopMode,
         planMode: effectivePlanMode,
+        workflowsEnabled: effectiveWorkflowsEnabled,
         reasoningEffort: requestedEffort,
         emit: params.emit,
         signal: params.signal,
@@ -817,6 +886,7 @@ export class ReactEngine {
           permissionMode,
           desktopMode,
           planMode: effectivePlanMode,
+          workflowsEnabled: effectiveWorkflowsEnabled,
           reasoningEffort: requestedEffort,
           emit: params.emit,
           signal: params.signal,
@@ -905,6 +975,145 @@ export class ReactEngine {
   }
 
   /**
+   * Builds a standalone `WorkflowExecutionContext` for resuming paused workflows via REST
+   * or running scheduled Workflow templates from CronScheduler outside an active chat turn.
+   */
+  createWorkflowExecutionContext(params: {
+    sessionId: string;
+    projectId?: string | null;
+    workspaceRoot?: string;
+    modelOverride?: string | null;
+    permissionMode?: PermissionMode;
+    planMode?: boolean;
+    emit: (event: ServerWsMessage) => void;
+    signal?: AbortSignal;
+  }): WorkflowExecutionContext {
+    const config = this.configStore.get();
+    const activeProject = params.projectId
+      ? this.projectManager?.get(params.projectId)
+      : undefined;
+    const workspaceRoot =
+      params.workspaceRoot ?? activeProject?.rootPath ?? config.workspacePath;
+    const defaultModel =
+      params.modelOverride?.trim() ||
+      activeProject?.defaultModel?.trim() ||
+      config.defaultModel;
+    const permissionMode: PermissionMode = params.permissionMode ?? config.permissionMode;
+    const runId = crypto.randomUUID();
+    const readFiles = new Map();
+
+    const makeExecCtx = (): ToolExecutionContext => ({
+      sessionId: params.sessionId,
+      runId,
+      workspaceRoot,
+      permissionMode,
+      desktopMode: "off",
+      planMode: Boolean(params.planMode),
+      workflowsEnabled: true,
+      projectId: params.projectId ?? null,
+      defaultModel,
+      readFiles,
+      emit: params.emit,
+      signal: params.signal,
+      depth: 0,
+      runChildAgent: async (childParams) => {
+        const res = await this.runIsolatedTask({
+          name: childParams.agentName,
+          instructions:
+            childParams.instructions ??
+            "You are a focused Aperture Science subagent. Accomplish the task concisely.",
+          userPrompt: childParams.goal,
+          tools: childParams.tools ?? [],
+          modelOverride: childParams.modelOverride ?? defaultModel,
+          temperature: childParams.temperature,
+          signal: params.signal,
+        });
+        return res.text;
+      },
+    });
+
+    return {
+      sessionId: params.sessionId,
+      projectId: params.projectId ?? null,
+      workspaceRoot,
+      defaultModel,
+      emit: params.emit,
+      signal: params.signal,
+      runChildWorker: async (workerParams) => {
+        const named =
+          workerParams.agentName && workerParams.agentName !== "subagent"
+            ? this.agentRegistry.get(workerParams.agentName)
+            : undefined;
+        const workerModel =
+          workerParams.model?.trim() ||
+          named?.model?.trim() ||
+          config.fastModel?.trim() ||
+          defaultModel;
+        const workerTools = workerParams.tools ?? named?.tools ?? [];
+        const workerToolCalls: ToolCallRecord[] = [];
+        const workerSubagents: SubagentActivity[] = [];
+        const workerAgent: AgentDefinition = {
+          name: named?.name ?? workerParams.agentName ?? "subagent",
+          displayName: workerParams.role,
+          description: workerParams.goal,
+          model: workerModel,
+          temperature: workerParams.temperature ?? named?.temperature ?? 0.2,
+          reasoningEffort: named?.reasoningEffort,
+          tools: workerTools,
+          instructions:
+            workerParams.instructions ??
+            named?.instructions ??
+            `Eres un subagente especialista con rol "${workerParams.role}". Completa el objetivo asignado con precisión y devuelve un informe claro y verificado.`,
+          isSystem: false,
+          kind: "custom",
+        };
+        const workerRes = await this.executeLoop({
+          sessionId: params.sessionId,
+          runId,
+          agent: workerAgent,
+          activeProject,
+          workspaceRoot: workerParams.workspaceRoot ?? workspaceRoot,
+          modelId: workerModel,
+          messages: [{ role: "user", content: workerParams.goal }],
+          permissionMode,
+          desktopMode: "off",
+          planMode: Boolean(params.planMode),
+          workflowsEnabled: false,
+          reasoningEffort: workerAgent.reasoningEffort,
+          emit: params.emit,
+          signal: workerParams.signal,
+          depth: 1,
+          maxTurns: workerParams.maxSteps ?? MAX_CHILD_TURNS,
+          subagentId: `wf-${workerParams.role.slice(0, 12)}`,
+          toolCallsLog: workerToolCalls,
+          subagentsLog: workerSubagents,
+        });
+        return {
+          text: workerRes.text || "(Worker completado sin texto)",
+          model: workerModel,
+          inputTokens: workerRes.usage.inputTokens,
+          outputTokens: workerRes.usage.outputTokens,
+          toolCallsCount: workerToolCalls.length,
+        };
+      },
+      callTool: async (toolName, toolArgs) => {
+        if (toolName === "workflow_run") {
+          return { output: "Recursive workflow_run is not permitted.", isError: true };
+        }
+        const execCtx = makeExecCtx();
+        const def = this.toolCatalog.get(toolName);
+        if (!def) {
+          if (toolName.startsWith("mcp__")) {
+            return this.toolCatalog.invokeMcpToolWithGuards(toolName, toolArgs, execCtx);
+          }
+          return { output: `Unknown tool: ${toolName}`, isError: true };
+        }
+        return this.toolCatalog.invokeWithGuards(def, toolArgs, execCtx);
+      },
+    };
+  }
+
+  /**
    * Executes an isolated background ReAct task (e.g. Memory Consolidation) without creating
    * user-facing chat sessions or streaming to browser clients.
    */
@@ -970,6 +1179,7 @@ export class ReactEngine {
     permissionMode: PermissionMode;
     desktopMode: DesktopMode;
     planMode?: boolean;
+    workflowsEnabled?: boolean;
     reasoningEffort?: ReasoningEffort;
     emit: (event: ServerWsMessage) => void;
     signal?: AbortSignal;
@@ -1055,6 +1265,7 @@ export class ReactEngine {
       sessionArtifacts,
       activePlan,
       planMode: currentPlanMode,
+      workflowsEnabled: Boolean(params.workflowsEnabled),
       workspaceRoot: effectiveWorkspaceRoot,
       vaultRoot: this.vault.getRoot(),
       permissionMode: params.permissionMode,
@@ -1065,6 +1276,9 @@ export class ReactEngine {
     const allowedTools = this.toolCatalog
       .getAllowed(params.agent.tools)
       .filter((def) => {
+        if (def.descriptor.category === "workflows") {
+          return !isChild && Boolean(params.workflowsEnabled);
+        }
         if (def.descriptor.category !== "desktop") return true;
         if (params.desktopMode === "off") return false;
         if (params.desktopMode === "observe") return def.descriptor.readOnly;
@@ -1350,6 +1564,9 @@ export class ReactEngine {
         permissionMode: params.permissionMode,
         desktopMode: params.desktopMode,
         planMode: currentPlanMode,
+        workflowsEnabled: Boolean(params.workflowsEnabled),
+        projectId: params.activeProject?.id ?? null,
+        defaultModel: params.modelId,
         setPlanMode: (enabled: boolean, reason?: string) => {
           currentPlanMode = enabled;
           this.database.updateSession(params.sessionId, { planMode: enabled });
@@ -1383,6 +1600,70 @@ export class ReactEngine {
         depth: params.depth,
         subagentId: params.subagentId,
         runChildAgent,
+        runChildWorker: async (workerParams) => {
+          const named =
+            workerParams.agentName && workerParams.agentName !== "subagent"
+              ? this.agentRegistry.get(workerParams.agentName)
+              : undefined;
+          const workerModel =
+            workerParams.model?.trim() ||
+            named?.model?.trim() ||
+            config.fastModel?.trim() ||
+            params.modelId ||
+            config.defaultModel;
+          const workerTools = workerParams.tools ?? named?.tools ?? [];
+          const workerToolCalls: ToolCallRecord[] = [];
+          const workerSubagents: SubagentActivity[] = [];
+          const workerAgent: AgentDefinition = {
+            name: named?.name ?? workerParams.agentName ?? "subagent",
+            displayName: workerParams.role,
+            description: workerParams.goal,
+            model: workerModel,
+            temperature: workerParams.temperature ?? named?.temperature ?? 0.2,
+            reasoningEffort: named?.reasoningEffort,
+            tools: workerTools,
+            instructions:
+              workerParams.instructions ??
+              named?.instructions ??
+              `Eres un subagente especialista con rol "${workerParams.role}". Completa el objetivo asignado con precisión y devuelve un informe claro y verificado.`,
+            isSystem: false,
+            kind: "custom",
+          };
+
+          const workerRes = await this.executeLoop({
+            sessionId: params.sessionId,
+            runId: params.runId,
+            agent: workerAgent,
+            activeProject: params.activeProject,
+            workspaceRoot: workerParams.workspaceRoot ?? effectiveWorkspaceRoot,
+            turnAnchorMessageId: params.turnAnchorMessageId,
+            modelId: workerModel,
+            messages: [{ role: "user", content: workerParams.goal }],
+            permissionMode: params.permissionMode,
+            desktopMode: params.desktopMode,
+            planMode: currentPlanMode,
+            workflowsEnabled: false,
+            reasoningEffort: workerAgent.reasoningEffort,
+            emit: params.emit,
+            signal: workerParams.signal,
+            depth: params.depth + 1,
+            maxTurns: workerParams.maxSteps ?? MAX_CHILD_TURNS,
+            subagentId: `wf-${workerParams.role.slice(0, 12)}`,
+            toolCallsLog: workerToolCalls,
+            subagentsLog: workerSubagents,
+          });
+
+          totalInputTokens += workerRes.usage.inputTokens;
+          totalOutputTokens += workerRes.usage.outputTokens;
+
+          return {
+            text: workerRes.text || "(Worker completado sin texto)",
+            model: workerModel,
+            inputTokens: workerRes.usage.inputTokens,
+            outputTokens: workerRes.usage.outputTokens,
+            toolCallsCount: workerToolCalls.length,
+          };
+        },
       };
 
       // Execute consecutive pure read-only non-desktop calls in parallel, while preserving

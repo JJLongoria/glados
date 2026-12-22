@@ -36,6 +36,7 @@ import {
   Undo2,
   Volume2,
   VolumeX,
+  Workflow,
   Wrench,
   X,
 } from "lucide-react";
@@ -67,12 +68,15 @@ import type {
   SkillSummary,
   SubagentActivity,
   ToolCallRecord,
+  WorkflowRun,
+  WorkflowTemplate,
 } from "@glados/shared";
 import { api } from "../api.js";
 import { useVoice } from "../hooks/useVoice.js";
 import { ArtifactCanvas } from "../components/ArtifactCanvas.js";
 import { PlanCanvas } from "../components/PlanCanvas.js";
 import { RichMarkdown } from "../components/RichMarkdown.js";
+import { WorkflowsPanel } from "../components/WorkflowsPanel.js";
 
 interface PendingHitl {
   requestId: string;
@@ -151,13 +155,36 @@ function ToolCallCard({
   item,
   onOpenArtifact,
   onOpenPlan,
+  onOpenWorkflow,
 }: {
   item: ToolCallRecord;
   onOpenArtifact?: (artifactId: string) => void;
   onOpenPlan?: () => void;
+  onOpenWorkflow?: (runId?: string) => void;
 }) {
   const [open, setOpen] = useState(false);
   const done = item.result !== undefined;
+
+  const workflowMeta = useMemo(() => {
+    if (!done || item.isError || item.toolName !== "workflow_run") {
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(item.result ?? "{}") as {
+        workflowRunId?: string;
+        name?: string;
+        status?: string;
+        background?: boolean;
+        stagesCount?: number;
+        workersCount?: number;
+        totalCostUsd?: number;
+      };
+      if (parsed.workflowRunId) return parsed;
+    } catch {
+      // ignore non-JSON output
+    }
+    return null;
+  }, [done, item.isError, item.result, item.toolName]);
 
   const planMeta = useMemo(() => {
     if (
@@ -202,6 +229,49 @@ function ToolCallCard({
     }
     return null;
   }, [done, item.isError, item.result, item.toolName]);
+
+  if (workflowMeta?.workflowRunId && onOpenWorkflow) {
+    const isPaused = workflowMeta.status === "paused_approval";
+    const isBg = Boolean(workflowMeta.background);
+    return (
+      <div
+        className={`rounded-xl border px-3.5 py-2.5 text-xs flex items-center justify-between gap-3 ${
+          isPaused
+            ? "border-[#ff8c1a] bg-[#1a130c]"
+            : "border-cyan-500/60 bg-[#0d1622]"
+        }`}
+      >
+        <div className="flex items-center gap-2.5 min-w-0">
+          <Workflow
+            className={`w-4 h-4 shrink-0 ${isPaused ? "text-[#ff8c1a] animate-pulse" : "text-[#00c8ff]"}`}
+          />
+          <div className="min-w-0">
+            <div className="font-semibold text-cyan-100 truncate">
+              {workflowMeta.name || "Workflow"}
+            </div>
+            <div className="text-[10px] text-slate-400 font-mono">
+              {isPaused
+                ? "Pausado esperando aprobación (Approval Gate)"
+                : isBg
+                  ? "Ejecutándose en segundo plano · Sigue chateando sin esperar"
+                  : `${workflowMeta.stagesCount ?? 0} fases · ${workflowMeta.workersCount ?? 0} workers · $${(workflowMeta.totalCostUsd ?? 0).toFixed(4)}`}
+            </div>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => onOpenWorkflow(workflowMeta.workflowRunId)}
+          className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold shrink-0 cursor-pointer ${
+            isPaused
+              ? "bg-[#ff8c1a] hover:bg-[#ff9c38] text-[#0b0d11]"
+              : "bg-[#00c8ff] hover:bg-cyan-300 text-[#0b0d11]"
+          }`}
+        >
+          {isPaused ? "Revisar y Aprobar" : "Ver Workflow"}
+        </button>
+      </div>
+    );
+  }
 
   if (planMeta?.planId && onOpenPlan) {
     return (
@@ -376,6 +446,12 @@ export function ChatView({
   const [planVersions, setPlanVersions] = useState<PlanVersion[]>([]);
   const [planPanelOpen, setPlanPanelOpen] = useState(false);
   const [checklistBarExpanded, setChecklistBarExpanded] = useState(false);
+
+  // Dynamic Workflows / UltraCode (Phase 21) — independent of Effort & Plan Mode
+  const [workflowsEnabled, setWorkflowsEnabled] = useState(false);
+  const [workflowRuns, setWorkflowRuns] = useState<WorkflowRun[]>([]);
+  const [workflowPanelOpen, setWorkflowPanelOpen] = useState(false);
+  const [selectedWorkflowRunId, setSelectedWorkflowRunId] = useState<string | null>(null);
   const [canvasWidthPx, setCanvasWidthPx] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem("glados.canvasWidthPx"));
@@ -583,6 +659,12 @@ export function ChatView({
         hint: "[objetivo opcional]",
       },
       {
+        name: "workflow",
+        kind: "builtin",
+        desc: "Activa el modo Workflows / UltraCode para orquestar subagentes en paralelo",
+        hint: "[objetivo opcional]",
+      },
+      {
         name: "compact",
         kind: "builtin",
         desc: "Compacta el historial antiguo guardando transcripción íntegra en disco",
@@ -689,6 +771,17 @@ export function ChatView({
       setRewindNotice(null);
       setPendingUndo(null);
       setPlanMode(Boolean(res.session.planMode));
+      setWorkflowsEnabled(Boolean(res.session.workflowsEnabled));
+      void api
+        .listWorkflowRuns({ sessionId: activeSessionId, limit: 25 })
+        .then((wRes) => {
+          setWorkflowRuns(wRes.runs);
+          setSelectedWorkflowRunId(wRes.runs[0]?.id ?? null);
+        })
+        .catch(() => {
+          setWorkflowRuns([]);
+          setSelectedWorkflowRunId(null);
+        });
       void api
         .getSessionPlan(activeSessionId)
         .then((pRes) => {
@@ -739,8 +832,8 @@ export function ChatView({
   }, [activeSessionId, config.defaultModel, projectScope?.id]);
 
   useEffect(() => {
-    onCanvasOpenChange?.(canvasOpen || planPanelOpen);
-  }, [canvasOpen, planPanelOpen, onCanvasOpenChange]);
+    onCanvasOpenChange?.(canvasOpen || planPanelOpen || workflowPanelOpen);
+  }, [canvasOpen, planPanelOpen, workflowPanelOpen, onCanvasOpenChange]);
 
   useEffect(() => {
     if (!activeSessionId) return;
@@ -882,7 +975,109 @@ export function ChatView({
           });
           setSelectedArtifactId(msg.artifact.id);
           setPlanPanelOpen(false);
+          setWorkflowPanelOpen(false);
           setCanvasOpen(true);
+        }
+        return;
+      }
+
+      if (msg.type === "chat.workflows_mode") {
+        if (msg.sessionId === activeSessionId) {
+          setWorkflowsEnabled(msg.enabled);
+        }
+        setSessions((prev) =>
+          prev.map((s) => (s.id === msg.sessionId ? { ...s, workflowsEnabled: msg.enabled } : s))
+        );
+        return;
+      }
+
+      if (msg.type === "workflow.started") {
+        if (msg.sessionId === activeSessionId) {
+          setWorkflowRuns((prev) => [msg.run, ...prev.filter((r) => r.id !== msg.run.id)]);
+          setSelectedWorkflowRunId(msg.run.id);
+          setCanvasOpen(false);
+          setPlanPanelOpen(false);
+          setWorkflowPanelOpen(true);
+        }
+        return;
+      }
+
+      if (msg.type === "workflow.stage") {
+        if (msg.sessionId === activeSessionId) {
+          setWorkflowRuns((prev) =>
+            prev.map((r) => {
+              if (r.id !== msg.runId) return r;
+              const idx = r.stages.findIndex((s) => s.id === msg.stage.id);
+              const nextStages =
+                idx >= 0
+                  ? r.stages.map((s, i) => (i === idx ? msg.stage : s))
+                  : [...r.stages, msg.stage];
+              return { ...r, stages: nextStages };
+            })
+          );
+        }
+        return;
+      }
+
+      if (msg.type === "workflow.worker_update") {
+        if (msg.sessionId === activeSessionId) {
+          setWorkflowRuns((prev) =>
+            prev.map((r) => {
+              if (r.id !== msg.runId) return r;
+              const idx = r.workers.findIndex((w) => w.id === msg.worker.id);
+              const nextWorkers =
+                idx >= 0
+                  ? r.workers.map((w, i) => (i === idx ? msg.worker : w))
+                  : [...r.workers, msg.worker];
+              const totalInputTokens = nextWorkers.reduce((s, w) => s + (w.inputTokens ?? 0), 0);
+              const totalOutputTokens = nextWorkers.reduce((s, w) => s + (w.outputTokens ?? 0), 0);
+              const totalCostUsd = nextWorkers.reduce((s, w) => s + (w.estimatedCostUsd ?? 0), 0);
+              return {
+                ...r,
+                workers: nextWorkers,
+                totalInputTokens,
+                totalOutputTokens,
+                totalCostUsd,
+              };
+            })
+          );
+        }
+        return;
+      }
+
+      if (msg.type === "workflow.paused") {
+        if (msg.sessionId === activeSessionId) {
+          setWorkflowRuns((prev) => [msg.run, ...prev.filter((r) => r.id !== msg.run.id)]);
+          setSelectedWorkflowRunId(msg.run.id);
+          setCanvasOpen(false);
+          setPlanPanelOpen(false);
+          setWorkflowPanelOpen(true);
+        }
+        return;
+      }
+
+      if (msg.type === "workflow.steered") {
+        if (msg.sessionId === activeSessionId) {
+          setWorkflowRuns((prev) =>
+            prev.map((r) =>
+              r.id === msg.runId
+                ? {
+                    ...r,
+                    steeringNotes: [
+                      ...(r.steeringNotes ?? []).filter((n) => n.id !== msg.note.id),
+                      msg.note,
+                    ],
+                  }
+                : r
+            )
+          );
+        }
+        return;
+      }
+
+      if (msg.type === "workflow.completed") {
+        if (msg.sessionId === activeSessionId) {
+          setWorkflowRuns((prev) => [msg.run, ...prev.filter((r) => r.id !== msg.run.id)]);
         }
         return;
       }
@@ -902,6 +1097,7 @@ export function ChatView({
           setActivePlan(msg.plan);
           if (msg.action === "created" || msg.action === "updated") {
             setCanvasOpen(false);
+            setWorkflowPanelOpen(false);
             setPlanPanelOpen(true);
             void api
               .getPlanWithVersions(msg.plan.id)
@@ -1339,7 +1535,11 @@ export function ChatView({
     }
   };
 
-  const dispatchMessage = (rawText: string, overridePlanMode?: boolean) => {
+  const dispatchMessage = (
+    rawText: string,
+    overridePlanMode?: boolean,
+    overrideWorkflowsEnabled?: boolean
+  ) => {
     const trimmed = rawText.trim();
     if ((!trimmed && attachments.length === 0) || !activeSessionId || isStreaming || !wsConnected) {
       return;
@@ -1369,6 +1569,8 @@ export function ChatView({
     setPendingUndo(null);
 
     const effectivePlanMode = overridePlanMode !== undefined ? overridePlanMode : planMode;
+    const effectiveWorkflowsEnabled =
+      overrideWorkflowsEnabled !== undefined ? overrideWorkflowsEnabled : workflowsEnabled;
 
     sendWs({
       type: "chat.send",
@@ -1380,6 +1582,7 @@ export function ChatView({
       permissionMode,
       desktopMode,
       planMode: effectivePlanMode,
+      workflowsEnabled: effectiveWorkflowsEnabled,
       reasoningEffort: reasoningEffort || undefined,
     });
   };
@@ -1409,6 +1612,38 @@ export function ChatView({
     } catch {
       setPlanMode(!next);
     }
+  };
+
+  const handleToggleWorkflowsMode = async () => {
+    if (!activeSessionId) return;
+    const next = !workflowsEnabled;
+    setWorkflowsEnabled(next);
+    try {
+      await api.setSessionWorkflowsMode(activeSessionId, next);
+    } catch {
+      setWorkflowsEnabled(!next);
+    }
+  };
+
+  const refreshSessionWorkflowRuns = async () => {
+    if (!activeSessionId) return;
+    const res = await api.listWorkflowRuns({ sessionId: activeSessionId, limit: 25 });
+    setWorkflowRuns(res.runs);
+    if (!selectedWorkflowRunId && res.runs[0]) {
+      setSelectedWorkflowRunId(res.runs[0].id);
+    }
+  };
+
+  const handleLaunchWorkflowTemplate = (tpl: WorkflowTemplate) => {
+    setWorkflowsEnabled(true);
+    if (activeSessionId) {
+      void api.setSessionWorkflowsMode(activeSessionId, true).catch(() => {});
+    }
+    dispatchMessage(
+      `Ejecuta la plantilla de workflow "${tpl.id}" (${tpl.name}) usando workflow_run con templateId="${tpl.id}" y devuélveme la síntesis final.`,
+      undefined,
+      true
+    );
   };
 
   const handleApproveAndExecutePlan = async () => {
@@ -1712,6 +1947,51 @@ export function ChatView({
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
+            {/* Phase 21: Dynamic Workflows / UltraCode Independent Toggle & Live Panel Trigger */}
+            <button
+              type="button"
+              onClick={() => void handleToggleWorkflowsMode()}
+              className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 cursor-pointer transition ${
+                workflowsEnabled
+                  ? "bg-cyan-950/60 border-[#00c8ff] text-cyan-100 shadow-[0_0_12px_rgba(0,200,255,0.25)]"
+                  : "bg-[#151a25] border-[#252e40] hover:border-[#00c8ff]/60 text-slate-300 hover:text-white"
+              }`}
+              title={
+                workflowsEnabled
+                  ? "Modo Workflows / UltraCode ACTIVO (independiente del nivel de esfuerzo): pulsa para desactivar"
+                  : "Activar Workflows / UltraCode para orquestar subagentes paralelos (independiente del nivel de esfuerzo)"
+              }
+            >
+              <Workflow className={`w-3.5 h-3.5 ${workflowsEnabled ? "text-[#00c8ff]" : "text-slate-400"}`} />
+              {workflowsEnabled ? "Workflows: ON" : "Workflows"}
+            </button>
+
+            {(workflowsEnabled || workflowRuns.length > 0) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setCanvasOpen(false);
+                  setPlanPanelOpen(false);
+                  setWorkflowPanelOpen((v) => !v);
+                }}
+                className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 cursor-pointer transition ${
+                  workflowPanelOpen
+                    ? "bg-[#00c8ff]/20 border-[#00c8ff] text-cyan-100"
+                    : "bg-[#151a25] border-cyan-800/60 hover:border-[#00c8ff] text-cyan-200"
+                }`}
+                title="Abrir o cerrar el panel de Workflows y plantillas en vivo"
+              >
+                {workflowRuns.some((r) => r.status === "paused_approval") ? (
+                  <ShieldAlert className="w-3.5 h-3.5 animate-pulse text-[#ff8c1a]" />
+                ) : workflowRuns.some((r) => r.status === "running") ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#00c8ff]" />
+                ) : (
+                  <Workflow className="w-3.5 h-3.5 text-[#00c8ff]" />
+                )}
+                Runs{workflowRuns.length > 0 ? ` (${workflowRuns.length})` : ""}
+              </button>
+            )}
+
             {/* Phase 18: Interactive Plan Mode Toggle & Plan Panel Trigger */}
             <button
               type="button"
@@ -1736,6 +2016,7 @@ export function ChatView({
                 type="button"
                 onClick={() => {
                   setCanvasOpen(false);
+                  setWorkflowPanelOpen(false);
                   setPlanPanelOpen((v) => !v);
                 }}
                 className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 cursor-pointer transition ${
@@ -1763,6 +2044,7 @@ export function ChatView({
                   setSelectedArtifactId(artifacts[0].id);
                 }
                 setPlanPanelOpen(false);
+                setWorkflowPanelOpen(false);
                 setCanvasOpen((v) => !v);
               }}
               className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 cursor-pointer transition ${
@@ -2256,11 +2538,19 @@ export function ChatView({
                                 onOpenArtifact={(artifactId) => {
                                   setSelectedArtifactId(artifactId);
                                   setPlanPanelOpen(false);
+                                  setWorkflowPanelOpen(false);
                                   setCanvasOpen(true);
                                 }}
                                 onOpenPlan={() => {
                                   setCanvasOpen(false);
+                                  setWorkflowPanelOpen(false);
                                   setPlanPanelOpen(true);
+                                }}
+                                onOpenWorkflow={(runId) => {
+                                  if (runId) setSelectedWorkflowRunId(runId);
+                                  setCanvasOpen(false);
+                                  setPlanPanelOpen(false);
+                                  setWorkflowPanelOpen(true);
                                 }}
                               />
                             );
@@ -2293,11 +2583,19 @@ export function ChatView({
                                 onOpenArtifact={(artifactId) => {
                                   setSelectedArtifactId(artifactId);
                                   setPlanPanelOpen(false);
+                                  setWorkflowPanelOpen(false);
                                   setCanvasOpen(true);
                                 }}
                                 onOpenPlan={() => {
                                   setCanvasOpen(false);
+                                  setWorkflowPanelOpen(false);
                                   setPlanPanelOpen(true);
+                                }}
+                                onOpenWorkflow={(runId) => {
+                                  if (runId) setSelectedWorkflowRunId(runId);
+                                  setCanvasOpen(false);
+                                  setPlanPanelOpen(false);
+                                  setWorkflowPanelOpen(true);
                                 }}
                               />
                             ))}
@@ -2410,11 +2708,19 @@ export function ChatView({
                             onOpenArtifact={(artifactId) => {
                               setSelectedArtifactId(artifactId);
                               setPlanPanelOpen(false);
+                              setWorkflowPanelOpen(false);
                               setCanvasOpen(true);
                             }}
                             onOpenPlan={() => {
                               setCanvasOpen(false);
+                              setWorkflowPanelOpen(false);
                               setPlanPanelOpen(true);
+                            }}
+                            onOpenWorkflow={(runId) => {
+                              if (runId) setSelectedWorkflowRunId(runId);
+                              setCanvasOpen(false);
+                              setPlanPanelOpen(false);
+                              setWorkflowPanelOpen(true);
                             }}
                           />
                         );
@@ -2959,6 +3265,38 @@ export function ChatView({
             isDragOver ? "border-[#00c8ff] bg-cyan-950/20" : "border-[#252e40]"
           }`}
         >
+          {/* Phase 21: Workflows / UltraCode Active Strip */}
+          {workflowsEnabled && (
+            <div className="max-w-4xl mx-auto px-3 py-1.5 rounded-xl bg-cyan-950/40 border border-[#00c8ff]/50 text-[11px] text-cyan-100 flex items-center justify-between gap-2">
+              <span className="flex items-center gap-2 min-w-0">
+                <Workflow className="w-3.5 h-3.5 text-[#00c8ff] shrink-0" />
+                <span className="truncate">
+                  <strong>Workflows / UltraCode activo</strong> — GLaDOS puede lanzar scripts sandboxed con subagentes en paralelo (independiente del nivel de esfuerzo).
+                </span>
+              </span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCanvasOpen(false);
+                    setPlanPanelOpen(false);
+                    setWorkflowPanelOpen(true);
+                  }}
+                  className="text-[10px] px-2 py-0.5 rounded bg-cyan-900/60 hover:bg-cyan-800/70 text-cyan-100 cursor-pointer"
+                >
+                  Panel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleToggleWorkflowsMode()}
+                  className="text-[10px] px-2 py-0.5 rounded bg-[#162030] hover:bg-[#1e2c42] text-slate-300 hover:text-white cursor-pointer"
+                >
+                  Salir
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Phase 18: Plan Mode Read-Only Banner + Live Checklist Progress Strip */}
           {(planMode || (activePlan && activePlan.steps.length > 0)) && (
             <div className="max-w-4xl mx-auto space-y-1.5">
@@ -3272,6 +3610,37 @@ export function ChatView({
           </div>
         </div>
       </div>
+
+      {/* Live Workflows / UltraCode Side Panel (Phase 21) with shared drag-resize splitter */}
+      {workflowPanelOpen && !planPanelOpen && !canvasOpen && (
+        <>
+          <div
+            onMouseDown={(e) => {
+              e.preventDefault();
+              setIsResizingCanvas(true);
+            }}
+            title="Arrastra para redimensionar el panel de Workflows"
+            className={`w-1.5 shrink-0 cursor-col-resize relative group transition-colors ${
+              isResizingCanvas
+                ? "bg-[#00c8ff]"
+                : "bg-[#252e40] hover:bg-[#00c8ff]"
+            }`}
+          >
+            <div className="absolute inset-y-0 -left-1 -right-1" />
+            <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-1 h-10 rounded-full bg-slate-400/50 group-hover:bg-white transition-colors" />
+          </div>
+          <WorkflowsPanel
+            runs={workflowRuns}
+            selectedRunId={selectedWorkflowRunId}
+            onSelectRun={(id) => setSelectedWorkflowRunId(id)}
+            onRefreshRuns={refreshSessionWorkflowRuns}
+            onClose={() => setWorkflowPanelOpen(false)}
+            projectId={activeProject?.id ?? null}
+            onLaunchTemplate={handleLaunchWorkflowTemplate}
+            widthPx={canvasWidthPx}
+          />
+        </>
+      )}
 
       {/* Interactive Plan Review Side Panel (Phase 18) with shared drag-resize splitter */}
       {planPanelOpen && activePlan && (
