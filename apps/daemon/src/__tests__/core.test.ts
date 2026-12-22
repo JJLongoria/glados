@@ -56,6 +56,7 @@ import { AgentRegistry } from "../agents/loader.js";
 import { HitlGate } from "../engine/hitl.js";
 import { UserInputGate } from "../engine/user-input.js";
 import { ToolCatalog, type ToolExecutionContext } from "../tools/catalog.js";
+import { ToolForgeService } from "../tools/forge.js";
 import { WorkflowEngine } from "../workflows/engine.js";
 import { createHonoApp } from "../server/app.js";
 
@@ -3564,7 +3565,25 @@ process.stdin.on("end", () => {
       makeCtx(true)
     );
     expect(symRes.isError).toBe(false);
+    expect(symRes.output).toContain("Showing all 1 matching symbol(s) (total: 1):");
     expect(symRes.output).toContain("src/core/user.ts");
+    expect(symRes.output).toContain("function helperCalc(x: number): number");
+
+    const methodSymRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("code_symbols")!,
+      { query: "greet", kind: "method" },
+      makeCtx(true)
+    );
+    expect(methodSymRes.isError).toBe(false);
+    expect(methodSymRes.output).toContain("greet(name: string): string");
+
+    const pagedSymRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("code_symbols")!,
+      { file: "src/core/user.ts", limit: 1, offset: 0 },
+      makeCtx(true)
+    );
+    expect(pagedSymRes.isError).toBe(false);
+    expect(pagedSymRes.output).toMatch(/Showing 1-1 of \d+ matching symbol\(s\) \(\d+ more — pass offset=1/);
 
     const impRes = await toolCatalog.invokeWithGuards(
       toolCatalog.get("code_impact")!,
@@ -4570,6 +4589,246 @@ process.stdin.on("end", () => {
     const abortedOut = await abortPromise;
     expect(abortedOut.isError).toBe(false);
     expect(JSON.parse(abortedOut.output).status).toBe("cancelled");
+  });
+
+  it("forges sandboxed tools, enforces Hermes write_approval, isolates capabilities, tests and hot-reloads on approval (Phase 25)", async () => {
+    const paths = resolveGladosPaths(tmpDir);
+    const secrets = new SecretsStore(paths.secretsFile);
+    const oauthManager = new OAuthManager(secrets);
+    const configStore = new ConfigStore(paths, secrets, oauthManager);
+    db = new GladosDatabase(paths.dbFile);
+    vault = new VaultService(configStore.get().vaultPath, db);
+    const registry = new AgentRegistry(paths.agentsDir, vault, configStore);
+    const hitl = new HitlGate();
+    const toolForge = new ToolForgeService(paths.homeDir, vault);
+    const toolCatalog = new ToolCatalog(vault, registry, hitl);
+    toolCatalog.setDatabase(db);
+    toolCatalog.setToolForge(toolForge);
+    const modelResolver = new ModelResolver(configStore, secrets, oauthManager);
+
+    const workspaceDir = path.join(tmpDir, "forge-workspace");
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    fs.writeFileSync(path.join(workspaceDir, "sample.txt"), "Aperture Science Rocks", "utf8");
+    fs.writeFileSync(path.join(workspaceDir, ".env"), "SECRET_KEY=top_secret", "utf8");
+
+    const session = db.createSession({ title: "Tool Forge E2E" });
+    const makeCtx = (overrides?: Partial<ToolExecutionContext>): ToolExecutionContext => ({
+      sessionId: session.id,
+      runId: "run-25",
+      workspaceRoot: workspaceDir,
+      permissionMode: "auto",
+      desktopMode: "off",
+      readFiles: new Map(),
+      emit: () => {},
+      depth: 0,
+      runChildAgent: async () => "ok",
+      ...overrides,
+    });
+
+    // 1. Starter approved tool `slug_hash` is seeded and executable via hot-reload guard
+    const starterApproved = toolCatalog.listApprovedForgedTools(workspaceDir);
+    expect(starterApproved.some((t) => t.fullName === "forge_slug_hash")).toBe(true);
+    const starterRes = await toolCatalog.invokeForgedToolWithGuards(
+      "forge_slug_hash",
+      { text: "Hola Aperture!" },
+      makeCtx()
+    );
+    expect(starterRes.isError).toBe(false);
+    const starterJson = JSON.parse(starterRes.output) as { slug: string; hash: string };
+    expect(starterJson.slug).toBe("hola-aperture");
+    expect(starterJson.hash).toHaveLength(12);
+
+    // 2. Agent forges a new tool via `tool_forge_create` -> ALWAYS lands in `draft` (Hermes write_approval)
+    const createRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("tool_forge_create")!,
+      {
+        name: "word_stats",
+        description: "Counts words and checks sandbox isolation",
+        parametersSchema: {
+          type: "object",
+          properties: {
+            text: { type: "string" },
+            file: { type: "string" },
+          },
+          required: ["text"],
+        },
+        code: [
+          "const words = String(args.text || '').trim().split(/\\s+/).filter(Boolean);",
+          "const hasProcess = typeof process !== 'undefined';",
+          "const hasRequire = typeof require !== 'undefined';",
+          "const fileContent = args.file ? ctx.fs.readText(args.file) : null;",
+          "return { count: words.length, hasProcess, hasRequire, fileContent };",
+        ].join("\n"),
+        capabilities: ["fs_read"],
+        readOnly: true,
+        scope: "global",
+        testCases: [
+          {
+            name: "Cuenta palabras y verifica sandbox",
+            args: { text: "hola mundo glados", file: "sample.txt" },
+            expectContains: "Aperture Science Rocks",
+          },
+          {
+            name: "Bloquea .env sensible",
+            args: { text: "test", file: ".env" },
+            expectError: true,
+          },
+          {
+            name: "Bloquea path traversal fuera del workspace",
+            args: { text: "test", file: "../../etc/passwd" },
+            expectError: true,
+          },
+        ],
+      },
+      makeCtx()
+    );
+    expect(createRes.isError).toBe(false);
+    const createdPayload = JSON.parse(createRes.output) as {
+      fullName: string;
+      status: string;
+      action: string;
+    };
+    expect(createdPayload.action).toBe("forged_tool_draft_saved");
+    expect(createdPayload.fullName).toBe("forge_word_stats");
+    expect(createdPayload.status).toBe("draft");
+
+    // 3. Attempting to invoke a DRAFT forged tool MUST be blocked!
+    const blockedDraft = await toolCatalog.invokeForgedToolWithGuards(
+      "forge_word_stats",
+      { text: "a b c" },
+      makeCtx()
+    );
+    expect(blockedDraft.isError).toBe(true);
+    expect(blockedDraft.output).toContain("draft");
+
+    // 4. Agent runs `tool_forge_test` inside the sandbox -> all 3 tests pass (including .env & traversal blocks!)
+    const testRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("tool_forge_test")!,
+      { name: "word_stats" },
+      makeCtx()
+    );
+    expect(testRes.isError).toBe(false);
+    const testJson = JSON.parse(testRes.output) as {
+      allPassed: boolean;
+      passed: number;
+      total: number;
+      results: Array<{ output?: string }>;
+    };
+    expect(testJson.allPassed).toBe(true);
+    expect(testJson.passed).toBe(3);
+    expect(testJson.total).toBe(3);
+    expect(testJson.results[0]?.output).toContain('"hasProcess": false');
+    expect(testJson.results[0]?.output).toContain('"hasRequire": false');
+
+    // 5. Agent CANNOT self-approve via `tool_forge_toggle`
+    const selfApprove = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("tool_forge_toggle")!,
+      { name: "word_stats", status: "approved" },
+      makeCtx()
+    );
+    expect(selfApprove.isError).toBe(true);
+    expect(selfApprove.output).toContain("write_approval");
+
+    // 6. Verify capability isolation: a tool without `fs_read` gets `ctx.fs === undefined`
+    const capRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("tool_forge_create")!,
+      {
+        name: "no_caps_probe",
+        description: "Checks ungranted capabilities are undefined",
+        parametersSchema: { type: "object", properties: {} },
+        code: "return { hasFs: Boolean(ctx.fs), hasHttp: Boolean(ctx.http), hasVault: Boolean(ctx.vault) };",
+        capabilities: [],
+        testCases: [
+          {
+            name: "Sin caps",
+            args: {},
+            expectContains: '"hasFs": false',
+          },
+        ],
+      },
+      makeCtx()
+    );
+    expect(capRes.isError).toBe(false);
+    const capTest = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("tool_forge_test")!,
+      { name: "no_caps_probe" },
+      makeCtx()
+    );
+    expect(JSON.parse(capTest.output).allPassed).toBe(true);
+
+    // 7. Human approves `word_stats` via REST API -> instant hot-reload & execution
+    const app = createHonoApp({
+      configStore,
+      secrets,
+      oauthManager,
+      database: db,
+      vault,
+      modelResolver,
+      agentRegistry: registry,
+      toolCatalog,
+      toolForge,
+      hitlGate: hitl,
+    });
+
+    const approveHttp = await app.request("/api/forge/tools/word_stats/status", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status: "approved" }),
+    });
+    expect(approveHttp.status).toBe(200);
+    expect(toolCatalog.listApprovedForgedTools(workspaceDir).some((t) => t.name === "word_stats")).toBe(
+      true
+    );
+
+    const execApproved = await toolCatalog.invokeForgedToolWithGuards(
+      "forge_word_stats",
+      { text: "uno dos tres cuatro" },
+      makeCtx()
+    );
+    expect(execApproved.isError).toBe(false);
+    expect(JSON.parse(execApproved.output).count).toBe(4);
+
+    // 8. Mutating forged tool automatically forces readOnly=false & requiresApproval=true, and Plan Mode blocks it
+    const mutSaveHttp = await app.request("/api/forge/tools", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "note_writer",
+        description: "Writes file inside workspace",
+        code: "ctx.fs.writeText(args.file, args.content); return 'written';",
+        capabilities: ["fs_write"],
+        readOnly: true, // must be forced to false!
+        status: "approved",
+      }),
+    });
+    expect(mutSaveHttp.status).toBe(200);
+    const mutSaved = (await mutSaveHttp.json()) as {
+      tool: { readOnly: boolean; requiresApproval: boolean };
+    };
+    expect(mutSaved.tool.readOnly).toBe(false);
+    expect(mutSaved.tool.requiresApproval).toBe(true);
+
+    const blockedInPlanMode = await toolCatalog.invokeForgedToolWithGuards(
+      "forge_note_writer",
+      { file: "out.txt", content: "hi" },
+      makeCtx({ planMode: true })
+    );
+    expect(blockedInPlanMode.isError).toBe(true);
+    expect(blockedInPlanMode.output).toContain("MODO PLAN");
+
+    // 9. GET /api/forge/tools returns tools + execution logs, DELETE removes tool cleanly
+    const listHttp = await app.request("/api/forge/tools");
+    expect(listHttp.status).toBe(200);
+    const listJson = (await listHttp.json()) as {
+      tools: Array<{ name: string }>;
+      logs: Array<{ toolName: string }>;
+    };
+    expect(listJson.tools.some((t) => t.name === "word_stats")).toBe(true);
+    expect(listJson.logs.some((l) => l.toolName === "forge_word_stats")).toBe(true);
+
+    const delHttp = await app.request("/api/forge/tools/no_caps_probe", { method: "DELETE" });
+    expect(delHttp.status).toBe(200);
+    expect(toolForge.getTool("no_caps_probe")).toBeUndefined();
   });
 });
 

@@ -8,6 +8,7 @@ import type {
   ChatMessage,
   ChatMessageBlock,
   DesktopMode,
+  ForgedToolDefinition,
   McpServerStatus,
   PermissionMode,
   ProjectDefinition,
@@ -117,6 +118,7 @@ function buildSystemPrompt(params: {
   customAgents: AgentDefinition[];
   enabledSkills: SkillSummary[];
   connectedMcpServers: McpServerStatus[];
+  approvedForgedTools?: ForgedToolDefinition[];
   preloadedSkill?: SkillDefinition;
   activeProject?: ProjectDefinition;
   projectInstructions?: { fileName: string; content: string } | null;
@@ -170,6 +172,24 @@ function buildSystemPrompt(params: {
         ...mcpLines,
         "Puedes invocar directamente sus herramientas `mcp__<servidor>__<herramienta>` igual que cualquier herramienta nativa.",
       ].join("\n")
+    );
+  }
+
+  if (!params.isChild && params.approvedForgedTools && params.approvedForgedTools.length > 0) {
+    const forgeLines = params.approvedForgedTools.map(
+      (ft) =>
+        `- \`${ft.fullName}\` (${ft.scope}${ft.capabilities.length ? `, caps: ${ft.capabilities.join(", ")}` : ""}): ${ft.description}`
+    );
+    staticParts.push(
+      [
+        "## Herramientas Forjadas Activas (Tool Forge — `forge_*`)",
+        ...forgeLines,
+        "Puedes invocarlas directamente. Si necesitas crear una nueva herramienta JS reutilizable para tareas repetitivas, usa `tool_forge_create` (quedará en estado `draft`), valida con `tool_forge_test`, y avisa al usuario para que la apruebe en el panel Tool Forge.",
+      ].join("\n")
+    );
+  } else if (!params.isChild) {
+    staticParts.push(
+      "## Tool Forge (Creación Dinámica de Herramientas)\nPuedes forjar herramientas JS reutilizables en sandbox con `tool_forge_create` (quedan en `draft` hasta aprobación humana en Tool Forge), validarlas con `tool_forge_test` y listarlas con `tool_forge_list`."
     );
   }
 
@@ -1119,6 +1139,9 @@ export class ReactEngine {
           if (toolName.startsWith("mcp__")) {
             return this.toolCatalog.invokeMcpToolWithGuards(toolName, toolArgs, execCtx);
           }
+          if (toolName.startsWith("forge_")) {
+            return this.toolCatalog.invokeForgedToolWithGuards(toolName, toolArgs, execCtx);
+          }
           return { output: `Unknown tool: ${toolName}`, isError: true };
         }
         return this.toolCatalog.invokeWithGuards(def, toolArgs, execCtx);
@@ -1219,6 +1242,11 @@ export class ReactEngine {
         ? this.mcpManager.listStatuses().filter((s) => s.status === "connected" && s.toolCount > 0)
         : [];
 
+    const approvedForgedTools =
+      !isChild || params.agent.name === "glados"
+        ? this.toolCatalog.listApprovedForgedTools(effectiveWorkspaceRoot)
+        : [];
+
     const sessionArtifacts = !isChild ? this.database.listArtifacts(params.sessionId) : [];
     const activePlan = !isChild ? (this.database.getLatestSessionPlan(params.sessionId) ?? null) : null;
     let currentPlanMode = Boolean(params.planMode);
@@ -1272,6 +1300,7 @@ export class ReactEngine {
       customAgents: mergedCustomAgents,
       enabledSkills: mergedSkills,
       connectedMcpServers,
+      approvedForgedTools,
       preloadedSkill: isChild ? undefined : params.preloadedSkill,
       activeProject: params.activeProject,
       projectInstructions,
@@ -1314,6 +1343,14 @@ export class ReactEngine {
           parameters: jsonSchema(mcpTool.inputSchema),
         });
       }
+    }
+
+    // Phase 25: Hot-reload all approved forged tools into the active ReAct toolset
+    for (const forgedTool of approvedForgedTools) {
+      aiTools[forgedTool.fullName] = tool({
+        description: `[Forge:${forgedTool.scope}] ${forgedTool.description}`,
+        parameters: jsonSchema(forgedTool.parametersSchema),
+      });
     }
 
     const messages: CoreMessage[] = [...params.messages];
@@ -1688,6 +1725,10 @@ export class ReactEngine {
       const hasOrderSensitiveTool = toolCalls.some((tc) => {
         const def = this.toolCatalog.get(tc.toolName);
         if (!def) {
+          if (tc.toolName.startsWith("forge_")) {
+            const forged = this.toolCatalog.findForgedTool(tc.toolName, effectiveWorkspaceRoot);
+            return !forged?.readOnly;
+          }
           const mcpTool = this.mcpManager?.findTool(tc.toolName);
           return !mcpTool?.readOnlyHint;
         }
@@ -1725,6 +1766,8 @@ export class ReactEngine {
           outcome = await this.toolCatalog.invokeWithGuards(def, tc.args, execCtx);
         } else if (tc.toolName.startsWith("mcp__") && this.mcpManager) {
           outcome = await this.toolCatalog.invokeMcpToolWithGuards(tc.toolName, tc.args, execCtx);
+        } else if (tc.toolName.startsWith("forge_")) {
+          outcome = await this.toolCatalog.invokeForgedToolWithGuards(tc.toolName, tc.args, execCtx);
         } else {
           outcome = { output: `Unknown tool: ${tc.toolName}`, isError: true };
         }

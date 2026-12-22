@@ -78,6 +78,7 @@ interface ProjectsViewProps {
   projects: ProjectDefinition[];
   onRefreshProjects: () => Promise<void>;
   onRefreshConfig: () => Promise<void>;
+  onOpenToolForge?: (toolName?: string) => void;
   sendWs: (payload: unknown) => void;
   subscribeWs: (handler: (msg: ServerWsMessage) => void) => () => void;
   wsConnected: boolean;
@@ -145,6 +146,7 @@ export function ProjectsView({
   projects,
   onRefreshProjects,
   onRefreshConfig,
+  onOpenToolForge,
   sendWs,
   subscribeWs,
   wsConnected,
@@ -3557,6 +3559,7 @@ export function ProjectsView({
                 );
               }}
               onRefreshConfig={onRefreshConfig}
+              onOpenToolForge={onOpenToolForge}
               sendWs={sendWs}
               subscribeWs={subscribeWs}
               wsConnected={wsConnected}

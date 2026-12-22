@@ -88,6 +88,10 @@ export const ALL_GLADOS_TOOLS = [
   "workflow_steer",
   "workflow_list_templates",
   "workflow_save_template",
+  "tool_forge_list",
+  "tool_forge_create",
+  "tool_forge_test",
+  "tool_forge_toggle",
 ] as const;
 
 const SYSTEM_COMPACTOR_INSTRUCTIONS = [

@@ -8,11 +8,14 @@ const execFileAsync = promisify(execFile);
 import {
   ArtifactTypeSchema,
   AskUserFieldTypeSchema,
+  ForgedToolCapabilitySchema,
+  ForgedToolTestCaseSchema,
   PlanStepStatusSchema,
   type AskUserField,
   type AskUserOption,
   type AskUserPage,
   type DesktopMode,
+  type ForgedToolDefinition,
   type PermissionMode,
   type ServerWsMessage,
   type ToolDescriptor,
@@ -38,6 +41,7 @@ import type {
   WorkflowChildWorkerResult,
   WorkflowEngine,
 } from "../workflows/engine.js";
+import type { ToolForgeService } from "./forge.js";
 import { editTypeScriptSymbol } from "../code/ast-edit.js";
 import { applyUnifiedPatchAtomic } from "../code/patch.js";
 import { runCodeDiagnostics } from "../code/diagnostics.js";
@@ -290,6 +294,7 @@ export class ToolCatalog {
   private codeGraphService?: CodeGraphService;
   private workflowEngine?: WorkflowEngine;
   private userInputGate?: UserInputGate;
+  private toolForge?: ToolForgeService;
 
   constructor(
     private readonly vault: VaultService,
@@ -343,6 +348,136 @@ export class ToolCatalog {
 
   setUserInputGate(gate: UserInputGate): void {
     this.userInputGate = gate;
+  }
+
+  setToolForge(service: ToolForgeService): void {
+    this.toolForge = service;
+  }
+
+  listApprovedForgedTools(workspaceRoot?: string): ForgedToolDefinition[] {
+    return this.toolForge ? this.toolForge.listApprovedTools(workspaceRoot) : [];
+  }
+
+  findForgedTool(nameOrFullName: string, workspaceRoot?: string): ForgedToolDefinition | undefined {
+    return this.toolForge?.getTool(nameOrFullName, workspaceRoot);
+  }
+
+  async invokeForgedToolWithGuards(
+    fullName: string,
+    rawArgs: unknown,
+    ctx: ToolExecutionContext
+  ): Promise<{ output: string; isError: boolean }> {
+    if (!this.toolForge) {
+      return { output: `Tool Forge not initialized: ${fullName}`, isError: true };
+    }
+    const forged = this.toolForge.getTool(fullName, ctx.workspaceRoot);
+    if (!forged) {
+      return { output: `Unknown forged tool: ${fullName}`, isError: true };
+    }
+    if (forged.status !== "approved") {
+      return {
+        output: `La herramienta forjada "${forged.fullName}" está en estado "${forged.status}" y NO puede ejecutarse hasta que el usuario la apruebe explícitamente en el panel Tool Forge.`,
+        isError: true,
+      };
+    }
+
+    const argsObj =
+      rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)
+        ? (rawArgs as Record<string, unknown>)
+        : {};
+
+    // Phase 18: Strict read-only guard while Plan Mode is active
+    if (ctx.planMode && !forged.readOnly) {
+      return {
+        output: `MODO PLAN (solo lectura) está activo: no puedes ejecutar la herramienta forjada mutante "${forged.fullName}".`,
+        isError: true,
+      };
+    }
+
+    // Phase 16: Granular allow/ask/deny permissions (deny > ask > allow)
+    const permEval = this.standardsService?.evaluatePermission(
+      ctx.workspaceRoot,
+      forged.fullName,
+      argsObj
+    );
+    if (permEval?.decision === "deny") {
+      return {
+        output: `Blocked by project permission rule (${permEval.matchedRule}): ${forged.fullName} is denied.`,
+        isError: true,
+      };
+    }
+
+    const needsApproval =
+      permEval?.decision === "allow"
+        ? false
+        : permEval?.decision === "ask"
+          ? true
+          : forged.requiresApproval;
+
+    if (needsApproval) {
+      const decision = await this.hitlGate.requestApproval({
+        sessionId: ctx.sessionId,
+        toolName: forged.fullName,
+        summary: `Tool Forge [${forged.scope}] → ${forged.fullName} (${forged.capabilities.join(", ") || "sin caps"})`,
+        args: argsObj,
+        risk: forged.readOnly ? "medium" : "high",
+        permissionMode: permEval?.decision === "ask" ? "ask" : ctx.permissionMode,
+        emit: ctx.emit,
+        signal: ctx.signal,
+      });
+      if (decision === "deny") {
+        return {
+          output: `User denied execution of forged tool ${forged.fullName}.`,
+          isError: true,
+        };
+      }
+    }
+
+    // Phase 16: PreToolUse Hooks
+    if (this.standardsService) {
+      const preHook = await this.standardsService.runHooks({
+        projectRoot: ctx.workspaceRoot,
+        sessionId: ctx.sessionId,
+        event: "PreToolUse",
+        toolName: forged.fullName,
+        toolInput: argsObj,
+        signal: ctx.signal,
+      });
+      if (preHook.blocked) {
+        return {
+          output: `Blocked by PreToolUse hook: ${preHook.blockReason ?? "action rejected"}`,
+          isError: true,
+        };
+      }
+    }
+
+    try {
+      const res = await this.toolForge.executeTool(forged, argsObj, {
+        workspaceRoot: ctx.workspaceRoot,
+        vault: this.vault,
+      });
+      let finalOutput = res.output;
+      if (this.standardsService) {
+        const postHook = await this.standardsService.runHooks({
+          projectRoot: ctx.workspaceRoot,
+          sessionId: ctx.sessionId,
+          event: "PostToolUse",
+          toolName: forged.fullName,
+          toolInput: argsObj,
+          toolOutput: finalOutput,
+          signal: ctx.signal,
+        });
+        if (postHook.additionalContext.length > 0) {
+          finalOutput = `${finalOutput}\n\n[Hook PostToolUse]\n${postHook.additionalContext.join("\n")}`;
+        }
+      }
+      return { output: finalOutput, isError: false };
+    } catch (error) {
+      return {
+        output: `Error executing forged tool ${forged.fullName}: ${error instanceof Error ? error.message : String(error)}`,
+        isError: true,
+      };
+    }
   }
 
   private register<T>(def: GladosToolDefinition<T>): void {
@@ -2710,7 +2845,8 @@ export class ToolCatalog {
           `Files: ${ov.fileCount} | Symbols: ${ov.symbolCount} | File edges: ${ov.edgeCount}`,
           `Languages: ${langLine || "none"}`,
           "",
-          "## Modules / Communities",
+          "## Modules / Communities" +
+            (ov.communities.length > 15 ? ` (showing top 15 of ${ov.communities.length})` : ""),
           ...ov.communities
             .slice(0, 15)
             .map((c) => `- ${c.label} (${c.fileCount} files, ${c.symbolCount} symbols)`),
@@ -2728,14 +2864,14 @@ export class ToolCatalog {
       descriptor: {
         name: "code_symbols",
         description:
-          "Search symbol definitions (classes, interfaces, types, functions, methods, SQL/Prisma tables) across the project with exact file paths, line ranges, and signatures.",
+          "Search symbol definitions (classes, interfaces, types, enums, functions, methods, constructors, SQL/Prisma tables) across the project with exact file paths, line ranges/lengths, full typed parameter/return signatures, total match counts, and pagination.",
         category: "code",
         readOnly: true,
         requiresApproval: false,
       },
       risk: "medium",
       parameters: z.object({
-        query: z.string().default("").describe("Symbol name or file substring to match"),
+        query: z.string().default("").describe("Symbol name, signature, or file substring to match"),
         kind: z
           .enum([
             "file",
@@ -2752,27 +2888,45 @@ export class ToolCatalog {
             "config",
           ])
           .optional(),
-        limit: z.number().int().min(1).max(100).optional(),
+        file: z
+          .string()
+          .optional()
+          .describe("Optional file path substring filter (e.g. 'src/db/database.ts' or 'engine/')"),
+        exportedOnly: z
+          .boolean()
+          .optional()
+          .describe("If true, return only exported/public symbols"),
+        limit: z.number().int().min(1).max(100).optional().describe("Max symbols per page (default 35)"),
+        offset: z.number().int().min(0).optional().describe("Pagination offset (default 0)"),
       }),
       execute: async (args, ctx) => {
         if (!this.codeGraphService) {
           throw new Error("CodeGraphService not initialized.");
         }
-        const hits = this.codeGraphService.findSymbols(
-          ctx.workspaceRoot,
-          args.query ?? "",
-          args.kind,
-          args.limit ?? 35
-        );
-        if (hits.length === 0) {
-          return `No symbols matched "${args.query}".`;
+        const res = this.codeGraphService.findSymbolsDetailed(ctx.workspaceRoot, {
+          query: args.query ?? "",
+          kind: args.kind,
+          file: args.file,
+          exportedOnly: args.exportedOnly,
+          limit: args.limit ?? 35,
+          offset: args.offset ?? 0,
+        });
+        if (res.totalMatches === 0) {
+          return `0 matching symbols (total: 0) for query="${args.query ?? ""}"${args.kind ? ` kind=${args.kind}` : ""}${args.file ? ` file="${args.file}"` : ""}.`;
         }
-        return hits
-          .map(
-            (s) =>
-              `- [${s.kind}] ${s.name} — ${s.filePath}:${s.line}-${s.endLine}${s.exported ? " (export)" : ""}${s.signature ? ` | ${s.signature}` : ""}`
-          )
-          .join("\n");
+        const startIdx = res.offset + 1;
+        const endIdx = res.offset + res.symbols.length;
+        const remaining = Math.max(0, res.totalMatches - endIdx);
+        const header = res.hasMore
+          ? `Showing ${startIdx}-${endIdx} of ${res.totalMatches} matching symbol(s) (${remaining} more — pass offset=${endIdx} or refine query/file/kind):`
+          : res.offset > 0
+            ? `Showing ${startIdx}-${endIdx} of ${res.totalMatches} matching symbol(s) (end of results):`
+            : `Showing all ${res.totalMatches} matching symbol(s) (total: ${res.totalMatches}):`;
+        const rows = res.symbols.map((s) => {
+          const span = Math.max(1, s.endLine - s.line + 1);
+          return `- [${s.kind}] ${s.name} — ${s.filePath}:${s.line}-${s.endLine} (${span}L)${s.exported ? " (export)" : ""}${s.signature ? ` | ${s.signature}` : ""}`;
+        });
+        return [header, ...rows].join("\n");
       },
     });
 
@@ -2830,7 +2984,7 @@ export class ToolCatalog {
           `# Impact & References: ${impact.target.name} (${impact.target.filePath}:${impact.target.line})`,
           `Blast radius: ${impact.affectedFiles.length} file(s) | Incoming dependents: ${impact.incoming.length} | Outgoing deps: ${impact.outgoing.length}`,
           "",
-          "## Incoming (who depends on this target)",
+          `## Incoming (who depends on this target)${impact.incoming.length > 25 ? ` — showing 25 of ${impact.incoming.length}` : ""}`,
           ...(impact.incoming.length === 0
             ? ["- (none)"]
             : impact.incoming
@@ -2840,7 +2994,7 @@ export class ToolCatalog {
                     `- [hop ${x.hops} · ${x.edge.kind}] ${x.node.filePath}:${x.node.line} (${x.node.name}) — ${x.edge.explanation}`
                 )),
           "",
-          "## Outgoing (what this target depends on)",
+          `## Outgoing (what this target depends on)${impact.outgoing.length > 20 ? ` — showing 20 of ${impact.outgoing.length}` : ""}`,
           ...(impact.outgoing.length === 0
             ? ["- (none)"]
             : impact.outgoing
@@ -3236,6 +3390,9 @@ export class ToolCatalog {
             if (!def) {
               if (toolName.startsWith("mcp__")) {
                 return this.invokeMcpToolWithGuards(toolName, toolArgs, ctx);
+              }
+              if (toolName.startsWith("forge_")) {
+                return this.invokeForgedToolWithGuards(toolName, toolArgs, ctx);
               }
               return { output: `Unknown tool: ${toolName}`, isError: true };
             }
@@ -3643,6 +3800,198 @@ export class ToolCatalog {
           otherTexts: response.otherTexts,
           additionalContext: response.additionalContext,
           summary,
+        });
+      },
+    });
+
+    // ---- Native Tool Forge (Phase 25: Agent-forged sandboxed tools + Hermes write_approval) ----
+
+    this.register({
+      descriptor: {
+        name: "tool_forge_list",
+        description:
+          "List all forged tools (global ~/.glados/tools/ and current project .glados/tools/), including their status (draft/approved/disabled), granted capabilities, and last sandbox test summary.",
+        category: "forged",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({}),
+      execute: async (_args, ctx) => {
+        if (!this.toolForge) return "Tool Forge service not initialized.";
+        const tools = this.toolForge.listTools(ctx.workspaceRoot);
+        if (tools.length === 0) return "No hay herramientas forjadas todavía.";
+        return JSON.stringify(
+          tools.map((t) => ({
+            name: t.name,
+            fullName: t.fullName,
+            description: t.description,
+            status: t.status,
+            scope: t.scope,
+            capabilities: t.capabilities,
+            readOnly: t.readOnly,
+            requiresApproval: t.requiresApproval,
+            testCasesCount: t.testCases.length,
+            lastTestSummary: t.lastTestSummary
+              ? {
+                  passed: t.lastTestSummary.passed,
+                  total: t.lastTestSummary.total,
+                  allPassed: t.lastTestSummary.allPassed,
+                  ranAt: t.lastTestSummary.ranAt,
+                }
+              : null,
+          })),
+          null,
+          2
+        );
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "tool_forge_create",
+        description:
+          "Create or update a reusable custom JS tool (`forge_<name>`) running inside GLaDOS's capability-restricted `node:vm` sandbox. IMPORTANT: Agent-created tools ALWAYS start in `draft` status (Hermes write_approval) and CANNOT be executed until the human approves them in the Tool Forge UI. Always include `testCases` and verify them with `tool_forge_test` right after creating. Inside `code` (an async function body receiving `(args, ctx)`), you have standard JS + `URL`, `TextEncoder`, `TextDecoder`, `atob`, `btoa`, and ONLY the `ctx.*` helpers matching declared `capabilities` (`ctx.crypto`, `ctx.fs`, `ctx.http`, `ctx.vault`, `ctx.log`).",
+        category: "forged",
+        readOnly: false,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        name: z.string().min(2).max(48).describe("Short slug name (e.g. 'csv_pivot', 'invoice_parser') — registered as `forge_<name>`"),
+        description: z.string().min(4).max(400).describe("Clear description of what the forged tool does"),
+        parametersSchema: z
+          .record(z.unknown())
+          .describe("JSON Schema object for `args` (e.g. { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] })"),
+        code: z
+          .string()
+          .min(10)
+          .max(24_000)
+          .describe("Async JS function body receiving `(args, ctx)` and returning a string or JSON-serializable object"),
+        capabilities: z
+          .array(ForgedToolCapabilitySchema)
+          .default([])
+          .describe("Minimal required sandbox capabilities: crypto, fs_read, fs_write, http_get, http_post, vault_read, vault_write"),
+        readOnly: z.boolean().optional().describe("True if the tool does not mutate files/network/vault (auto-forced false if write caps are requested)"),
+        scope: z.enum(["global", "project"]).default("global"),
+        testCases: z
+          .array(ForgedToolTestCaseSchema)
+          .max(12)
+          .optional()
+          .describe("Automated test cases to verify the tool inside the sandbox before human approval"),
+      }),
+      execute: async (args, ctx) => {
+        if (!this.toolForge) {
+          throw new Error("Tool Forge service not initialized.");
+        }
+        const saved = this.toolForge.saveTool(
+          {
+            name: args.name,
+            description: args.description,
+            parametersSchema: args.parametersSchema,
+            code: args.code,
+            capabilities: args.capabilities,
+            readOnly: args.readOnly,
+            scope: args.scope,
+            testCases: args.testCases,
+            createdBy: "agent",
+          },
+          ctx.workspaceRoot,
+          { enforceDraftForAgents: true }
+        );
+        return JSON.stringify({
+          action: "forged_tool_draft_saved",
+          name: saved.name,
+          fullName: saved.fullName,
+          status: saved.status,
+          scope: saved.scope,
+          capabilities: saved.capabilities,
+          readOnly: saved.readOnly,
+          requiresApproval: saved.requiresApproval,
+          filePath: saved.filePath,
+          testCasesCount: saved.testCases.length,
+          message: `Herramienta "${saved.fullName}" guardada en estado DRAFT (pendiente de aprobación humana). Ejecuta ahora \`tool_forge_test({ name: "${saved.name}" })\` para validar sus tests en el sandbox y luego pide al usuario que la revise y apruebe en el panel Tool Forge.`,
+        });
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "tool_forge_test",
+        description:
+          "Run a forged tool's automated `testCases` (or a single `customArgs` payload) inside the isolated Tool Forge sandbox (dry-run mode) to verify correctness before requesting human approval.",
+        category: "forged",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        name: z.string().min(1).describe("Forged tool slug or `forge_<name>`"),
+        customArgs: z
+          .record(z.unknown())
+          .optional()
+          .describe("Optional ad-hoc arguments object to test instead of stored testCases"),
+      }),
+      execute: async (args, ctx) => {
+        if (!this.toolForge) {
+          throw new Error("Tool Forge service not initialized.");
+        }
+        const { tool, summary } = await this.toolForge.testTool(args.name, {
+          workspaceRoot: ctx.workspaceRoot,
+          projectRoot: ctx.workspaceRoot,
+          customArgs: args.customArgs,
+        });
+        return JSON.stringify(
+          {
+            name: tool.name,
+            fullName: tool.fullName,
+            status: tool.status,
+            passed: summary.passed,
+            total: summary.total,
+            allPassed: summary.allPassed,
+            results: summary.results,
+          },
+          null,
+          2
+        );
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "tool_forge_toggle",
+        description:
+          "Disable a forged tool (`disabled`) or move it back to `draft`. Security policy: agents CANNOT self-approve tools (`approved` is reserved exclusively for the human user in the Tool Forge UI).",
+        category: "forged",
+        readOnly: false,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        name: z.string().min(1),
+        status: z.enum(["draft", "disabled", "approved"]),
+        scope: z.enum(["global", "project"]).optional(),
+      }),
+      execute: async (args, ctx) => {
+        if (!this.toolForge) {
+          throw new Error("Tool Forge service not initialized.");
+        }
+        if (args.status === "approved") {
+          throw new Error(
+            "Política de seguridad (Hermes write_approval): los agentes no pueden auto-aprobar herramientas forjadas. Pide al usuario que la apruebe desde el panel Tool Forge."
+          );
+        }
+        const updated = this.toolForge.setStatus(
+          args.name,
+          args.status,
+          args.scope,
+          ctx.workspaceRoot
+        );
+        return JSON.stringify({
+          name: updated.name,
+          fullName: updated.fullName,
+          status: updated.status,
+          scope: updated.scope,
         });
       },
     });

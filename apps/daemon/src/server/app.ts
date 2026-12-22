@@ -9,6 +9,9 @@ import {
   ChannelIdSchema,
   type ChatAttachment,
   CronScheduleTypeSchema,
+  ForgedToolCapabilitySchema,
+  ForgedToolStatusSchema,
+  ForgedToolTestCaseSchema,
   ForkFileModeSchema,
   type GlobalSearchResponse,
   McpServerConfigSchema,
@@ -37,6 +40,7 @@ import type { AgentRegistry } from "../agents/loader.js";
 import type { SkillsRegistry } from "../skills/loader.js";
 import { searchSkillsSh } from "../skills/skills-sh.js";
 import type { ToolCatalog } from "../tools/catalog.js";
+import type { ToolForgeService } from "../tools/forge.js";
 import type { HitlGate } from "../engine/hitl.js";
 import type { UserInputGate } from "../engine/user-input.js";
 import type { LocalWhisperStt } from "../voice/stt.js";
@@ -83,6 +87,7 @@ export interface AppDependencies {
   workflowEngine?: WorkflowEngine;
   reactEngine?: ReactEngine;
   toolCatalog: ToolCatalog;
+  toolForge?: ToolForgeService;
   hitlGate: HitlGate;
   userInputGate?: UserInputGate;
   stt?: LocalWhisperStt;
@@ -2644,6 +2649,110 @@ export function createHonoApp(deps: AppDependencies): Hono {
         ? await deps.windowsIntegration.setDesktopShortcut(body.enabled)
         : await deps.windowsIntegration.setStartMenuShortcut(body.enabled);
     return c.json({ status });
+  });
+
+  // --------------------------------------------------------------------------
+  // Native Tool Forge (Phase 25 — Dynamic Sandboxed Tools & Human Approval)
+  // --------------------------------------------------------------------------
+
+  const ForgeSaveBodySchema = z.object({
+    name: z.string().min(2).max(48),
+    description: z.string().min(1).max(400),
+    parametersSchema: z.record(z.unknown()).optional(),
+    code: z.string().min(1).max(32_000),
+    capabilities: z.array(ForgedToolCapabilitySchema).default([]),
+    readOnly: z.boolean().optional(),
+    requiresApproval: z.boolean().optional(),
+    status: ForgedToolStatusSchema.optional(),
+    scope: z.enum(["global", "project"]).optional(),
+    projectId: z.string().optional(),
+    testCases: z.array(ForgedToolTestCaseSchema).max(20).optional(),
+  });
+
+  const ForgeStatusBodySchema = z.object({
+    status: ForgedToolStatusSchema,
+    scope: z.enum(["global", "project"]).optional(),
+    projectId: z.string().optional(),
+  });
+
+  const ForgeTestBodySchema = z.object({
+    scope: z.enum(["global", "project"]).optional(),
+    projectId: z.string().optional(),
+    customArgs: z.record(z.unknown()).optional(),
+  });
+
+  const resolveForgeProjectRoot = (projectId?: string | null): string | undefined => {
+    if (!projectId || !deps.projectManager) return undefined;
+    return deps.projectManager.get(projectId)?.rootPath;
+  };
+
+  app.get("/api/forge/tools", (c) => {
+    if (!deps.toolForge) return c.json({ tools: [], logs: [] });
+    const projectRoot = resolveForgeProjectRoot(c.req.query("projectId"));
+    return c.json({
+      tools: deps.toolForge.listTools(projectRoot),
+      logs: deps.toolForge.getExecutionLogs(30),
+    });
+  });
+
+  app.post("/api/forge/tools", async (c) => {
+    if (!deps.toolForge) return c.json({ error: "Tool Forge not initialized" }, 503);
+    const body = ForgeSaveBodySchema.parse(await c.req.json());
+    const projectRoot = resolveForgeProjectRoot(body.projectId);
+    const tool = deps.toolForge.saveTool(
+      {
+        name: body.name,
+        description: body.description,
+        parametersSchema: body.parametersSchema,
+        code: body.code,
+        capabilities: body.capabilities,
+        readOnly: body.readOnly,
+        requiresApproval: body.requiresApproval,
+        status: body.status ?? "draft",
+        scope: body.scope ?? (projectRoot ? "project" : "global"),
+        testCases: body.testCases,
+        createdBy: "user",
+      },
+      projectRoot
+    );
+    return c.json({ tool });
+  });
+
+  app.post("/api/forge/tools/:name/test", async (c) => {
+    if (!deps.toolForge) return c.json({ error: "Tool Forge not initialized" }, 503);
+    const body = ForgeTestBodySchema.parse(await c.req.json().catch(() => ({})));
+    const projectRoot = resolveForgeProjectRoot(body.projectId);
+    const workspaceRoot = projectRoot ?? deps.configStore.get().workspacePath;
+    const { tool, summary } = await deps.toolForge.testTool(c.req.param("name"), {
+      workspaceRoot,
+      projectRoot,
+      scope: body.scope,
+      customArgs: body.customArgs,
+    });
+    return c.json({ tool, summary });
+  });
+
+  app.patch("/api/forge/tools/:name/status", async (c) => {
+    if (!deps.toolForge) return c.json({ error: "Tool Forge not initialized" }, 503);
+    const body = ForgeStatusBodySchema.parse(await c.req.json());
+    const projectRoot = resolveForgeProjectRoot(body.projectId);
+    const tool = deps.toolForge.setStatus(
+      c.req.param("name"),
+      body.status,
+      body.scope,
+      projectRoot
+    );
+    return c.json({ tool });
+  });
+
+  app.delete("/api/forge/tools/:name", (c) => {
+    if (!deps.toolForge) return c.json({ error: "Tool Forge not initialized" }, 503);
+    const scopeRaw = c.req.query("scope");
+    const scope = scopeRaw === "global" || scopeRaw === "project" ? scopeRaw : undefined;
+    const projectRoot = resolveForgeProjectRoot(c.req.query("projectId"));
+    const deleted = deps.toolForge.deleteTool(c.req.param("name"), scope, projectRoot);
+    if (!deleted) return c.json({ error: "Forged tool not found" }, 404);
+    return c.json({ ok: true });
   });
 
   // --------------------------------------------------------------------------

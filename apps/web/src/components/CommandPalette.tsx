@@ -8,6 +8,7 @@ import {
   Cpu,
   FileText,
   FolderKanban,
+  Hammer,
   Layers,
   Loader2,
   MessageSquare,
@@ -24,7 +25,7 @@ import type { GlobalSearchResponse, SystemTelemetry } from "@glados/shared";
 import { api } from "../api.js";
 
 export type PaletteAction =
-  | { kind: "navigate"; tab: "chat" | "projects" | "vault" | "agents" | "skills" | "mcp" | "cron" | "channels" | "models" | "settings" }
+  | { kind: "navigate"; tab: "chat" | "projects" | "vault" | "agents" | "skills" | "forge" | "mcp" | "cron" | "channels" | "models" | "settings" }
   | { kind: "open_vault_note"; path: string }
   | { kind: "open_vault_graph" }
   | { kind: "open_chat_session"; sessionId: string }
@@ -170,7 +171,7 @@ export function CommandPalette({
 
     const navTargets: Array<{
       id: string;
-      tab: "chat" | "projects" | "vault" | "agents" | "skills" | "mcp" | "cron" | "channels" | "models" | "settings";
+      tab: "chat" | "projects" | "vault" | "agents" | "skills" | "forge" | "mcp" | "cron" | "channels" | "models" | "settings";
       title: string;
       subtitle: string;
       icon: typeof Search;
@@ -180,6 +181,7 @@ export function CommandPalette({
       { id: "nav-vault", tab: "vault", title: "Ir a Vault", subtitle: "Notas Markdown y carpetas", icon: BookOpen },
       { id: "nav-agents", tab: "agents", title: "Ir a Agentes", subtitle: "Personalidades y agentes del sistema", icon: Bot },
       { id: "nav-skills", tab: "skills", title: "Ir a Skills", subtitle: "SKILL.md y directorio skills.sh", icon: Sparkles },
+      { id: "nav-forge", tab: "forge", title: "Ir a Tool Forge", subtitle: "Herramientas JS dinámicas en sandbox (forge_*)", icon: Hammer },
       { id: "nav-mcp", tab: "mcp", title: "Ir a MCP", subtitle: "Servidores y herramientas externas", icon: Plug },
       { id: "nav-cron", tab: "cron", title: "Ir a Rutinas", subtitle: "Cron programado y recordatorios", icon: CalendarClock },
       { id: "nav-channels", tab: "channels", title: "Ir a Canales", subtitle: "Telegram, WhatsApp, Discord y Teams", icon: Radio },

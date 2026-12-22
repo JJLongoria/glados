@@ -16,6 +16,7 @@ import {
   FolderKanban,
   GitBranch,
   GitFork,
+  Hammer,
   HelpCircle,
   Image as ImageIcon,
   Loader2,
@@ -99,6 +100,7 @@ interface ChatViewProps {
   isVisible?: boolean;
   onRefreshConfig: () => Promise<void>;
   onOpenProjects?: (projectId?: string) => void;
+  onOpenToolForge?: (toolName?: string) => void;
   sendWs: (payload: unknown) => void;
   subscribeWs: (handler: (msg: ServerWsMessage) => void) => () => void;
   wsConnected: boolean;
@@ -160,11 +162,13 @@ function ToolCallCard({
   onOpenArtifact,
   onOpenPlan,
   onOpenWorkflow,
+  onOpenToolForge,
 }: {
   item: ToolCallRecord;
   onOpenArtifact?: (artifactId: string) => void;
   onOpenPlan?: () => void;
   onOpenWorkflow?: (runId?: string) => void;
+  onOpenToolForge?: (toolName?: string) => void;
 }) {
   const [open, setOpen] = useState(false);
   const done = item.result !== undefined;
@@ -184,6 +188,29 @@ function ToolCallCard({
         totalCostUsd?: number;
       };
       if (parsed.workflowRunId) return parsed;
+    } catch {
+      // ignore non-JSON output
+    }
+    return null;
+  }, [done, item.isError, item.result, item.toolName]);
+
+  const forgeDraftMeta = useMemo(() => {
+    if (!done || item.isError || item.toolName !== "tool_forge_create") {
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(item.result ?? "{}") as {
+        action?: string;
+        name?: string;
+        fullName?: string;
+        status?: string;
+        scope?: string;
+        capabilities?: string[];
+        testCasesCount?: number;
+      };
+      if (parsed.action === "forged_tool_draft_saved" && parsed.name) {
+        return parsed;
+      }
     } catch {
       // ignore non-JSON output
     }
@@ -253,6 +280,37 @@ function ToolCallCard({
     }
     return null;
   }, [done, item.isError, item.result, item.toolName]);
+
+  if (forgeDraftMeta) {
+    return (
+      <div className="rounded-xl border border-[#ff8c1a]/70 bg-[#1a130c] px-3.5 py-2.5 text-xs flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <Hammer className="w-4 h-4 text-[#ff8c1a] shrink-0" />
+          <div className="min-w-0">
+            <div className="font-semibold text-amber-100 truncate font-mono">
+              {forgeDraftMeta.fullName || `forge_${forgeDraftMeta.name}`}
+            </div>
+            <div className="text-[10px] text-amber-200/75 font-mono">
+              Borrador (pendiente de aprobación humana) · {forgeDraftMeta.scope ?? "global"} ·{" "}
+              {forgeDraftMeta.capabilities?.length
+                ? `caps: ${forgeDraftMeta.capabilities.join(", ")}`
+                : "sin permisos extra"}{" "}
+              · {forgeDraftMeta.testCasesCount ?? 0} tests
+            </div>
+          </div>
+        </div>
+        {onOpenToolForge && (
+          <button
+            type="button"
+            onClick={() => onOpenToolForge(forgeDraftMeta.name)}
+            className="px-2.5 py-1 rounded-lg bg-[#ff8c1a] hover:bg-[#ff9c38] text-[#0b0d11] text-[11px] font-bold shrink-0 cursor-pointer"
+          >
+            Revisar y Aprobar
+          </button>
+        )}
+      </div>
+    );
+  }
 
   if (askUserMeta) {
     return (
@@ -487,6 +545,7 @@ export function ChatView({
   isVisible = true,
   onRefreshConfig,
   onOpenProjects,
+  onOpenToolForge,
   sendWs,
   subscribeWs,
   wsConnected,
@@ -2719,6 +2778,7 @@ export function ChatView({
                                   setPlanPanelOpen(false);
                                   setWorkflowPanelOpen(true);
                                 }}
+                                onOpenToolForge={onOpenToolForge}
                               />
                             );
                           }
@@ -2764,6 +2824,7 @@ export function ChatView({
                                   setPlanPanelOpen(false);
                                   setWorkflowPanelOpen(true);
                                 }}
+                                onOpenToolForge={onOpenToolForge}
                               />
                             ))}
                           </div>
@@ -2901,6 +2962,7 @@ export function ChatView({
                               setPlanPanelOpen(false);
                               setWorkflowPanelOpen(true);
                             }}
+                            onOpenToolForge={onOpenToolForge}
                           />
                         );
                       }

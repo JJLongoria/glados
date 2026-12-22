@@ -7,6 +7,7 @@ import {
   FileCode2,
   FolderOpen,
   Globe,
+  Hammer,
   Loader2,
   Plus,
   Save,
@@ -17,6 +18,7 @@ import {
 } from "lucide-react";
 import type { SkillDefinition, SkillsShListing, SkillSummary } from "@glados/shared";
 import { api } from "../api.js";
+import { ToolForgePanel } from "../components/ToolForgePanel.js";
 
 const REGISTRY_PRESET_QUERIES = [
   "react",
@@ -35,7 +37,26 @@ function formatInstalls(n: number): string {
   return String(n);
 }
 
-export function SkillsView() {
+interface SkillsViewProps {
+  externalSectionRequest?: {
+    section: "skills" | "forge";
+    toolName?: string;
+    nonce: number;
+  } | null;
+  onSectionChange?: (section: "skills" | "forge", toolName?: string) => void;
+}
+
+export function SkillsView({
+  externalSectionRequest,
+  onSectionChange,
+}: SkillsViewProps = {}) {
+  const [viewSection, setViewSection] = useState<"skills" | "forge">(
+    () => externalSectionRequest?.section ?? "skills"
+  );
+  const [forgeToolName, setForgeToolName] = useState<string | undefined>(
+    () => externalSectionRequest?.toolName
+  );
+  const [forgeDraftCount, setForgeDraftCount] = useState(0);
   const [skills, setSkills] = useState<SkillSummary[]>([]);
   const [skillsDir, setSkillsDir] = useState("");
   const [filter, setFilter] = useState("");
@@ -88,8 +109,20 @@ export function SkillsView() {
 
   useEffect(() => {
     void loadSkillsList();
+    void api
+      .listForgedTools()
+      .then((res) => setForgeDraftCount(res.tools.filter((t) => t.status === "draft").length))
+      .catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (!externalSectionRequest) return;
+    setViewSection(externalSectionRequest.section);
+    if (externalSectionRequest.toolName !== undefined) {
+      setForgeToolName(externalSectionRequest.toolName);
+    }
+  }, [externalSectionRequest]);
 
   useEffect(() => {
     if (mode !== "edit" || !selectedName) return;
@@ -288,7 +321,69 @@ export function SkillsView() {
   };
 
   return (
-    <div className="flex h-full bg-[#0b0d11]">
+    <div className="flex flex-col h-full bg-[#0b0d11]">
+      {/* Top Mode Bar: Skills (SKILL.md) vs Tool Forge (forge_*) */}
+      <div className="px-4 py-2 border-b border-[#252e40] bg-[#0c1018] flex items-center justify-between gap-3 shrink-0">
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              setViewSection("skills");
+              onSectionChange?.("skills");
+            }}
+            className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer ${
+              viewSection === "skills"
+                ? "bg-[#1b2434] border border-[#ff8c1a]/70 text-white"
+                : "bg-transparent border border-transparent text-slate-400 hover:text-slate-200 hover:bg-[#131823]"
+            }`}
+          >
+            <Sparkles className="w-3.5 h-3.5 text-[#ff8c1a]" />
+            Skills (SKILL.md)
+            <span className="text-[10px] font-mono text-slate-400">{skills.length}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setViewSection("forge");
+              onSectionChange?.("forge", forgeToolName);
+            }}
+            className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer ${
+              viewSection === "forge"
+                ? "bg-[#1b2434] border border-[#00c8ff]/70 text-white"
+                : "bg-transparent border border-transparent text-slate-400 hover:text-slate-200 hover:bg-[#131823]"
+            }`}
+          >
+            <Hammer className="w-3.5 h-3.5 text-[#00c8ff]" />
+            Tool Forge (forge_*)
+            {forgeDraftCount > 0 && (
+              <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-[#ff8c1a] text-[#0b0d11]">
+                {forgeDraftCount}
+              </span>
+            )}
+          </button>
+        </div>
+
+        <span className="text-[11px] text-slate-500 hidden sm:inline">
+          {viewSection === "forge"
+            ? "Herramientas JS en sandbox aislado · Aprobación humana + Hot-Reload inmediato"
+            : "Procedimientos reutilizables SKILL.md · Compatible con skills.sh"}
+        </span>
+      </div>
+
+      {viewSection === "forge" ? (
+        <div className="flex-1 min-h-0">
+          <ToolForgePanel
+            initialToolName={forgeToolName}
+            onDraftCountChange={setForgeDraftCount}
+            onSelectToolName={(toolName) => {
+              setForgeToolName(toolName);
+              onSectionChange?.("forge", toolName);
+            }}
+          />
+        </div>
+      ) : (
+      <div className="flex flex-1 min-h-0 bg-[#0b0d11]">
       {/* Left Sidebar: Installed Skills */}
       <aside className="w-76 shrink-0 border-r border-[#252e40] bg-[#0e121a] flex flex-col">
         <div className="p-4 border-b border-[#252e40] space-y-3">
@@ -862,6 +957,8 @@ export function SkillsView() {
           )}
         </div>
       </section>
+      </div>
+      )}
     </div>
   );
 }

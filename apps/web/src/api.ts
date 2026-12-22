@@ -21,6 +21,12 @@ import type {
   CronScheduleType,
   FileCheckpoint,
   FinOpsSummary,
+  ForgedToolCapability,
+  ForgedToolDefinition,
+  ForgedToolExecutionLog,
+  ForgedToolStatus,
+  ForgedToolTestCase,
+  ForgedToolTestSummary,
   ForkFileMode,
   ForkResult,
   GladosConfig,
@@ -1257,6 +1263,70 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ target, enabled }),
     }),
+
+  listForgedTools: (projectId?: string) => {
+    const qs = projectId ? `?projectId=${encodeURIComponent(projectId)}` : "";
+    return requestJson<{ tools: ForgedToolDefinition[]; logs: ForgedToolExecutionLog[] }>(
+      `/api/forge/tools${qs}`
+    );
+  },
+
+  saveForgedTool: (payload: {
+    name: string;
+    description: string;
+    parametersSchema?: Record<string, unknown>;
+    code: string;
+    capabilities: ForgedToolCapability[];
+    readOnly?: boolean;
+    requiresApproval?: boolean;
+    status?: ForgedToolStatus;
+    scope?: "global" | "project";
+    projectId?: string;
+    testCases?: ForgedToolTestCase[];
+  }) =>
+    requestJson<{ tool: ForgedToolDefinition }>("/api/forge/tools", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  testForgedTool: (
+    name: string,
+    payload?: {
+      scope?: "global" | "project";
+      projectId?: string;
+      customArgs?: Record<string, unknown>;
+    }
+  ) =>
+    requestJson<{ tool: ForgedToolDefinition; summary: ForgedToolTestSummary }>(
+      `/api/forge/tools/${encodeURIComponent(name)}/test`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload ?? {}),
+      }
+    ),
+
+  setForgedToolStatus: (
+    name: string,
+    status: ForgedToolStatus,
+    opts?: { scope?: "global" | "project"; projectId?: string }
+  ) =>
+    requestJson<{ tool: ForgedToolDefinition }>(
+      `/api/forge/tools/${encodeURIComponent(name)}/status`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ status, ...opts }),
+      }
+    ),
+
+  deleteForgedTool: (name: string, opts?: { scope?: "global" | "project"; projectId?: string }) => {
+    const qs = new URLSearchParams();
+    if (opts?.scope) qs.set("scope", opts.scope);
+    if (opts?.projectId) qs.set("projectId", opts.projectId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<{ ok: boolean }>(`/api/forge/tools/${encodeURIComponent(name)}${suffix}`, {
+      method: "DELETE",
+    });
+  },
 
   uploadChatAttachment: async (file: File): Promise<ChatAttachment> => {
     const dataBase64 = await new Promise<string>((resolve, reject) => {

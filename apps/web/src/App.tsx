@@ -6,6 +6,7 @@ import {
   CalendarClock,
   Cpu,
   FolderKanban,
+  Hammer,
   Layers,
   Loader2,
   MessageSquare,
@@ -45,6 +46,7 @@ import { ChannelsView } from "./pages/ChannelsView.js";
 import { ModelsView } from "./pages/ModelsView.js";
 import { SettingsView } from "./pages/SettingsView.js";
 import { OverlayView } from "./pages/OverlayView.js";
+import { ToolForgePanel } from "./components/ToolForgePanel.js";
 import { CommandPalette, type PaletteAction } from "./components/CommandPalette.js";
 import {
   isOverlayLocation,
@@ -54,6 +56,7 @@ import {
   type NavTab,
   type ProjectExplorerTab,
   type SettingsSection,
+  type SkillsSection,
   type VaultViewMode,
 } from "./router.js";
 
@@ -80,6 +83,15 @@ export function App() {
   const [overlayBusy, setOverlayBusy] = useState(false);
   const [proactiveToasts, setProactiveToasts] = useState<ProactiveToast[]>([]);
   const [unreadCronCount, setUnreadCronCount] = useState(0);
+  const [pendingForgeDrafts, setPendingForgeDrafts] = useState(0);
+  const [forgeToolRequest, setForgeToolRequest] = useState<{
+    toolName?: string;
+    nonce: number;
+  } | null>(() =>
+    initialRoute.tab === "forge" && initialRoute.forgeToolName
+      ? { toolName: initialRoute.forgeToolName, nonce: 1 }
+      : null
+  );
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [chatSelectRequest, setChatSelectRequest] = useState<{ id: string; nonce: number } | null>(
     () =>
@@ -134,6 +146,19 @@ export function App() {
       ? { section: initialRoute.settingsSection, nonce: 1 }
       : null
   );
+  const [skillsSectionRequest, setSkillsSectionRequest] = useState<{
+    section: SkillsSection;
+    toolName?: string;
+    nonce: number;
+  } | null>(() =>
+    initialRoute.tab === "skills" && initialRoute.skillsSection
+      ? {
+          section: initialRoute.skillsSection,
+          toolName: initialRoute.forgeToolName,
+          nonce: 1,
+        }
+      : null
+  );
 
   const tabRef = useRef<NavTab>(tab);
   tabRef.current = tab;
@@ -147,6 +172,8 @@ export function App() {
     vaultMode?: VaultViewMode;
     agentName?: string;
     settingsSection?: SettingsSection;
+    skillsSection?: SkillsSection;
+    forgeToolName?: string;
   }>({
     chatSessionId: initialRoute.tab === "chat" ? initialRoute.sessionId : undefined,
     projectId: initialRoute.tab === "projects" ? (initialRoute.projectId ?? null) : null,
@@ -156,6 +183,8 @@ export function App() {
     vaultMode: initialRoute.tab === "vault" ? initialRoute.vaultMode : undefined,
     agentName: initialRoute.tab === "agents" ? initialRoute.agentName : undefined,
     settingsSection: initialRoute.tab === "settings" ? initialRoute.settingsSection : undefined,
+    skillsSection: initialRoute.tab === "skills" ? initialRoute.skillsSection : undefined,
+    forgeToolName: initialRoute.tab === "forge" ? initialRoute.forgeToolName : undefined,
   });
 
   const buildRouteForTab = useCallback((nextTab: NavTab): GladosRoute => {
@@ -174,6 +203,16 @@ export function App() {
         return { tab: "vault", notePath: mem.vaultNote, vaultMode: mem.vaultMode };
       case "agents":
         return { tab: "agents", agentName: mem.agentName };
+      case "forge":
+        return {
+          tab: "forge",
+          forgeToolName: mem.forgeToolName,
+        };
+      case "skills":
+        return {
+          tab: "skills",
+          skillsSection: mem.skillsSection,
+        };
       case "settings":
         return { tab: "settings", settingsSection: mem.settingsSection };
       default:
@@ -229,6 +268,14 @@ export function App() {
       } else if (next.tab === "agents" && next.agentName) {
         rememberedRouteRef.current.agentName = next.agentName;
         setAgentSelectRequest({ name: next.agentName, nonce });
+      } else if (next.tab === "forge") {
+        rememberedRouteRef.current.forgeToolName = next.forgeToolName;
+        setForgeToolRequest({ toolName: next.forgeToolName, nonce });
+      } else if (next.tab === "skills") {
+        const section: SkillsSection = next.skillsSection ?? "skills";
+        rememberedRouteRef.current.skillsSection = section;
+        rememberedRouteRef.current.forgeToolName = next.forgeToolName;
+        setSkillsSectionRequest({ section, toolName: next.forgeToolName, nonce });
       } else if (next.tab === "settings") {
         const sec = next.settingsSection ?? "general";
         rememberedRouteRef.current.settingsSection = sec;
@@ -252,6 +299,23 @@ export function App() {
 
   const wsRef = useRef<WebSocket | null>(null);
   const listenersRef = useRef(new Set<(msg: ServerWsMessage) => void>());
+
+  const openToolForge = useCallback((toolName?: string) => {
+    const clean = toolName?.replace(/^forge_/, "");
+    rememberedRouteRef.current.forgeToolName = clean;
+    setTab("forge");
+    setForgeToolRequest({ toolName: clean, nonce: Date.now() });
+    syncBrowserUrl({ tab: "forge", forgeToolName: clean }, "push");
+  }, []);
+
+  const refreshForgeDraftCount = useCallback(async () => {
+    try {
+      const res = await api.listForgedTools();
+      setPendingForgeDrafts(res.tools.filter((t) => t.status === "draft").length);
+    } catch {
+      // ignore transient errors
+    }
+  }, []);
 
   const refreshConfig = useCallback(async () => {
     const res = await api.getConfig();
@@ -298,17 +362,19 @@ export function App() {
   const bootstrap = useCallback(async () => {
     try {
       setBootError(null);
-      const [cfgRes, agentsRes, toolsRes, projectsRes] = await Promise.all([
+      const [cfgRes, agentsRes, toolsRes, projectsRes, forgeRes] = await Promise.all([
         api.getConfig(),
         api.listAgents(),
         api.getTools(),
         api.listProjects().catch(() => ({ projects: [] as ProjectDefinition[] })),
+        api.listForgedTools().catch(() => ({ tools: [], logs: [] })),
       ]);
       setConfig(cfgRes.config);
       setProviders(cfgRes.providers);
       setAgents(agentsRes.agents);
       setTools(toolsRes.tools);
       setProjects(projectsRes.projects);
+      setPendingForgeDrafts(forgeRes.tools.filter((t) => t.status === "draft").length);
     } catch (err) {
       setBootError(err instanceof Error ? err.message : String(err));
     }
@@ -423,6 +489,12 @@ export function App() {
           const parsed = JSON.parse(String(event.data)) as ServerWsMessage;
           if (parsed.type === "voice.prefs_updated") {
             applyRemoteVoicePrefs(parsed.prefs);
+          }
+          if (
+            parsed.type === "chat.tool_result" &&
+            (parsed.toolName === "tool_forge_create" || parsed.toolName === "tool_forge_toggle")
+          ) {
+            void refreshForgeDraftCount();
           }
           for (const listener of listenersRef.current) {
             listener(parsed);
@@ -547,6 +619,7 @@ export function App() {
     { id: "vault", label: "Vault", icon: BookOpen },
     { id: "agents", label: "Agentes", icon: Bot },
     { id: "skills", label: "Skills", icon: Sparkles },
+    { id: "forge", label: "Forge", icon: Hammer },
     { id: "mcp", label: "MCP", icon: Plug },
     { id: "cron", label: "Rutinas", icon: CalendarClock },
     { id: "channels", label: "Canales", icon: Radio },
@@ -556,20 +629,20 @@ export function App() {
   return (
     <div className="h-screen w-screen overflow-hidden bg-[#0b0d11] text-slate-100 flex">
       {/* Left Rail Navigation */}
-      <nav className="w-18 shrink-0 border-r border-[#252e40] bg-[#090b10] flex flex-col items-center py-4 justify-between">
-        <div className="flex flex-col items-center gap-5">
+      <nav className="w-18 shrink-0 border-r border-[#252e40] bg-[#090b10] flex flex-col items-center py-3 justify-between overflow-hidden">
+        <div className="flex flex-col items-center gap-3 min-h-0 flex-1 overflow-y-auto px-1">
           <div
-            className="w-10 h-10 rounded-full bg-[#151a25] border-2 border-[#ff8c1a] flex items-center justify-center glados-eye-pulse"
-            title="GLaDOS v0.1 — Aperture Agentic OS"
+            className="w-10 h-10 shrink-0 rounded-full bg-[#151a25] border-2 border-[#ff8c1a] flex items-center justify-center glados-eye-pulse"
+            title="GLaDOS — Aperture Agentic OS"
           >
             <div className="w-3.5 h-3.5 rounded-full bg-[#ff8c1a]" />
           </div>
 
-          <div className="flex flex-col gap-2">
+          <div className="flex flex-col gap-1.5">
             <button
               type="button"
               onClick={() => setPaletteOpen(true)}
-              className="w-12 h-10 rounded-xl flex flex-col items-center justify-center gap-0.5 bg-[#131823] hover:bg-[#1a2232] border border-[#252e40] hover:border-[#00c8ff]/60 text-slate-300 hover:text-[#00c8ff] transition cursor-pointer mb-1"
+              className="w-12 h-9 rounded-xl flex flex-col items-center justify-center gap-0.5 bg-[#131823] hover:bg-[#1a2232] border border-[#252e40] hover:border-[#00c8ff]/60 text-slate-300 hover:text-[#00c8ff] transition cursor-pointer mb-0.5"
               title="Búsqueda global y paleta de comandos (Ctrl+K)"
             >
               <Search className="w-3.5 h-3.5" />
@@ -584,12 +657,12 @@ export function App() {
                   key={item.id}
                   type="button"
                   onClick={() => navigateTab(item.id, "push")}
-                  className={`relative w-12 h-12 rounded-xl flex flex-col items-center justify-center gap-1 transition cursor-pointer ${
+                  className={`relative w-12 h-11 rounded-xl flex flex-col items-center justify-center gap-0.5 transition cursor-pointer ${
                     active
                       ? "bg-[#1a2232] text-[#ff8c1a] border border-[#ff8c1a]/50"
                       : "text-slate-400 hover:text-slate-200 hover:bg-[#131823] border border-transparent"
                   }`}
-                  title={item.label}
+                  title={item.id === "forge" ? "Tool Forge (herramientas dinámicas)" : item.label}
                 >
                   <Icon className="w-4 h-4" />
                   <span className="text-[9px] font-medium">{item.label}</span>
@@ -598,13 +671,18 @@ export function App() {
                       {unreadCronCount}
                     </span>
                   )}
+                  {item.id === "forge" && pendingForgeDrafts > 0 && (
+                    <span className="absolute -top-1 -right-1 min-w-4 h-4 px-1 rounded-full bg-[#ff8c1a] text-[#0b0d11] text-[9px] font-bold flex items-center justify-center">
+                      {pendingForgeDrafts}
+                    </span>
+                  )}
                 </button>
               );
             })}
           </div>
         </div>
 
-        <div className="flex flex-col items-center gap-3">
+        <div className="flex flex-col items-center gap-2 pt-2 shrink-0">
           <button
             type="button"
             onClick={() => navigateTab("settings", "push")}
@@ -682,6 +760,7 @@ export function App() {
                 syncBrowserUrl(buildRouteForTab("projects"), "push");
               }
             }}
+            onOpenToolForge={openToolForge}
             onActiveSessionChange={(sessionId, mode) => {
               rememberedRouteRef.current.chatSessionId = sessionId;
               if (tabRef.current === "chat" && !applyingPopstateRef.current) {
@@ -703,6 +782,7 @@ export function App() {
             projects={projects}
             onRefreshProjects={refreshProjects}
             onRefreshConfig={refreshConfig}
+            onOpenToolForge={openToolForge}
             sendWs={sendWs}
             subscribeWs={subscribeWs}
             wsConnected={wsConnected}
@@ -767,7 +847,33 @@ export function App() {
             }}
           />
         )}
-        {tab === "skills" && <SkillsView />}
+        {tab === "skills" && (
+          <SkillsView
+            externalSectionRequest={skillsSectionRequest}
+            onSectionChange={(section, toolName) => {
+              if (section === "forge") {
+                openToolForge(toolName);
+                return;
+              }
+              rememberedRouteRef.current.skillsSection = section;
+              if (tabRef.current === "skills" && !applyingPopstateRef.current) {
+                syncBrowserUrl({ tab: "skills", skillsSection: "skills" }, "push");
+              }
+            }}
+          />
+        )}
+        {tab === "forge" && (
+          <ToolForgePanel
+            initialToolName={forgeToolRequest?.toolName ?? rememberedRouteRef.current.forgeToolName}
+            onDraftCountChange={setPendingForgeDrafts}
+            onSelectToolName={(toolName) => {
+              rememberedRouteRef.current.forgeToolName = toolName;
+              if (tabRef.current === "forge" && !applyingPopstateRef.current) {
+                syncBrowserUrl({ tab: "forge", forgeToolName: toolName }, "push");
+              }
+            }}
+          />
+        )}
         {tab === "mcp" && <McpView />}
         {tab === "cron" && <CronView config={config} providers={providers} agents={agents} />}
         {tab === "channels" && (

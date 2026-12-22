@@ -34,6 +34,8 @@ const IGNORED_DIRS = new Set([
 
 const MAX_FILES_PER_REPO = 1200;
 const MAX_FILE_BYTES = 256 * 1024;
+const PARSER_VERSION = 2;
+const MAX_SIGNATURE_LEN = 220;
 
 interface ParsedSymbol {
   name: string;
@@ -54,10 +56,58 @@ interface ParsedRelation {
 }
 
 interface ParsedFileData {
+  version?: number;
   language: string;
   totalLines: number;
   symbols: ParsedSymbol[];
   relations: ParsedRelation[];
+}
+
+function compactText(raw: string, maxLen = MAX_SIGNATURE_LEN): string {
+  const single = raw.replace(/\s+/g, " ").trim();
+  if (single.length <= maxLen) return single;
+  return `${single.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+function formatTsParams(params: ts.NodeArray<ts.ParameterDeclaration>, sf: ts.SourceFile): string {
+  return params
+    .map((p) => {
+      const dot = p.dotDotDotToken ? "..." : "";
+      const name = compactText(p.name.getText(sf), 40);
+      const opt = p.questionToken ? "?" : "";
+      const typePart = p.type ? `: ${compactText(p.type.getText(sf), 80)}` : "";
+      const initPart =
+        !p.type && p.initializer ? ` = ${compactText(p.initializer.getText(sf), 30)}` : "";
+      return `${dot}${name}${opt}${typePart}${initPart}`;
+    })
+    .join(", ");
+}
+
+function formatTsTypeParams(
+  typeParams: ts.NodeArray<ts.TypeParameterDeclaration> | undefined,
+  sf: ts.SourceFile
+): string {
+  if (!typeParams || typeParams.length === 0) return "";
+  return `<${typeParams.map((tp) => compactText(tp.getText(sf), 40)).join(", ")}>`;
+}
+
+function formatTsReturnType(typeNode: ts.TypeNode | undefined, sf: ts.SourceFile): string {
+  return typeNode ? `: ${compactText(typeNode.getText(sf), 90)}` : "";
+}
+
+function getTsModifierPrefix(node: ts.Node): string {
+  if (!ts.canHaveModifiers(node)) return "";
+  const mods = ts.getModifiers(node);
+  if (!mods || mods.length === 0) return "";
+  const keep: string[] = [];
+  for (const m of mods) {
+    if (m.kind === ts.SyntaxKind.PrivateKeyword) keep.push("private");
+    else if (m.kind === ts.SyntaxKind.ProtectedKeyword) keep.push("protected");
+    else if (m.kind === ts.SyntaxKind.StaticKeyword) keep.push("static");
+    else if (m.kind === ts.SyntaxKind.AbstractKeyword) keep.push("abstract");
+    else if (m.kind === ts.SyntaxKind.AsyncKeyword) keep.push("async");
+  }
+  return keep.length > 0 ? `${keep.join(" ")} ` : "";
 }
 
 const EXT_TO_LANG: Record<string, string> = {
@@ -249,22 +299,17 @@ function parseTypeScriptOrJs(relPath: string, content: string, language: string)
     // Classes + methods + heritage (extends / implements)
     if (ts.isClassDeclaration(stmt) && stmt.name) {
       const className = stmt.name.text;
-      symbols.push({
-        name: className,
-        kind: "class",
-        line: startLine,
-        endLine,
-        exported: hasExportModifier(stmt),
-        signature: `class ${className}`,
-      });
-
+      const classTypeParams = formatTsTypeParams(stmt.typeParameters, sf);
+      const heritageParts: string[] = [];
       if (stmt.heritageClauses) {
         for (const hc of stmt.heritageClauses) {
           const kind: CodeEdgeKind =
             hc.token === ts.SyntaxKind.ExtendsKeyword ? "extends" : "implements";
+          const names: string[] = [];
           for (const t of hc.types) {
             const targetName = t.expression.getText(sf).trim();
             if (targetName) {
+              names.push(targetName);
               relations.push({
                 sourceSymbol: className,
                 targetRaw: targetName,
@@ -277,24 +322,87 @@ function parseTypeScriptOrJs(relPath: string, content: string, language: string)
               });
             }
           }
+          if (names.length > 0) {
+            heritageParts.push(`${kind} ${names.join(", ")}`);
+          }
         }
       }
 
+      const methodCount = stmt.members.filter(
+        (m) =>
+          ts.isMethodDeclaration(m) ||
+          ts.isGetAccessorDeclaration(m) ||
+          ts.isSetAccessorDeclaration(m)
+      ).length;
+      const heritageStr = heritageParts.length > 0 ? ` ${heritageParts.join(" ")}` : "";
+      symbols.push({
+        name: className,
+        kind: "class",
+        line: startLine,
+        endLine,
+        exported: hasExportModifier(stmt),
+        signature: compactText(
+          `${getTsModifierPrefix(stmt)}class ${className}${classTypeParams}${heritageStr} (${methodCount} methods)`
+        ),
+      });
+
       for (const member of stmt.members) {
+        if (ts.isConstructorDeclaration(member)) {
+          const fullCtor = `${className}.constructor`;
+          const params = formatTsParams(member.parameters, sf);
+          symbols.push({
+            name: fullCtor,
+            kind: "method",
+            line: lineOf(member.getStart(sf)),
+            endLine: lineOf(member.getEnd()),
+            exported: hasExportModifier(stmt),
+            parentClass: className,
+            signature: compactText(`${getTsModifierPrefix(member)}constructor(${params})`),
+          });
+          if (member.body) collectCalls(member.body, fullCtor);
+          continue;
+        }
         if (ts.isMethodDeclaration(member) && member.name) {
           const mName = member.name.getText(sf).replace(/^["']|["']$/g, "");
           if (mName) {
             const fullMethod = `${className}.${mName}`;
+            const modPrefix = getTsModifierPrefix(member);
+            const tParams = formatTsTypeParams(member.typeParameters, sf);
+            const params = formatTsParams(member.parameters, sf);
+            const ret = formatTsReturnType(member.type, sf);
             symbols.push({
               name: fullMethod,
               kind: "method",
               line: lineOf(member.getStart(sf)),
               endLine: lineOf(member.getEnd()),
-              exported: hasExportModifier(stmt),
+              exported: hasExportModifier(stmt) && !modPrefix.includes("private"),
               parentClass: className,
-              signature: `${className}.${mName}(...)`,
+              signature: compactText(`${modPrefix}${mName}${tParams}(${params})${ret}`),
             });
             if (member.body) collectCalls(member.body, fullMethod);
+          }
+          continue;
+        }
+        if (
+          (ts.isGetAccessorDeclaration(member) || ts.isSetAccessorDeclaration(member)) &&
+          member.name
+        ) {
+          const accName = member.name.getText(sf).replace(/^["']|["']$/g, "");
+          if (accName) {
+            const accKind = ts.isGetAccessorDeclaration(member) ? "get" : "set";
+            const fullAcc = `${className}.${accName}`;
+            const params = formatTsParams(member.parameters, sf);
+            const ret = formatTsReturnType(member.type, sf);
+            symbols.push({
+              name: fullAcc,
+              kind: "method",
+              line: lineOf(member.getStart(sf)),
+              endLine: lineOf(member.getEnd()),
+              exported: hasExportModifier(stmt),
+              parentClass: className,
+              signature: compactText(`${getTsModifierPrefix(member)}${accKind} ${accName}(${params})${ret}`),
+            });
+            if (member.body) collectCalls(member.body, fullAcc);
           }
         }
       }
@@ -304,19 +412,14 @@ function parseTypeScriptOrJs(relPath: string, content: string, language: string)
     // Interfaces
     if (ts.isInterfaceDeclaration(stmt)) {
       const iName = stmt.name.text;
-      symbols.push({
-        name: iName,
-        kind: "interface",
-        line: startLine,
-        endLine,
-        exported: hasExportModifier(stmt),
-        signature: `interface ${iName}`,
-      });
+      const iTypeParams = formatTsTypeParams(stmt.typeParameters, sf);
+      const extNames: string[] = [];
       if (stmt.heritageClauses) {
         for (const hc of stmt.heritageClauses) {
           for (const t of hc.types) {
             const targetName = t.expression.getText(sf).trim();
             if (targetName) {
+              extNames.push(targetName);
               relations.push({
                 sourceSymbol: iName,
                 targetRaw: targetName,
@@ -328,30 +431,53 @@ function parseTypeScriptOrJs(relPath: string, content: string, language: string)
           }
         }
       }
+      const memberNames = stmt.members
+        .map((m) => (m.name ? m.name.getText(sf).replace(/^["']|["']$/g, "") : ""))
+        .filter(Boolean);
+      const fieldsPreview =
+        memberNames.length > 0
+          ? ` { ${memberNames.slice(0, 6).join(", ")}${memberNames.length > 6 ? `, +${memberNames.length - 6}` : ""} }`
+          : "";
+      const extStr = extNames.length > 0 ? ` extends ${extNames.join(", ")}` : "";
+      symbols.push({
+        name: iName,
+        kind: "interface",
+        line: startLine,
+        endLine,
+        exported: hasExportModifier(stmt),
+        signature: compactText(`interface ${iName}${iTypeParams}${extStr}${fieldsPreview}`),
+      });
       continue;
     }
 
     // Type aliases & Enums
     if (ts.isTypeAliasDeclaration(stmt)) {
+      const tParams = formatTsTypeParams(stmt.typeParameters, sf);
+      const rhs = compactText(stmt.type.getText(sf), 140);
       symbols.push({
         name: stmt.name.text,
         kind: "type",
         line: startLine,
         endLine,
         exported: hasExportModifier(stmt),
-        signature: `type ${stmt.name.text}`,
+        signature: compactText(`type ${stmt.name.text}${tParams} = ${rhs}`),
       });
       continue;
     }
 
     if (ts.isEnumDeclaration(stmt)) {
+      const members = stmt.members.map((m) => m.name.getText(sf)).slice(0, 6);
+      const preview =
+        members.length > 0
+          ? ` { ${members.join(", ")}${stmt.members.length > 6 ? `, +${stmt.members.length - 6}` : ""} }`
+          : "";
       symbols.push({
         name: stmt.name.text,
         kind: "enum",
         line: startLine,
         endLine,
         exported: hasExportModifier(stmt),
-        signature: `enum ${stmt.name.text}`,
+        signature: compactText(`enum ${stmt.name.text}${preview}`),
       });
       continue;
     }
@@ -359,14 +485,17 @@ function parseTypeScriptOrJs(relPath: string, content: string, language: string)
     // Functions
     if (ts.isFunctionDeclaration(stmt) && stmt.name) {
       const fName = stmt.name.text;
-      const params = stmt.parameters.map((p) => p.name.getText(sf)).join(", ");
+      const modPrefix = getTsModifierPrefix(stmt);
+      const tParams = formatTsTypeParams(stmt.typeParameters, sf);
+      const params = formatTsParams(stmt.parameters, sf);
+      const ret = formatTsReturnType(stmt.type, sf);
       symbols.push({
         name: fName,
         kind: "function",
         line: startLine,
         endLine,
         exported: hasExportModifier(stmt),
-        signature: `function ${fName}(${params})`,
+        signature: compactText(`${modPrefix}function ${fName}${tParams}(${params})${ret}`),
       });
       if (stmt.body) collectCalls(stmt.body, fName);
       continue;
@@ -382,13 +511,24 @@ function parseTypeScriptOrJs(relPath: string, content: string, language: string)
         const isFn =
           init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init));
         if (exported || isFn) {
+          let sig: string;
+          if (isFn) {
+            const modPrefix = getTsModifierPrefix(init);
+            const tParams = formatTsTypeParams(init.typeParameters, sf);
+            const params = formatTsParams(init.parameters, sf);
+            const ret = formatTsReturnType(init.type, sf);
+            sig = compactText(`const ${vName} = ${modPrefix}${tParams}(${params})${ret} => …`);
+          } else {
+            const typeAnn = decl.type ? `: ${compactText(decl.type.getText(sf), 100)}` : "";
+            sig = compactText(`const ${vName}${typeAnn}`);
+          }
           symbols.push({
             name: vName,
             kind: isFn ? "function" : vName.endsWith("Schema") ? "schema" : "const",
             line: startLine,
             endLine,
             exported,
-            signature: isFn ? `const ${vName} = (...) =>` : `const ${vName}`,
+            signature: sig,
           });
           if (isFn && init.body) {
             collectCalls(init.body, vName);
@@ -398,7 +538,7 @@ function parseTypeScriptOrJs(relPath: string, content: string, language: string)
     }
   }
 
-  return { language, totalLines, symbols, relations };
+  return { version: PARSER_VERSION, language, totalLines, symbols, relations };
 }
 
 function parsePython(relPath: string, content: string): ParsedFileData {
@@ -406,9 +546,14 @@ function parsePython(relPath: string, content: string): ParsedFileData {
   const symbols: ParsedSymbol[] = [];
   const relations: ParsedRelation[] = [];
 
+  let currentClass: string | undefined;
+
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
     const lineNum = i + 1;
+    if (line.trim() && !line.startsWith(" ") && !line.startsWith("\t")) {
+      currentClass = undefined;
+    }
 
     const fromImp = line.match(/^\s*from\s+([A-Za-z0-9_.]+)\s+import\s+(.+)$/);
     if (fromImp?.[1]) {
@@ -434,13 +579,14 @@ function parsePython(relPath: string, content: string): ParsedFileData {
 
     const cls = line.match(/^class\s+([A-Za-z_][A-Za-z0-9_]*)(?:\(([^)]*)\))?:/);
     if (cls?.[1]) {
+      currentClass = cls[1];
       symbols.push({
         name: cls[1],
         kind: "class",
         line: lineNum,
         endLine: lineNum,
         exported: !cls[1].startsWith("_"),
-        signature: `class ${cls[1]}`,
+        signature: compactText(cls[2] ? `class ${cls[1]}(${cls[2].trim()})` : `class ${cls[1]}`),
       });
       if (cls[2]) {
         for (const base of cls[2].split(",").map((s) => s.trim()).filter(Boolean)) {
@@ -456,20 +602,27 @@ function parsePython(relPath: string, content: string): ParsedFileData {
       continue;
     }
 
-    const fn = line.match(/^(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)/);
-    if (fn?.[1]) {
+    const fn = line.match(
+      /^(\s*)(async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)(?:\s*->\s*([^:]+))?:/
+    );
+    if (fn?.[3]) {
+      const indent = fn[1] ?? "";
+      const isMethod = indent.length > 0 && Boolean(currentClass);
+      const asyncStr = fn[2] ? "async " : "";
+      const retStr = fn[5] ? ` -> ${fn[5].trim()}` : "";
       symbols.push({
-        name: fn[1],
-        kind: "function",
+        name: isMethod ? `${currentClass}.${fn[3]}` : fn[3],
+        kind: isMethod ? "method" : "function",
         line: lineNum,
         endLine: lineNum,
-        exported: !fn[1].startsWith("_"),
-        signature: `def ${fn[1]}(${fn[2]?.trim() ?? ""})`,
+        exported: !fn[3].startsWith("_"),
+        parentClass: isMethod ? currentClass : undefined,
+        signature: compactText(`${asyncStr}def ${fn[3]}(${fn[4]?.trim() ?? ""})${retStr}`),
       });
     }
   }
 
-  return { language: "python", totalLines: lines.length, symbols, relations };
+  return { version: PARSER_VERSION, language: "python", totalLines: lines.length, symbols, relations };
 }
 
 function parseGo(relPath: string, content: string): ParsedFileData {
@@ -503,20 +656,27 @@ function parseGo(relPath: string, content: string): ParsedFileData {
       });
     }
 
-    const fn = line.match(/^func\s+(?:\([^)]*\)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(/);
-    if (fn?.[1]) {
+    const fn = line.match(/^func\s+(?:\(([^)]*)\)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)(.*)$/);
+    if (fn?.[2]) {
+      const receiver = fn[1]?.trim();
+      const params = fn[3]?.trim() ?? "";
+      const retRaw = (fn[4] ?? "").replace(/\{.*$/, "").trim();
+      const receiverType = receiver ? receiver.split(/\s+/).pop()?.replace(/^\*/, "") : undefined;
       symbols.push({
-        name: fn[1],
-        kind: "function",
+        name: receiverType ? `${receiverType}.${fn[2]}` : fn[2],
+        kind: receiverType ? "method" : "function",
         line: lineNum,
         endLine: lineNum,
-        exported: /^[A-Z]/.test(fn[1]),
-        signature: `func ${fn[1]}(...)`,
+        exported: /^[A-Z]/.test(fn[2]),
+        parentClass: receiverType,
+        signature: compactText(
+          `func ${receiver ? `(${receiver}) ` : ""}${fn[2]}(${params})${retRaw ? ` ${retRaw}` : ""}`
+        ),
       });
     }
   }
 
-  return { language: "go", totalLines: lines.length, symbols, relations };
+  return { version: PARSER_VERSION, language: "go", totalLines: lines.length, symbols, relations };
 }
 
 function parseRust(relPath: string, content: string): ParsedFileData {
@@ -538,23 +698,27 @@ function parseRust(relPath: string, content: string): ParsedFileData {
       });
     }
 
-    const item = line.match(/^\s*(pub\s+)?(?:async\s+)?(fn|struct|enum|trait)\s+([A-Za-z_][A-Za-z0-9_]*)/);
-    if (item?.[2] && item[3]) {
+    const item = line.match(
+      /^\s*(pub(?:\([^)]*\))?\s+)?(async\s+)?(fn|struct|enum|trait)\s+([A-Za-z_][A-Za-z0-9_]*)(.*)$/
+    );
+    if (item?.[3] && item[4]) {
       const kind: CodeSymbolKind =
-        item[2] === "fn"
+        item[3] === "fn"
           ? "function"
-          : item[2] === "enum"
+          : item[3] === "enum"
             ? "enum"
-            : item[2] === "trait"
+            : item[3] === "trait"
               ? "interface"
               : "class";
+      const rest = (item[5] ?? "").replace(/\{.*$/, "").trim();
+      const sigPrefix = `${item[1] ? "pub " : ""}${item[2] ? "async " : ""}${item[3]} ${item[4]}`;
       symbols.push({
-        name: item[3],
+        name: item[4],
         kind,
         line: lineNum,
         endLine: lineNum,
         exported: Boolean(item[1]),
-        signature: `${item[2]} ${item[3]}`,
+        signature: compactText(item[3] === "fn" && rest ? `${sigPrefix}${rest}` : sigPrefix),
       });
     }
 
@@ -570,7 +734,7 @@ function parseRust(relPath: string, content: string): ParsedFileData {
     }
   }
 
-  return { language: "rust", totalLines: lines.length, symbols, relations };
+  return { version: PARSER_VERSION, language: "rust", totalLines: lines.length, symbols, relations };
 }
 
 function parseSqlOrPrisma(relPath: string, content: string, language: string): ParsedFileData {
@@ -633,7 +797,7 @@ function parseSqlOrPrisma(relPath: string, content: string, language: string): P
     }
   }
 
-  return { language, totalLines: lines.length, symbols, relations };
+  return { version: PARSER_VERSION, language, totalLines: lines.length, symbols, relations };
 }
 
 function parseMarkdownOrConfig(relPath: string, content: string, language: string): ParsedFileData {
@@ -679,7 +843,7 @@ function parseMarkdownOrConfig(relPath: string, content: string, language: strin
     });
   }
 
-  return { language, totalLines: lines.length, symbols, relations };
+  return { version: PARSER_VERSION, language, totalLines: lines.length, symbols, relations };
 }
 
 function parseFileContent(relPath: string, content: string, language: string): ParsedFileData {
@@ -781,8 +945,11 @@ export class CodeGraphService {
       const hit = cached.get(file.relPath);
       if (hit && Math.abs(hit.mtimeMs - file.mtimeMs) < 2 && hit.size === file.size) {
         try {
-          parsedByFile.set(file.relPath, JSON.parse(hit.parsedJson) as ParsedFileData);
-          continue;
+          const parsedHit = JSON.parse(hit.parsedJson) as ParsedFileData;
+          if (parsedHit.version === PARSER_VERSION) {
+            parsedByFile.set(file.relPath, parsedHit);
+            continue;
+          }
         } catch {
           // fall through to re-parse
         }
@@ -1049,18 +1216,36 @@ export class CodeGraphService {
     return { overview, nodes, edges };
   }
 
-  findSymbols(
+  findSymbolsDetailed(
     rootPath: string,
-    query: string,
-    kind?: CodeSymbolKind,
-    limit = 40
-  ): CodeSymbolNode[] {
+    opts?: {
+      query?: string;
+      kind?: CodeSymbolKind;
+      file?: string;
+      exportedOnly?: boolean;
+      limit?: number;
+      offset?: number;
+    }
+  ): {
+    symbols: CodeSymbolNode[];
+    totalMatches: number;
+    offset: number;
+    limit: number;
+    truncated: boolean;
+    hasMore: boolean;
+  } {
     const graph = this.buildGraph(rootPath, { view: "symbols" });
-    const q = query.trim().toLowerCase();
-    return graph.nodes
+    const q = (opts?.query ?? "").trim().toLowerCase();
+    const fileFilter = (opts?.file ?? "").trim().replace(/\\/g, "/").toLowerCase();
+    const limit = Math.max(1, Math.min(100, opts?.limit ?? 35));
+    const offset = Math.max(0, opts?.offset ?? 0);
+
+    const matched = graph.nodes
       .filter((n) => {
-        if (kind && n.kind !== kind) return false;
-        if (!q) return n.kind !== "file";
+        if (opts?.kind && n.kind !== opts.kind) return false;
+        if (opts?.exportedOnly && !n.exported) return false;
+        if (fileFilter && !n.filePath.toLowerCase().includes(fileFilter)) return false;
+        if (!q) return opts?.kind ? true : n.kind !== "file";
         return (
           n.name.toLowerCase().includes(q) ||
           n.filePath.toLowerCase().includes(q) ||
@@ -1071,9 +1256,32 @@ export class CodeGraphService {
         const aExact = a.name.toLowerCase() === q ? 1 : 0;
         const bExact = b.name.toLowerCase() === q ? 1 : 0;
         if (aExact !== bExact) return bExact - aExact;
-        return b.degree - a.degree;
-      })
-      .slice(0, limit);
+        const aSuffix = q && a.name.toLowerCase().endsWith(`.${q}`) ? 1 : 0;
+        const bSuffix = q && b.name.toLowerCase().endsWith(`.${q}`) ? 1 : 0;
+        if (aSuffix !== bSuffix) return bSuffix - aSuffix;
+        return b.degree - a.degree || a.filePath.localeCompare(b.filePath) || a.line - b.line;
+      });
+
+    const symbols = matched.slice(offset, offset + limit);
+    const totalMatches = matched.length;
+    const hasMore = offset + symbols.length < totalMatches;
+    return {
+      symbols,
+      totalMatches,
+      offset,
+      limit,
+      truncated: hasMore || offset > 0,
+      hasMore,
+    };
+  }
+
+  findSymbols(
+    rootPath: string,
+    query: string,
+    kind?: CodeSymbolKind,
+    limit = 40
+  ): CodeSymbolNode[] {
+    return this.findSymbolsDetailed(rootPath, { query, kind, limit }).symbols;
   }
 
   getImpact(rootPath: string, targetQuery: string, maxHops = 2): CodeImpactResult | null {

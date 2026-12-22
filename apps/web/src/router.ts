@@ -4,6 +4,7 @@ export type NavTab =
   | "vault"
   | "agents"
   | "skills"
+  | "forge"
   | "mcp"
   | "cron"
   | "channels"
@@ -21,6 +22,7 @@ export type ProjectExplorerTab =
 
 export type VaultViewMode = "editor" | "graph" | "split";
 export type SettingsSection = "general" | "windows" | "voice" | "system";
+export type SkillsSection = "skills" | "forge";
 
 export interface GladosRoute {
   tab: NavTab;
@@ -31,6 +33,8 @@ export interface GladosRoute {
   vaultMode?: VaultViewMode;
   agentName?: string;
   settingsSection?: SettingsSection;
+  skillsSection?: SkillsSection;
+  forgeToolName?: string;
 }
 
 const VALID_PROJECT_TABS = new Set<ProjectExplorerTab>([
@@ -57,6 +61,7 @@ const TAB_TITLES: Record<NavTab, string> = {
   vault: "Vault",
   agents: "Agentes",
   skills: "Skills",
+  forge: "Tool Forge",
   mcp: "MCP",
   cron: "Rutinas",
   channels: "Canales",
@@ -134,8 +139,24 @@ export function parseGladosRoute(pathname: string, search = ""): GladosRoute {
     };
   }
 
+  if (head === "forge") {
+    return {
+      tab: "forge",
+      forgeToolName: segments[1] || undefined,
+    };
+  }
+
+  if (head === "skills") {
+    if (segments[1]?.toLowerCase() === "forge") {
+      return {
+        tab: "forge",
+        forgeToolName: segments[2] || undefined,
+      };
+    }
+    return { tab: "skills", skillsSection: "skills" };
+  }
+
   if (
-    head === "skills" ||
     head === "mcp" ||
     head === "cron" ||
     head === "channels" ||
@@ -187,6 +208,14 @@ export function buildGladosUrl(route: GladosRoute): string {
       return route.agentName
         ? `/agents/${encodeURIComponent(route.agentName)}`
         : "/agents";
+
+    case "forge":
+      return route.forgeToolName
+        ? `/forge/${encodeURIComponent(route.forgeToolName)}`
+        : "/forge";
+
+    case "skills":
+      return "/skills";
 
     case "settings":
       return route.settingsSection && route.settingsSection !== "general"

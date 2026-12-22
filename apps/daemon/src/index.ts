@@ -20,6 +20,7 @@ import { HitlGate } from "./engine/hitl.js";
 import { UserInputGate } from "./engine/user-input.js";
 import { ToolResultStore } from "./engine/tool-result-store.js";
 import { ToolCatalog } from "./tools/catalog.js";
+import { ToolForgeService } from "./tools/forge.js";
 import { SessionCompactor } from "./engine/compactor.js";
 import { ProjectManager } from "./projects/manager.js";
 import { CheckpointManager } from "./engine/checkpoints.js";
@@ -94,6 +95,7 @@ export function startGladosDaemon(options?: {
   const standardsService = new ProjectStandardsService(paths.homeDir);
   const codeGraphService = new CodeGraphService(database);
   const workflowEngine = new WorkflowEngine(paths.homeDir, database, modelCatalog);
+  const toolForge = new ToolForgeService(paths.homeDir, vault);
   const janitor = new JanitorService(paths, configStore, database, projectManager);
   janitor.startAutoSchedule();
   const reactEngine = new ReactEngine(
@@ -120,6 +122,7 @@ export function startGladosDaemon(options?: {
   toolCatalog.setCodeGraphService(codeGraphService);
   toolCatalog.setWorkflowEngine(workflowEngine);
   toolCatalog.setUserInputGate(userInputGate);
+  toolCatalog.setToolForge(toolForge);
 
   // Locate compiled web SPA (works in both src/ and dist/ execution)
   const webDistCandidates = [
@@ -217,6 +220,7 @@ export function startGladosDaemon(options?: {
     workflowEngine,
     reactEngine,
     toolCatalog,
+    toolForge,
     hitlGate,
     userInputGate,
     stt,

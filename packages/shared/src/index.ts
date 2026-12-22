@@ -613,6 +613,86 @@ export const AskUserResponseSchema = z.object({
 export type AskUserResponse = z.infer<typeof AskUserResponseSchema>;
 
 // ============================================================================
+// Tool Forge — Dynamic Agent-Created Sandboxed Tools (Phase 25)
+// ============================================================================
+
+export const ForgedToolCapabilitySchema = z.enum([
+  "crypto",
+  "fs_read",
+  "fs_write",
+  "http_get",
+  "http_post",
+  "vault_read",
+  "vault_write",
+]);
+export type ForgedToolCapability = z.infer<typeof ForgedToolCapabilitySchema>;
+
+export const ForgedToolStatusSchema = z.enum(["draft", "approved", "disabled"]);
+export type ForgedToolStatus = z.infer<typeof ForgedToolStatusSchema>;
+
+export const ForgedToolTestCaseSchema = z.object({
+  name: z.string().min(1),
+  args: z.record(z.string(), z.unknown()).default({}),
+  expectContains: z.string().optional(),
+  expectJsonKey: z.string().optional(),
+  expectError: z.boolean().optional(),
+});
+export type ForgedToolTestCase = z.infer<typeof ForgedToolTestCaseSchema>;
+
+export const ForgedToolTestResultSchema = z.object({
+  name: z.string(),
+  passed: z.boolean(),
+  durationMs: z.number().nonnegative(),
+  output: z.string().optional(),
+  error: z.string().optional(),
+});
+export type ForgedToolTestResult = z.infer<typeof ForgedToolTestResultSchema>;
+
+export const ForgedToolTestSummarySchema = z.object({
+  ranAt: z.string(),
+  passed: z.number().int().nonnegative(),
+  total: z.number().int().nonnegative(),
+  allPassed: z.boolean(),
+  results: z.array(ForgedToolTestResultSchema),
+});
+export type ForgedToolTestSummary = z.infer<typeof ForgedToolTestSummarySchema>;
+
+export const ForgedToolDefinitionSchema = z.object({
+  name: z
+    .string()
+    .regex(/^[a-z0-9][a-z0-9_-]*$/, "Use lowercase alphanumeric, hyphens, or underscores"),
+  fullName: z.string(),
+  description: z.string().min(1),
+  parametersSchema: z.record(z.string(), z.unknown()).default({
+    type: "object",
+    properties: {},
+  }),
+  code: z.string().min(1),
+  capabilities: z.array(ForgedToolCapabilitySchema).default([]),
+  readOnly: z.boolean().default(true),
+  requiresApproval: z.boolean().default(false),
+  status: ForgedToolStatusSchema.default("draft"),
+  scope: z.enum(["global", "project"]).default("global"),
+  testCases: z.array(ForgedToolTestCaseSchema).default([]),
+  lastTestSummary: ForgedToolTestSummarySchema.optional(),
+  createdBy: z.enum(["agent", "user"]).default("user"),
+  filePath: z.string().optional(),
+  updatedAt: z.string().optional(),
+});
+export type ForgedToolDefinition = z.infer<typeof ForgedToolDefinitionSchema>;
+
+export const ForgedToolExecutionLogSchema = z.object({
+  id: z.string(),
+  toolName: z.string(),
+  argsPreview: z.string(),
+  ok: z.boolean(),
+  outputPreview: z.string(),
+  durationMs: z.number().nonnegative(),
+  createdAt: z.string(),
+});
+export type ForgedToolExecutionLog = z.infer<typeof ForgedToolExecutionLogSchema>;
+
+// ============================================================================
 // Artifacts / Live Canvas (Phase 13)
 // ============================================================================
 
@@ -1204,6 +1284,7 @@ export const ToolDescriptorSchema = z.object({
     "plan",
     "code",
     "workflows",
+    "forged",
   ]),
   readOnly: z.boolean(),
   requiresApproval: z.boolean(),
