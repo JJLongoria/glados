@@ -426,6 +426,20 @@ export class GladosDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_plan_versions_plan_ver
         ON plan_versions(plan_id, version DESC);
+
+      CREATE TABLE IF NOT EXISTS code_graph_files (
+        root_path TEXT NOT NULL,
+        file_path TEXT NOT NULL,
+        mtime_ms REAL NOT NULL,
+        size INTEGER NOT NULL,
+        language TEXT NOT NULL,
+        parsed_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (root_path, file_path)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_code_graph_files_root
+        ON code_graph_files(root_path);
     `);
 
     // Idempotent column migrations for existing SQLite databases
@@ -2347,6 +2361,78 @@ export class GladosDatabase {
   deletePlan(planId: string): boolean {
     const res = this.db.prepare(`DELETE FROM session_plans WHERE id = ?`).run(planId);
     return Number(res.changes) > 0;
+  }
+
+  // ==========================================================================
+  // Code Graph Incremental File Cache (Phase 20)
+  // ==========================================================================
+
+  listCachedCodeFiles(rootPath: string): Map<
+    string,
+    { mtimeMs: number; size: number; language: string; parsedJson: string }
+  > {
+    const rows = this.db
+      .prepare(
+        `SELECT file_path, mtime_ms, size, language, parsed_json
+         FROM code_graph_files
+         WHERE root_path = ?`
+      )
+      .all(rootPath) as unknown as Array<{
+      file_path: string;
+      mtime_ms: number;
+      size: number;
+      language: string;
+      parsed_json: string;
+    }>;
+    const map = new Map<
+      string,
+      { mtimeMs: number; size: number; language: string; parsedJson: string }
+    >();
+    for (const r of rows) {
+      map.set(r.file_path, {
+        mtimeMs: Number(r.mtime_ms),
+        size: Number(r.size),
+        language: r.language,
+        parsedJson: r.parsed_json,
+      });
+    }
+    return map;
+  }
+
+  upsertCachedCodeFile(input: {
+    rootPath: string;
+    filePath: string;
+    mtimeMs: number;
+    size: number;
+    language: string;
+    parsedJson: string;
+  }): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO code_graph_files
+         (root_path, file_path, mtime_ms, size, language, parsed_json, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        input.rootPath,
+        input.filePath,
+        input.mtimeMs,
+        input.size,
+        input.language,
+        input.parsedJson,
+        now
+      );
+  }
+
+  deleteCachedCodeFile(rootPath: string, filePath: string): void {
+    this.db
+      .prepare(`DELETE FROM code_graph_files WHERE root_path = ? AND file_path = ?`)
+      .run(rootPath, filePath);
+  }
+
+  clearCachedCodeGraph(rootPath: string): void {
+    this.db.prepare(`DELETE FROM code_graph_files WHERE root_path = ?`).run(rootPath);
   }
 }
 

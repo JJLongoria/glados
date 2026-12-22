@@ -27,6 +27,7 @@ import {
   Loader2,
   MessageSquare,
   Minus,
+  Network,
   PanelLeftClose,
   PanelLeftOpen,
   Pencil,
@@ -45,6 +46,8 @@ import {
 import type {
   AgentDefinition,
   ChatSession,
+  CodeDiagnostic,
+  CodeGraphSnapshot,
   GladosConfig,
   ProjectDefinition,
   ProjectFilePreview,
@@ -61,6 +64,7 @@ import { ChatView } from "./ChatView.js";
 import { RichMarkdown } from "../components/RichMarkdown.js";
 import { CodeFileEditor } from "../components/CodeFileEditor.js";
 import { GitDiffViewer } from "../components/GitDiffViewer.js";
+import { CodeGraphCanvas } from "../components/CodeGraphCanvas.js";
 
 interface ProjectsViewProps {
   config: GladosConfig;
@@ -158,7 +162,7 @@ export function ProjectsView({
   // Active Project Workspace Explorer state (VSCode-style Activity Bar + single drawer)
   const [explorerOpen, setExplorerOpen] = useState(true);
   const [explorerTab, setExplorerTab] = useState<
-    "threads" | "files" | "instructions" | "git" | "standards"
+    "threads" | "files" | "instructions" | "git" | "graph" | "standards"
   >("files");
   const [projectSessions, setProjectSessions] = useState<ChatSession[]>([]);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
@@ -240,6 +244,15 @@ export function ProjectsView({
   const [permDenyDraft, setPermDenyDraft] = useState("");
   const [savingPerms, setSavingPerms] = useState(false);
   const [standardsMsg, setStandardsMsg] = useState<string | null>(null);
+
+  // Phase 20: Code Graph & Diagnostics state
+  const [codeGraph, setCodeGraph] = useState<CodeGraphSnapshot | null>(null);
+  const [codeGraphLoading, setCodeGraphLoading] = useState(false);
+  const [codeGraphView, setCodeGraphView] = useState<"files" | "symbols">("files");
+  const [codeGraphOpen, setCodeGraphOpen] = useState(false);
+  const [diagnostics, setDiagnostics] = useState<CodeDiagnostic[] | null>(null);
+  const [diagnosticsRunner, setDiagnosticsRunner] = useState<string>("");
+  const [diagnosticsLoading, setDiagnosticsLoading] = useState(false);
 
   // Inject file mentions / prompts into the embedded project ChatView
   const [injectTextReq, setInjectTextReq] = useState<{ text: string; nonce: number } | null>(null);
@@ -346,6 +359,39 @@ export function ProjectsView({
     }
   }, []);
 
+  const loadCodeGraph = useCallback(
+    async (projectId: string, opts?: { refresh?: boolean; view?: "files" | "symbols" }) => {
+      const view = opts?.view ?? codeGraphView;
+      setCodeGraphLoading(true);
+      try {
+        const res = await api.getProjectCodeGraph(projectId, {
+          refresh: opts?.refresh,
+          view,
+        });
+        setCodeGraph(res.graph);
+      } catch {
+        setCodeGraph(null);
+      } finally {
+        setCodeGraphLoading(false);
+      }
+    },
+    [codeGraphView]
+  );
+
+  const handleRunDiagnostics = async () => {
+    if (!activeProject || diagnosticsLoading) return;
+    setDiagnosticsLoading(true);
+    try {
+      const res = await api.getProjectDiagnostics(activeProject.id);
+      setDiagnostics(res.diagnostics);
+      setDiagnosticsRunner(res.runner);
+    } catch {
+      setDiagnostics([]);
+    } finally {
+      setDiagnosticsLoading(false);
+    }
+  };
+
   const handleToggleTrust = async () => {
     if (!activeProject || !standards || togglingTrust) return;
     setTogglingTrust(true);
@@ -431,6 +477,9 @@ export function ProjectsView({
     setRemoteUrlDraft("");
     setCreatingBranch(false);
     setNewBranchDraft("");
+    setCodeGraph(null);
+    setCodeGraphOpen(false);
+    setDiagnostics(null);
     void loadDir(activeProject.id, "");
     void loadInstructions(activeProject.id);
     void loadGit(activeProject.id);
@@ -656,6 +705,7 @@ export function ProjectsView({
     if (!activeProject) return;
     setLoadingFile(true);
     setActiveDiff(null);
+    setCodeGraphOpen(false);
     setFileSaveMsg(null);
     try {
       const res = await api.readProjectFile(activeProject.id, relPath);
@@ -700,6 +750,7 @@ export function ProjectsView({
     if (!activeProject) return;
     setLoadingDiff(true);
     setPreviewFile(null);
+    setCodeGraphOpen(false);
     setFileSaveMsg(null);
     try {
       const res = await api.getProjectGitDiff(activeProject.id, relPath, staged);
@@ -1804,6 +1855,12 @@ export function ProjectsView({
                   badgeCount: changesCount,
                 },
                 {
+                  id: "graph",
+                  label: "Grafo de Código y Diagnósticos AST",
+                  icon: Network,
+                  badgeCount: codeGraph?.overview.fileCount ?? 0,
+                },
+                {
                   id: "standards",
                   label: "Estándares agénticos, Permisos y Hooks",
                   icon: ShieldCheck,
@@ -1828,6 +1885,13 @@ export function ProjectsView({
                         void loadStandards(activeProject.id);
                       } else if (item.id === "git") {
                         void loadGit(activeProject.id);
+                      } else if (item.id === "graph") {
+                        setPreviewFile(null);
+                        setActiveDiff(null);
+                        setCodeGraphOpen(true);
+                        if (!codeGraph) {
+                          void loadCodeGraph(activeProject.id);
+                        }
                       }
                     }
                   }}
@@ -1868,7 +1932,9 @@ export function ProjectsView({
                         ? "Contexto"
                         : explorerTab === "git"
                           ? "Control de código (Git)"
-                          : "Estándares agénticos"}
+                          : explorerTab === "graph"
+                            ? "Grafo de Código"
+                            : "Estándares agénticos"}
                 </span>
                 <div className="flex items-center gap-0.5 shrink-0">
                   {explorerTab === "files" && (
@@ -2613,6 +2679,154 @@ export function ProjectsView({
                 </div>
               )}
 
+              {/* Tab 3.5: Code Graph Overview, Hubs & Diagnostics (Phase 20) */}
+              {explorerTab === "graph" && (
+                <div className="flex-1 overflow-y-auto p-3 space-y-4 text-xs">
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPreviewFile(null);
+                        setActiveDiff(null);
+                        setCodeGraphOpen(true);
+                        if (!codeGraph) void loadCodeGraph(activeProject.id);
+                      }}
+                      className="flex-1 py-1.5 px-2.5 rounded-lg bg-[#162336] hover:bg-[#1e304a] border border-cyan-700/50 text-cyan-100 text-[11px] font-medium flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Network className="w-3.5 h-3.5 text-[#00c8ff]" />
+                      {codeGraphOpen ? "Grafo abierto" : "Abrir Grafo visual"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={codeGraphLoading}
+                      onClick={() => void loadCodeGraph(activeProject.id, { refresh: true })}
+                      title="Re-indexar grafo completo"
+                      className="p-1.5 rounded-lg bg-[#151c29] hover:bg-[#1e283b] border border-[#252e40] text-slate-300 hover:text-white cursor-pointer disabled:opacity-40"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${codeGraphLoading ? "animate-spin" : ""}`} />
+                    </button>
+                  </div>
+
+                  {codeGraphLoading && !codeGraph ? (
+                    <div className="py-6 flex items-center justify-center text-slate-400">
+                      <Loader2 className="w-4 h-4 animate-spin mr-2 text-[#00c8ff]" />
+                      Indexando AST…
+                    </div>
+                  ) : codeGraph ? (
+                    <>
+                      <div className="grid grid-cols-3 gap-1.5 text-center">
+                        <div className="p-2 rounded-lg bg-[#11151e] border border-[#1f283a]">
+                          <div className="text-sm font-mono font-bold text-white">
+                            {codeGraph.overview.fileCount}
+                          </div>
+                          <div className="text-[9px] text-slate-400 uppercase">Archivos</div>
+                        </div>
+                        <div className="p-2 rounded-lg bg-[#11151e] border border-[#1f283a]">
+                          <div className="text-sm font-mono font-bold text-cyan-300">
+                            {codeGraph.overview.symbolCount}
+                          </div>
+                          <div className="text-[9px] text-slate-400 uppercase">Símbolos</div>
+                        </div>
+                        <div className="p-2 rounded-lg bg-[#11151e] border border-[#1f283a]">
+                          <div className="text-sm font-mono font-bold text-[#ff8c1a]">
+                            {codeGraph.overview.edgeCount}
+                          </div>
+                          <div className="text-[9px] text-slate-400 uppercase">Aristas</div>
+                        </div>
+                      </div>
+
+                      {/* Architectural Hubs */}
+                      <div className="space-y-1.5">
+                        <div className="text-[10px] uppercase tracking-wider text-amber-300/90">
+                          Hubs críticos (más importados)
+                        </div>
+                        <div className="space-y-1">
+                          {codeGraph.overview.hubs.slice(0, 8).map((hub) => (
+                            <button
+                              key={hub.id}
+                              type="button"
+                              onClick={() => void handleOpenFile(hub.filePath)}
+                              className="w-full px-2 py-1.5 rounded-md bg-[#11151e] hover:bg-[#192235] border border-[#1f283a] flex items-center justify-between gap-2 text-left cursor-pointer"
+                              title={`Abrir ${hub.filePath} en el editor`}
+                            >
+                              <span className="font-mono text-[11px] text-slate-200 truncate">
+                                {hub.filePath}
+                              </span>
+                              <span className="text-[10px] font-mono text-cyan-300 shrink-0">
+                                ←{hub.inDegree}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {/* Modules / Communities */}
+                      <div className="space-y-1.5">
+                        <div className="text-[10px] uppercase tracking-wider text-slate-500">
+                          Módulos ({codeGraph.overview.communities.length})
+                        </div>
+                        <div className="space-y-1">
+                          {codeGraph.overview.communities.slice(0, 10).map((c) => (
+                            <div
+                              key={c.id}
+                              className="px-2 py-1 rounded-md bg-[#0f141e] border border-[#1b2334] flex items-center justify-between gap-2 text-[11px]"
+                            >
+                              <span className="font-mono text-slate-300 truncate">{c.label}</span>
+                              <span className="text-[10px] font-mono text-slate-500 shrink-0">
+                                {c.fileCount}f · {c.symbolCount}s
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    </>
+                  ) : null}
+
+                  {/* Diagnostics Runner (tsc --noEmit) */}
+                  <div className="pt-2 border-t border-[#1e2638] space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] uppercase tracking-wider text-slate-400">
+                        Diagnósticos de tipos
+                      </span>
+                      <button
+                        type="button"
+                        disabled={diagnosticsLoading}
+                        onClick={() => void handleRunDiagnostics()}
+                        className="px-2 py-1 rounded bg-[#161e2e] hover:bg-[#1f2c42] border border-[#2a3854] text-[10px] text-cyan-200 flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                      >
+                        {diagnosticsLoading && <Loader2 className="w-3 h-3 animate-spin" />}
+                        Analizar
+                      </button>
+                    </div>
+                    {diagnostics !== null && (
+                      diagnostics.length === 0 ? (
+                        <div className="px-2.5 py-2 rounded-lg bg-emerald-950/35 border border-emerald-700/50 text-[11px] text-emerald-200">
+                          0 errores detectados ({diagnosticsRunner || "tsc"}).
+                        </div>
+                      ) : (
+                        <div className="space-y-1 max-h-48 overflow-y-auto">
+                          {diagnostics.slice(0, 20).map((d, i) => (
+                            <button
+                              key={`${d.filePath}:${d.line}:${i}`}
+                              type="button"
+                              onClick={() => void handleOpenFile(d.filePath)}
+                              className="w-full p-2 rounded-lg bg-red-950/30 hover:bg-red-950/50 border border-red-800/50 text-left space-y-0.5 cursor-pointer"
+                            >
+                              <div className="font-mono text-[10px] text-red-200 truncate">
+                                {d.filePath}:{d.line} {d.code ? `(${d.code})` : ""}
+                              </div>
+                              <div className="text-[10px] text-slate-300 line-clamp-2">
+                                {d.message}
+                              </div>
+                            </button>
+                          ))}
+                        </div>
+                      )
+                    )}
+                  </div>
+                </div>
+              )}
+
               {/* Tab 4: Open Agentic Standards (.glados, .claude, .agents, .gemini, .cursor, .mcp.json, Permissions & Hooks) */}
               {explorerTab === "standards" && (
                 <div className="flex-1 overflow-y-auto p-3 space-y-4 text-xs">
@@ -3058,13 +3272,14 @@ export function ProjectsView({
                 if (open) {
                   setPreviewFile(null);
                   setActiveDiff(null);
+                  setCodeGraphOpen(false);
                 }
               }}
             />
           </div>
 
-          {/* Right Resizable Inspector Drawer: CodeMirror 6 File Editor OR Git Diff Viewer */}
-          {(previewFile || loadingFile || activeDiff || loadingDiff) && (
+          {/* Right Resizable Inspector Drawer: CodeMirror 6 File Editor, Git Diff Viewer OR Code Graph */}
+          {(previewFile || loadingFile || activeDiff || loadingDiff || codeGraphOpen) && (
             <>
               <div
                 onMouseDown={(e) => {
@@ -3090,6 +3305,31 @@ export function ProjectsView({
                   <div className="flex-1 flex items-center justify-center text-xs text-slate-400">
                     <Loader2 className="w-4 h-4 animate-spin mr-2 text-[#00c8ff]" />
                     {loadingDiff ? "Calculando Git Diff…" : "Abriendo archivo…"}
+                  </div>
+                ) : codeGraphOpen && codeGraph ? (
+                  <CodeGraphCanvas
+                    graph={codeGraph}
+                    loading={codeGraphLoading}
+                    viewMode={codeGraphView}
+                    onChangeViewMode={(nextView) => {
+                      setCodeGraphView(nextView);
+                      void loadCodeGraph(activeProject.id, { view: nextView });
+                    }}
+                    onRefresh={(force) =>
+                      void loadCodeGraph(activeProject.id, { refresh: force })
+                    }
+                    onOpenFile={(relPath) => void handleOpenFile(relPath)}
+                    onAskImpact={(target) =>
+                      injectIntoChat(
+                        `Usa code_impact sobre "${target}" para analizar su blast radius y explicarme qué módulos o archivos se verían afectados si lo modifico.`
+                      )
+                    }
+                    onClose={() => setCodeGraphOpen(false)}
+                  />
+                ) : codeGraphOpen ? (
+                  <div className="flex-1 flex items-center justify-center text-xs text-slate-400">
+                    <Loader2 className="w-4 h-4 animate-spin mr-2 text-[#00c8ff]" />
+                    Indexando Grafo de Código…
                   </div>
                 ) : activeDiff ? (
                   <>

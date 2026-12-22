@@ -27,6 +27,10 @@ import type { ChannelManager } from "../channels/manager.js";
 import type { MemoryConsolidator } from "../memory/consolidator.js";
 import type { SessionCompactor } from "../engine/compactor.js";
 import type { ProjectStandardsService } from "../standards/manager.js";
+import type { CodeGraphService } from "../code/graph.js";
+import { editTypeScriptSymbol } from "../code/ast-edit.js";
+import { applyUnifiedPatchAtomic } from "../code/patch.js";
+import { runCodeDiagnostics } from "../code/diagnostics.js";
 import { searchSkillsSh } from "../skills/skills-sh.js";
 import {
   clickAt,
@@ -268,6 +272,7 @@ export class ToolCatalog {
   private configStore?: ConfigStore;
   private secretsStore?: SecretsStore;
   private standardsService?: ProjectStandardsService;
+  private codeGraphService?: CodeGraphService;
 
   constructor(
     private readonly vault: VaultService,
@@ -309,6 +314,10 @@ export class ToolCatalog {
 
   setStandardsService(standards: ProjectStandardsService): void {
     this.standardsService = standards;
+  }
+
+  setCodeGraphService(codeGraph: CodeGraphService): void {
+    this.codeGraphService = codeGraph;
   }
 
   private register<T>(def: GladosToolDefinition<T>): void {
@@ -2640,6 +2649,490 @@ export class ToolCatalog {
           progress: `${doneCount}/${updatedPlan.steps.length}`,
           steps: updatedPlan.steps.map((s) => ({ id: s.id, title: s.title, status: s.status })),
         });
+      },
+    });
+
+    // ---- Code Intelligence & Deterministic Code Graph (Phase 20 — Read-Only) ----
+
+    this.register({
+      descriptor: {
+        name: "code_graph_overview",
+        description:
+          "Build or read the cached deterministic Code Graph of the active project/workspace (languages, modules/communities, critical hub files, and cross-module dependencies). Use this FIRST to orient yourself in a codebase without reading dozens of files.",
+        category: "code",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        forceRefresh: z.boolean().optional().describe("Force full re-parse ignoring mtime cache"),
+      }),
+      execute: async (args, ctx) => {
+        if (!this.codeGraphService) {
+          throw new Error("CodeGraphService not initialized.");
+        }
+        const graph = this.codeGraphService.buildGraph(ctx.workspaceRoot, {
+          forceRefresh: args.forceRefresh,
+          view: "files",
+        });
+        const ov = graph.overview;
+        const langLine = Object.entries(ov.languages)
+          .sort((a, b) => b[1] - a[1])
+          .map(([k, v]) => `${k}: ${v}`)
+          .join(", ");
+        const lines = [
+          `# Code Graph Overview (${ov.rootPath})`,
+          `Files: ${ov.fileCount} | Symbols: ${ov.symbolCount} | File edges: ${ov.edgeCount}`,
+          `Languages: ${langLine || "none"}`,
+          "",
+          "## Modules / Communities",
+          ...ov.communities
+            .slice(0, 15)
+            .map((c) => `- ${c.label} (${c.fileCount} files, ${c.symbolCount} symbols)`),
+          "",
+          "## Top Architectural Hubs (most imported/connected)",
+          ...ov.hubs
+            .slice(0, 10)
+            .map((h) => `- ${h.filePath} [in:${h.inDegree} out:${h.outDegree}] (${h.language})`),
+        ];
+        return lines.join("\n");
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "code_symbols",
+        description:
+          "Search symbol definitions (classes, interfaces, types, functions, methods, SQL/Prisma tables) across the project with exact file paths, line ranges, and signatures.",
+        category: "code",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        query: z.string().default("").describe("Symbol name or file substring to match"),
+        kind: z
+          .enum([
+            "file",
+            "class",
+            "interface",
+            "type",
+            "enum",
+            "function",
+            "method",
+            "const",
+            "table",
+            "schema",
+            "doc",
+            "config",
+          ])
+          .optional(),
+        limit: z.number().int().min(1).max(100).optional(),
+      }),
+      execute: async (args, ctx) => {
+        if (!this.codeGraphService) {
+          throw new Error("CodeGraphService not initialized.");
+        }
+        const hits = this.codeGraphService.findSymbols(
+          ctx.workspaceRoot,
+          args.query ?? "",
+          args.kind,
+          args.limit ?? 35
+        );
+        if (hits.length === 0) {
+          return `No symbols matched "${args.query}".`;
+        }
+        return hits
+          .map(
+            (s) =>
+              `- [${s.kind}] ${s.name} — ${s.filePath}:${s.line}-${s.endLine}${s.exported ? " (export)" : ""}${s.signature ? ` | ${s.signature}` : ""}`
+          )
+          .join("\n");
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "code_impact",
+        description:
+          "Analyze blast radius and references for a file or symbol (who imports, calls, extends, implements, or references it within 1-3 hops, with every edge explained). Optionally pass `toTarget` to find the shortest dependency path between two files/symbols.",
+        category: "code",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        target: z.string().min(1).describe("File path (e.g. src/db/database.ts) or symbol name (e.g. ReactEngine)"),
+        toTarget: z
+          .string()
+          .optional()
+          .describe("Optional second target to compute the shortest path connecting target and toTarget"),
+        hops: z.number().int().min(1).max(3).optional().describe("Max traversal depth (default 2)"),
+      }),
+      execute: async (args, ctx) => {
+        if (!this.codeGraphService) {
+          throw new Error("CodeGraphService not initialized.");
+        }
+        if (args.toTarget?.trim()) {
+          const found = this.codeGraphService.findShortestPath(
+            ctx.workspaceRoot,
+            args.target,
+            args.toTarget
+          );
+          if (!found) {
+            return `No dependency path found between "${args.target}" and "${args.toTarget}".`;
+          }
+          const lines = [
+            `Shortest path (${found.edges.length} hop(s)):`,
+            ...found.nodes.map((n, i) => {
+              const edge = found.edges[i];
+              const base = `${i + 1}. [${n.kind}] ${n.name} (${n.filePath}:${n.line})`;
+              return edge ? `${base}\n   ↳ [${edge.kind}] ${edge.explanation}` : base;
+            }),
+          ];
+          return lines.join("\n");
+        }
+
+        const impact = this.codeGraphService.getImpact(
+          ctx.workspaceRoot,
+          args.target,
+          args.hops ?? 2
+        );
+        if (!impact) {
+          return `Target "${args.target}" not found in the Code Graph.`;
+        }
+        const lines = [
+          `# Impact & References: ${impact.target.name} (${impact.target.filePath}:${impact.target.line})`,
+          `Blast radius: ${impact.affectedFiles.length} file(s) | Incoming dependents: ${impact.incoming.length} | Outgoing deps: ${impact.outgoing.length}`,
+          "",
+          "## Incoming (who depends on this target)",
+          ...(impact.incoming.length === 0
+            ? ["- (none)"]
+            : impact.incoming
+                .slice(0, 25)
+                .map(
+                  (x) =>
+                    `- [hop ${x.hops} · ${x.edge.kind}] ${x.node.filePath}:${x.node.line} (${x.node.name}) — ${x.edge.explanation}`
+                )),
+          "",
+          "## Outgoing (what this target depends on)",
+          ...(impact.outgoing.length === 0
+            ? ["- (none)"]
+            : impact.outgoing
+                .slice(0, 20)
+                .map(
+                  (x) =>
+                    `- [hop ${x.hops} · ${x.edge.kind}] ${x.node.filePath}:${x.node.line} (${x.node.name}) — ${x.edge.explanation}`
+                )),
+        ];
+        return lines.join("\n");
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "code_diagnostics",
+        description:
+          "Run deterministic compiler/type diagnostics (TypeScript `tsc --noEmit`) across the project or a subfolder and return structured file/line/code errors.",
+        category: "code",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        subdir: z.string().optional().describe("Optional subfolder relative to workspace root"),
+      }),
+      execute: async (args, ctx) => {
+        const res = await runCodeDiagnostics(ctx.workspaceRoot, args.subdir);
+        if (res.diagnostics.length === 0) {
+          return res.note
+            ? `Diagnostics (${res.runner}): ${res.note}`
+            : `0 errors found (${res.runner}, checked: ${res.checkedConfigs.join(", ")}).`;
+        }
+        return [
+          `Found ${res.diagnostics.length} diagnostic(s) via ${res.runner}:`,
+          ...res.diagnostics.map(
+            (d) => `- ${d.filePath}:${d.line}:${d.column} [${d.severity}${d.code ? ` ${d.code}` : ""}] ${d.message}`
+          ),
+        ].join("\n");
+      },
+    });
+
+    // ---- Pro Code-Editing Tools (Phase 20 — Atomic, AST-aware, HITL + Rewind) ----
+
+    this.register({
+      descriptor: {
+        name: "fs_multi_edit",
+        description:
+          "Apply multiple exact search-and-replace edits to a single file atomically in one call (Claude Code MultiEdit pattern). Validates every edit before writing, requires prior fs_read, and records a single Rewind checkpoint.",
+        category: "filesystem",
+        readOnly: false,
+        requiresApproval: true,
+      },
+      risk: "medium",
+      parameters: z.object({
+        path: z.string().min(1).describe("File path to edit"),
+        edits: z
+          .array(
+            z.object({
+              oldString: z.string().min(1),
+              newString: z.string(),
+              replaceAll: z.boolean().optional(),
+            })
+          )
+          .min(1)
+          .max(50),
+      }),
+      summarizeApproval: (args) => `Multi-edit ${args.path} (${args.edits.length} changes)`,
+      execute: async (args, ctx) => {
+        const target = resolveWorkspacePath(ctx.workspaceRoot, args.path);
+        if (!fs.existsSync(target)) {
+          throw new Error(`File not found: ${target}`);
+        }
+        const readRec = ctx.readFiles.get(target);
+        if (!readRec) {
+          throw new Error(`Read-before-write guard: call fs_read on "${target}" before fs_multi_edit.`);
+        }
+        const stat = fs.statSync(target);
+        if (Math.abs(stat.mtimeMs - readRec.mtimeMs) > 5) {
+          throw new Error(
+            `File "${target}" changed on disk since your last fs_read. Read it again first.`
+          );
+        }
+
+        const original = fs.readFileSync(target, "utf8");
+        let working = original;
+        let totalReplacements = 0;
+
+        for (let i = 0; i < args.edits.length; i++) {
+          const edit = args.edits[i]!;
+          const count = working.split(edit.oldString).length - 1;
+          if (count === 0) {
+            throw new Error(
+              `Edit #${i + 1} failed: oldString not found in ${target}. No changes were written.`
+            );
+          }
+          if (count > 1 && !edit.replaceAll) {
+            throw new Error(
+              `Edit #${i + 1} failed: oldString matched ${count} times (provide more context or set replaceAll=true). No changes were written.`
+            );
+          }
+          working = edit.replaceAll
+            ? working.split(edit.oldString).join(edit.newString)
+            : working.replace(edit.oldString, edit.newString);
+          totalReplacements += edit.replaceAll ? count : 1;
+        }
+
+        fs.writeFileSync(target, working, "utf8");
+        ctx.recordFileCheckpoint?.({
+          toolName: "fs_multi_edit",
+          filePath: target,
+          existedBefore: true,
+          beforeContent: original,
+          afterContent: working,
+        });
+        const newStat = fs.statSync(target);
+        ctx.readFiles.set(target, { mtimeMs: newStat.mtimeMs, readAt: Date.now() });
+        return `Atomically applied ${args.edits.length} edit(s) (${totalReplacements} replacement(s)) to ${target}.`;
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "fs_apply_patch",
+        description:
+          "Apply an atomic multi-file unified diff patch (`--- a/path`, `+++ b/path`, `@@ ... @@`). Validates all hunks in memory first (zero partial writes on conflict) and records per-file Rewind checkpoints.",
+        category: "filesystem",
+        readOnly: false,
+        requiresApproval: true,
+      },
+      risk: "high",
+      parameters: z.object({
+        patch: z.string().min(10).describe("Standard unified diff patch text"),
+      }),
+      summarizeApproval: (args) => {
+        const fileCount = (args.patch.match(/^\+\+\+\s+/gm) ?? []).length;
+        return `Apply unified diff patch (${fileCount || 1} file(s))`;
+      },
+      execute: async (args, ctx) => {
+        const applied = applyUnifiedPatchAtomic(ctx.workspaceRoot, args.patch);
+        for (const item of applied) {
+          ctx.recordFileCheckpoint?.({
+            toolName: "fs_apply_patch",
+            filePath: item.absolutePath,
+            existedBefore: item.existedBefore,
+            beforeContent: item.beforeContent,
+            afterContent: item.afterContent,
+          });
+          if (item.action !== "deleted" && fs.existsSync(item.absolutePath)) {
+            const st = fs.statSync(item.absolutePath);
+            ctx.readFiles.set(item.absolutePath, { mtimeMs: st.mtimeMs, readAt: Date.now() });
+          } else {
+            ctx.readFiles.delete(item.absolutePath);
+          }
+        }
+        return [
+          `Patch applied atomically to ${applied.length} file(s):`,
+          ...applied.map((a) => `- [${a.action}] ${a.relativePath}`),
+        ].join("\n");
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "code_edit_symbol",
+        description:
+          "AST-aware surgical edit of a TypeScript/JavaScript symbol by name (`function`, `class`, `interface`, `type`, `enum`, `const`, or `ClassName.methodName`). Supports `replace`, `insert_before`, or `insert_after` without fragile whitespace matching. Requires prior fs_read.",
+        category: "code",
+        readOnly: false,
+        requiresApproval: true,
+      },
+      risk: "medium",
+      parameters: z.object({
+        path: z.string().min(1).describe("Path to the .ts/.tsx/.js/.jsx file"),
+        symbolName: z.string().min(1).describe("Exact symbol name, e.g. 'calculateTotal' or 'UserService.login'"),
+        action: z.enum(["replace", "insert_before", "insert_after"]).default("replace"),
+        newCode: z.string().min(1).describe("New TypeScript/JavaScript code for the symbol or insertion"),
+      }),
+      summarizeApproval: (args) => `${args.action} symbol ${args.symbolName} in ${args.path}`,
+      execute: async (args, ctx) => {
+        const target = resolveWorkspacePath(ctx.workspaceRoot, args.path);
+        if (!fs.existsSync(target)) {
+          throw new Error(`File not found: ${target}`);
+        }
+        const readRec = ctx.readFiles.get(target);
+        if (!readRec) {
+          throw new Error(`Read-before-write guard: call fs_read on "${target}" before code_edit_symbol.`);
+        }
+        const stat = fs.statSync(target);
+        if (Math.abs(stat.mtimeMs - readRec.mtimeMs) > 5) {
+          throw new Error(
+            `File "${target}" changed on disk since your last fs_read. Read it again first.`
+          );
+        }
+
+        const original = fs.readFileSync(target, "utf8");
+        const edited = editTypeScriptSymbol({
+          filePath: target,
+          content: original,
+          symbolName: args.symbolName,
+          action: args.action ?? "replace",
+          newCode: args.newCode,
+        });
+
+        fs.writeFileSync(target, edited.updatedContent, "utf8");
+        ctx.recordFileCheckpoint?.({
+          toolName: "code_edit_symbol",
+          filePath: target,
+          existedBefore: true,
+          beforeContent: original,
+          afterContent: edited.updatedContent,
+        });
+        const newStat = fs.statSync(target);
+        ctx.readFiles.set(target, { mtimeMs: newStat.mtimeMs, readAt: Date.now() });
+        return `AST ${args.action} succeeded on ${edited.kind} "${edited.symbolName}" (${target}:${edited.startLine}-${edited.endLine}).`;
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "fs_move",
+        description:
+          "Move or rename a file within the workspace safely, recording Rewind checkpoints so the move can be undone.",
+        category: "filesystem",
+        readOnly: false,
+        requiresApproval: true,
+      },
+      risk: "medium",
+      parameters: z.object({
+        fromPath: z.string().min(1),
+        toPath: z.string().min(1),
+      }),
+      summarizeApproval: (args) => `Move ${args.fromPath} -> ${args.toPath}`,
+      execute: async (args, ctx) => {
+        const src = resolveWorkspacePath(ctx.workspaceRoot, args.fromPath);
+        const dst = resolveWorkspacePath(ctx.workspaceRoot, args.toPath);
+        const root = path.resolve(ctx.workspaceRoot);
+        for (const p of [src, dst]) {
+          const rel = path.relative(root, p);
+          if (rel.startsWith("..") || path.isAbsolute(rel) || rel === "" || rel.split(/[\\/]/)[0] === ".git") {
+            throw new Error(`Unsafe path outside workspace or targeting .git: ${p}`);
+          }
+        }
+        if (!fs.existsSync(src)) {
+          throw new Error(`Source path not found: ${src}`);
+        }
+        if (fs.existsSync(dst) && src.toLowerCase() !== dst.toLowerCase()) {
+          throw new Error(`Destination already exists: ${dst}`);
+        }
+
+        const isFile = fs.statSync(src).isFile();
+        const content = isFile ? fs.readFileSync(src, "utf8") : null;
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        fs.renameSync(src, dst);
+
+        if (isFile) {
+          ctx.recordFileCheckpoint?.({
+            toolName: "fs_move",
+            filePath: src,
+            existedBefore: true,
+            beforeContent: content,
+            afterContent: null,
+          });
+          ctx.recordFileCheckpoint?.({
+            toolName: "fs_move",
+            filePath: dst,
+            existedBefore: false,
+            beforeContent: null,
+            afterContent: content,
+          });
+          ctx.readFiles.delete(src);
+          const newStat = fs.statSync(dst);
+          ctx.readFiles.set(dst, { mtimeMs: newStat.mtimeMs, readAt: Date.now() });
+        }
+        return `Moved ${src} -> ${dst}.`;
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "fs_delete",
+        description:
+          "Safely delete a file inside the workspace (blocks .git and workspace root) with HITL approval and Rewind checkpoint so it can be restored if needed.",
+        category: "filesystem",
+        readOnly: false,
+        requiresApproval: true,
+      },
+      risk: "high",
+      parameters: z.object({
+        path: z.string().min(1).describe("Workspace-relative or absolute path to delete"),
+      }),
+      summarizeApproval: (args) => `Delete file ${args.path}`,
+      execute: async (args, ctx) => {
+        const target = resolveWorkspacePath(ctx.workspaceRoot, args.path);
+        const root = path.resolve(ctx.workspaceRoot);
+        const rel = path.relative(root, target);
+        if (rel.startsWith("..") || path.isAbsolute(rel) || rel === "" || rel.split(/[\\/]/)[0] === ".git") {
+          throw new Error(`Refusing to delete unsafe path: ${target}`);
+        }
+        if (!fs.existsSync(target)) {
+          throw new Error(`File not found: ${target}`);
+        }
+        const stat = fs.statSync(target);
+        if (!stat.isFile()) {
+          throw new Error(`fs_delete only deletes individual files (not directories): ${target}`);
+        }
+        const before = fs.readFileSync(target, "utf8");
+        fs.rmSync(target, { force: false });
+        ctx.recordFileCheckpoint?.({
+          toolName: "fs_delete",
+          filePath: target,
+          existedBefore: true,
+          beforeContent: before,
+          afterContent: null,
+        });
+        ctx.readFiles.delete(target);
+        return `Deleted file ${target} (reversible via Rewind).`;
       },
     });
   }

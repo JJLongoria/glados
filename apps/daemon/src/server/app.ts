@@ -50,6 +50,8 @@ import type { WindowsIntegrationService } from "../system/windows-integration.js
 import type { PrivacyShield } from "../engine/privacy-shield.js";
 import type { JanitorService } from "../system/janitor.js";
 import type { ProjectStandardsService } from "../standards/manager.js";
+import type { CodeGraphService } from "../code/graph.js";
+import { runCodeDiagnostics } from "../code/diagnostics.js";
 
 export interface AppDependencies {
   configStore: ConfigStore;
@@ -74,6 +76,7 @@ export interface AppDependencies {
   privacyShield?: PrivacyShield;
   janitor?: JanitorService;
   standardsService?: ProjectStandardsService;
+  codeGraphService?: CodeGraphService;
   toolCatalog: ToolCatalog;
   hitlGate: HitlGate;
   stt?: LocalWhisperStt;
@@ -1451,6 +1454,46 @@ export function createHonoApp(deps: AppDependencies): Hono {
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
+  });
+
+  // --------------------------------------------------------------------------
+  // Code Intelligence, Deterministic Code Graph & Diagnostics (Phase 20)
+  // --------------------------------------------------------------------------
+
+  app.get("/api/projects/:id/code-graph", (c) => {
+    if (!deps.projectManager || !deps.codeGraphService) {
+      return c.json({ error: "CodeGraphService not initialized" }, 503);
+    }
+    const project = deps.projectManager.get(c.req.param("id"));
+    if (!project) return c.json({ error: "Project not found" }, 404);
+    const forceRefresh = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
+    const view = c.req.query("view") === "symbols" ? "symbols" : "files";
+    const graph = deps.codeGraphService.buildGraph(project.rootPath, { forceRefresh, view });
+    return c.json({ graph });
+  });
+
+  app.get("/api/projects/:id/code-graph/impact", (c) => {
+    if (!deps.projectManager || !deps.codeGraphService) {
+      return c.json({ error: "CodeGraphService not initialized" }, 503);
+    }
+    const project = deps.projectManager.get(c.req.param("id"));
+    if (!project) return c.json({ error: "Project not found" }, 404);
+    const target = c.req.query("target")?.trim();
+    if (!target) return c.json({ error: "Missing ?target= query param" }, 400);
+    const hops = Math.min(3, Math.max(1, Number(c.req.query("hops") ?? 2) || 2));
+    const impact = deps.codeGraphService.getImpact(project.rootPath, target, hops);
+    return c.json({ impact });
+  });
+
+  app.get("/api/projects/:id/diagnostics", async (c) => {
+    if (!deps.projectManager) {
+      return c.json({ error: "Project manager not initialized" }, 503);
+    }
+    const project = deps.projectManager.get(c.req.param("id"));
+    if (!project) return c.json({ error: "Project not found" }, 404);
+    const subdir = c.req.query("subdir") || undefined;
+    const result = await runCodeDiagnostics(project.rootPath, subdir);
+    return c.json(result);
   });
 
   // --------------------------------------------------------------------------

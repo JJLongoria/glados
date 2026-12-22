@@ -11,6 +11,9 @@ import type {
   ChatMessage,
   ChatSession,
   CliStatus,
+  CodeDiagnostic,
+  CodeGraphSnapshot,
+  CodeImpactResult,
   CronJob,
   CronRun,
   CronScheduleType,
@@ -667,6 +670,28 @@ export const api = {
         method: "POST",
         body: JSON.stringify(payload),
       }
+    ),
+
+  getProjectCodeGraph: (id: string, opts?: { refresh?: boolean; view?: "files" | "symbols" }) =>
+    requestJson<{ graph: CodeGraphSnapshot }>(
+      `/api/projects/${encodeURIComponent(id)}/code-graph?refresh=${opts?.refresh ? "1" : "0"}&view=${opts?.view ?? "files"}`
+    ),
+
+  getProjectCodeImpact: (id: string, target: string, hops = 2) =>
+    requestJson<{ impact: CodeImpactResult | null }>(
+      `/api/projects/${encodeURIComponent(id)}/code-graph/impact?target=${encodeURIComponent(target)}&hops=${hops}`
+    ),
+
+  getProjectDiagnostics: (id: string, subdir?: string) =>
+    requestJson<{
+      runner: string;
+      checkedConfigs: string[];
+      diagnostics: CodeDiagnostic[];
+      note?: string;
+    }>(
+      `/api/projects/${encodeURIComponent(id)}/diagnostics${
+        subdir ? `?subdir=${encodeURIComponent(subdir)}` : ""
+      }`
     ),
 
   getWorkspaceStandards: (projectId?: string) =>

@@ -3440,5 +3440,241 @@ process.stdin.on("end", () => {
     expect(msgs[0]?.reasoning).toBe("Paso mental interno");
     expect(msgs[0]?.blocks?.[0]).toEqual({ kind: "reasoning", text: "Paso mental interno" });
   });
+
+  it("supports Phase 20 CodeGraphService (AST + multi-lang + SQLite cache + impact/path) and Pro code-editing tools (fs_multi_edit, code_edit_symbol, fs_apply_patch, fs_move, fs_delete)", async () => {
+    const { CodeGraphService } = await import("../code/graph.js");
+    const paths = resolveGladosPaths(tmpDir);
+    const secrets = new SecretsStore(paths.secretsFile);
+    const oauthManager = new OAuthManager(secrets);
+    const configStore = new ConfigStore(paths, secrets, oauthManager);
+    db = new GladosDatabase(paths.dbFile);
+    vault = new VaultService(configStore.get().vaultPath, db);
+    const registry = new AgentRegistry(paths.agentsDir, vault, configStore);
+    const hitl = new HitlGate();
+    const projectManager = new ProjectManager(paths.projectsFile, configStore);
+    const codeGraphService = new CodeGraphService(db);
+    const toolCatalog = new ToolCatalog(vault, registry, hitl);
+    toolCatalog.setDatabase(db);
+    toolCatalog.setCodeGraphService(codeGraphService);
+    const modelResolver = new ModelResolver(configStore, secrets, oauthManager);
+
+    const repoDir = path.join(tmpDir, "phase20-repo");
+    fs.mkdirSync(path.join(repoDir, "src", "core"), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, "src", "api"), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, "db"), { recursive: true });
+
+    fs.writeFileSync(
+      path.join(repoDir, "src", "core", "user.ts"),
+      [
+        "export interface Entity { id: string; }",
+        "export class UserService implements Entity {",
+        '  id = "u1";',
+        "  greet(name: string): string {",
+        "    return `Hello ${name}`;",
+        "  }",
+        "}",
+        "export function helperCalc(x: number): number {",
+        "  return x * 2;",
+        "}",
+        "",
+      ].join("\n"),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(repoDir, "src", "api", "routes.ts"),
+      [
+        'import { UserService, helperCalc } from "../core/user.js";',
+        "export function handleRequest(name: string): string {",
+        "  const svc = new UserService();",
+        "  const n = helperCalc(21);",
+        "  return `${svc.greet(name)}:${n}`;",
+        "}",
+        "",
+      ].join("\n"),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(repoDir, "db", "schema.sql"),
+      [
+        "CREATE TABLE users (id TEXT PRIMARY KEY);",
+        "CREATE TABLE orders (id TEXT PRIMARY KEY, user_id TEXT REFERENCES users(id));",
+        "",
+      ].join("\n"),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(repoDir, "README.md"),
+      "# Repo\nCore logic lives in `src/core/user.ts`.\n",
+      "utf8"
+    );
+
+    const project = projectManager.create({ name: "Phase20Code", rootPath: repoDir });
+
+    // 1. Build deterministic Code Graph & verify AST symbols + explained edges + cache
+    const graph = codeGraphService.buildGraph(repoDir, { view: "symbols" });
+    expect(graph.overview.fileCount).toBe(4);
+    expect(graph.nodes.some((n) => n.name === "UserService" && n.kind === "class")).toBe(true);
+    expect(graph.nodes.some((n) => n.name === "UserService.greet" && n.kind === "method")).toBe(true);
+    expect(graph.nodes.some((n) => n.name === "orders" && n.kind === "table")).toBe(true);
+    expect(graph.edges.some((e) => e.kind === "imports" && e.explanation.includes("UserService"))).toBe(true);
+    expect(graph.edges.some((e) => e.kind === "implements")).toBe(true);
+    expect(graph.edges.some((e) => e.kind === "references_table")).toBe(true);
+    expect(graph.edges.some((e) => e.kind === "documents")).toBe(true);
+
+    // Impact (blast radius) + shortest path
+    const impact = codeGraphService.getImpact(repoDir, "src/core/user.ts", 2);
+    expect(impact).not.toBeNull();
+    expect(impact!.affectedFiles).toContain("src/api/routes.ts");
+    const shortest = codeGraphService.findShortestPath(repoDir, "README.md", "src/api/routes.ts");
+    expect(shortest).not.toBeNull();
+    expect(shortest!.nodes.length).toBeGreaterThanOrEqual(2);
+
+    // 2. Code intelligence tools work even while Plan Mode is ON (read-only)
+    const readFiles = new Map();
+    const checkpoints: Array<{ toolName: string; filePath: string }> = [];
+    const makeCtx = (planMode = false) => ({
+      sessionId: "sess-20",
+      runId: "run-20",
+      workspaceRoot: repoDir,
+      permissionMode: "auto" as const,
+      desktopMode: "off" as const,
+      planMode,
+      readFiles,
+      recordFileCheckpoint: (cp: { toolName: string; filePath: string }) => {
+        checkpoints.push({ toolName: cp.toolName, filePath: cp.filePath });
+      },
+      emit: () => {},
+      depth: 0,
+      runChildAgent: async () => "ok",
+    });
+
+    const ovRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("code_graph_overview")!,
+      {},
+      makeCtx(true)
+    );
+    expect(ovRes.isError).toBe(false);
+    expect(ovRes.output).toContain("src/core/user.ts");
+
+    const symRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("code_symbols")!,
+      { query: "helperCalc" },
+      makeCtx(true)
+    );
+    expect(symRes.isError).toBe(false);
+    expect(symRes.output).toContain("src/core/user.ts");
+
+    const impRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("code_impact")!,
+      { target: "src/core/user.ts" },
+      makeCtx(true)
+    );
+    expect(impRes.isError).toBe(false);
+    expect(impRes.output).toContain("src/api/routes.ts");
+
+    // 3. Pro Code-Editing tools: fs_multi_edit, code_edit_symbol, fs_apply_patch, fs_move, fs_delete
+    await toolCatalog.invokeWithGuards(
+      toolCatalog.get("fs_read")!,
+      { path: "src/core/user.ts" },
+      makeCtx(false)
+    );
+
+    const multiRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("fs_multi_edit")!,
+      {
+        path: "src/core/user.ts",
+        edits: [
+          { oldString: 'id = "u1";', newString: 'id = "u2";' },
+          { oldString: "return x * 2;", newString: "return x * 3;" },
+        ],
+      },
+      makeCtx(false)
+    );
+    expect(multiRes.isError).toBe(false);
+    expect(fs.readFileSync(path.join(repoDir, "src", "core", "user.ts"), "utf8")).toContain("return x * 3;");
+
+    // AST-aware code_edit_symbol replaces UserService.greet cleanly
+    const astEditRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("code_edit_symbol")!,
+      {
+        path: "src/core/user.ts",
+        symbolName: "UserService.greet",
+        action: "replace",
+        newCode: "greet(name: string): string {\n    return `Aperture welcomes ${name}`;\n  }",
+      },
+      makeCtx(false)
+    );
+    expect(astEditRes.isError).toBe(false);
+    expect(fs.readFileSync(path.join(repoDir, "src", "core", "user.ts"), "utf8")).toContain(
+      "Aperture welcomes"
+    );
+
+    // Atomic multi-file fs_apply_patch (modifies routes.ts + creates src/core/meta.ts)
+    const patchText = [
+      "--- a/src/api/routes.ts",
+      "+++ b/src/api/routes.ts",
+      "@@ -2,5 +2,5 @@",
+      " export function handleRequest(name: string): string {",
+      "   const svc = new UserService();",
+      "-  const n = helperCalc(21);",
+      "+  const n = helperCalc(10);",
+      "   return `${svc.greet(name)}:${n}`;",
+      " }",
+      "--- /dev/null",
+      "+++ b/src/core/meta.ts",
+      "@@ -0,0 +1,2 @@",
+      "+export const VERSION = 20;",
+      "+export const ENGINE = 'GLaDOS';",
+      "",
+    ].join("\n");
+
+    const patchRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("fs_apply_patch")!,
+      { patch: patchText },
+      makeCtx(false)
+    );
+    expect(patchRes.isError).toBe(false);
+    expect(fs.readFileSync(path.join(repoDir, "src", "api", "routes.ts"), "utf8")).toContain("helperCalc(10)");
+    expect(fs.readFileSync(path.join(repoDir, "src", "core", "meta.ts"), "utf8")).toContain("VERSION = 20");
+
+    // fs_move & fs_delete with Rewind checkpoints
+    const moveRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("fs_move")!,
+      { fromPath: "src/core/meta.ts", toPath: "src/core/version.ts" },
+      makeCtx(false)
+    );
+    expect(moveRes.isError).toBe(false);
+    expect(fs.existsSync(path.join(repoDir, "src", "core", "version.ts"))).toBe(true);
+
+    const delRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("fs_delete")!,
+      { path: "src/core/version.ts" },
+      makeCtx(false)
+    );
+    expect(delRes.isError).toBe(false);
+    expect(fs.existsSync(path.join(repoDir, "src", "core", "version.ts"))).toBe(false);
+    expect(checkpoints.length).toBeGreaterThanOrEqual(5);
+
+    // 4. REST API /api/projects/:id/code-graph & impact
+    const app = createHonoApp({
+      configStore,
+      secrets,
+      oauthManager,
+      database: db,
+      vault,
+      modelResolver,
+      agentRegistry: registry,
+      projectManager,
+      codeGraphService,
+      toolCatalog,
+      hitlGate: hitl,
+    });
+    const apiGraph = await app.request(`/api/projects/${project.id}/code-graph?view=files`);
+    expect(apiGraph.status).toBe(200);
+    const apiImpact = await app.request(
+      `/api/projects/${project.id}/code-graph/impact?target=src%2Fcore%2Fuser.ts`
+    );
+    expect(apiImpact.status).toBe(200);
+  });
 });
 

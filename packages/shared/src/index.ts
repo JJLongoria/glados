@@ -645,6 +645,121 @@ export const SessionPlanSchema = z.object({
 });
 export type SessionPlan = z.infer<typeof SessionPlanSchema>;
 
+// ============================================================================
+// Code Intelligence & Deterministic Code Graph (Phase 20)
+// ============================================================================
+
+export const CodeSymbolKindSchema = z.enum([
+  "file",
+  "class",
+  "interface",
+  "type",
+  "enum",
+  "function",
+  "method",
+  "const",
+  "table",
+  "schema",
+  "doc",
+  "config",
+]);
+export type CodeSymbolKind = z.infer<typeof CodeSymbolKindSchema>;
+
+export const CodeEdgeKindSchema = z.enum([
+  "imports",
+  "calls",
+  "extends",
+  "implements",
+  "defines",
+  "references_table",
+  "documents",
+]);
+export type CodeEdgeKind = z.infer<typeof CodeEdgeKindSchema>;
+
+export const CodeSymbolNodeSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  kind: CodeSymbolKindSchema,
+  filePath: z.string(),
+  language: z.string(),
+  line: z.number().int().positive(),
+  endLine: z.number().int().positive(),
+  exported: z.boolean().default(false),
+  community: z.string(),
+  degree: z.number().int().nonnegative().default(0),
+  inDegree: z.number().int().nonnegative().default(0),
+  outDegree: z.number().int().nonnegative().default(0),
+  signature: z.string().optional(),
+});
+export type CodeSymbolNode = z.infer<typeof CodeSymbolNodeSchema>;
+
+export const CodeGraphEdgeSchema = z.object({
+  source: z.string(),
+  target: z.string(),
+  kind: CodeEdgeKindSchema,
+  explanation: z.string(),
+  line: z.number().int().positive().optional(),
+});
+export type CodeGraphEdge = z.infer<typeof CodeGraphEdgeSchema>;
+
+export const CodeGraphCommunitySchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  fileCount: z.number().int().nonnegative(),
+  symbolCount: z.number().int().nonnegative(),
+});
+export type CodeGraphCommunity = z.infer<typeof CodeGraphCommunitySchema>;
+
+export const CodeGraphOverviewSchema = z.object({
+  rootPath: z.string(),
+  indexedAt: z.string(),
+  fileCount: z.number().int().nonnegative(),
+  symbolCount: z.number().int().nonnegative(),
+  edgeCount: z.number().int().nonnegative(),
+  languages: z.record(z.string(), z.number().int().nonnegative()),
+  communities: z.array(CodeGraphCommunitySchema),
+  hubs: z.array(CodeSymbolNodeSchema),
+});
+export type CodeGraphOverview = z.infer<typeof CodeGraphOverviewSchema>;
+
+export const CodeGraphSnapshotSchema = z.object({
+  overview: CodeGraphOverviewSchema,
+  nodes: z.array(CodeSymbolNodeSchema),
+  edges: z.array(CodeGraphEdgeSchema),
+});
+export type CodeGraphSnapshot = z.infer<typeof CodeGraphSnapshotSchema>;
+
+export const CodeImpactResultSchema = z.object({
+  target: CodeSymbolNodeSchema,
+  incoming: z.array(
+    z.object({
+      node: CodeSymbolNodeSchema,
+      edge: CodeGraphEdgeSchema,
+      hops: z.number().int().positive(),
+    })
+  ),
+  outgoing: z.array(
+    z.object({
+      node: CodeSymbolNodeSchema,
+      edge: CodeGraphEdgeSchema,
+      hops: z.number().int().positive(),
+    })
+  ),
+  affectedFiles: z.array(z.string()),
+});
+export type CodeImpactResult = z.infer<typeof CodeImpactResultSchema>;
+
+export const CodeDiagnosticSchema = z.object({
+  filePath: z.string(),
+  line: z.number().int().positive(),
+  column: z.number().int().positive(),
+  severity: z.enum(["error", "warning", "info"]),
+  code: z.string().optional(),
+  source: z.string(),
+  message: z.string(),
+});
+export type CodeDiagnostic = z.infer<typeof CodeDiagnosticSchema>;
+
 export const ServerWsMessageSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("chat.started"),
@@ -819,6 +934,7 @@ export const ToolDescriptorSchema = z.object({
     "git",
     "artifacts",
     "plan",
+    "code",
   ]),
   readOnly: z.boolean(),
   requiresApproval: z.boolean(),
