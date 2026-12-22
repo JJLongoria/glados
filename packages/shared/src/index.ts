@@ -100,6 +100,8 @@ export const GladosConfigSchema = z.object({
   janitorToolResultsDays: z.number().int().min(1).max(365).default(14),
   janitorTranscriptsDays: z.number().int().min(7).max(3650).default(90),
   activeOutputStyle: z.string().nullable().default(null),
+  autoMemoryEnabled: z.boolean().default(true),
+  autoMemoryAutoApprove: z.boolean().default(false),
 });
 export type GladosConfig = z.infer<typeof GladosConfigSchema>;
 
@@ -831,6 +833,55 @@ export const PageIndexQueryResultSchema = z.object({
   durationMs: z.number().nonnegative(),
 });
 export type PageIndexQueryResult = z.infer<typeof PageIndexQueryResultSchema>;
+
+// ============================================================================
+// Auto-Learning (/learn) & Auto-Memory over Vault (Phase 28 — Hermes write_approval)
+// ============================================================================
+
+export const MemoryProposalKindSchema = z.enum(["memory", "skill"]);
+export type MemoryProposalKind = z.infer<typeof MemoryProposalKindSchema>;
+
+export const MemoryProposalCategorySchema = z.enum([
+  "preference",
+  "decision",
+  "correction",
+  "context",
+  "procedure",
+]);
+export type MemoryProposalCategory = z.infer<typeof MemoryProposalCategorySchema>;
+
+export const MemoryProposalStatusSchema = z.enum(["pending", "approved", "rejected"]);
+export type MemoryProposalStatus = z.infer<typeof MemoryProposalStatusSchema>;
+
+export const MemoryProposalSchema = z.object({
+  id: z.string(),
+  kind: MemoryProposalKindSchema,
+  category: MemoryProposalCategorySchema.default("context"),
+  title: z.string().min(1),
+  summary: z.string().min(1),
+  targetPath: z.string().min(1),
+  content: z.string().min(1),
+  tags: z.array(z.string()).default([]),
+  sourceSessionId: z.string().nullable().default(null),
+  sourceRef: z.string().nullable().default(null),
+  confidence: z.number().min(0).max(1).default(0.8),
+  status: MemoryProposalStatusSchema.default("pending"),
+  createdAt: z.string(),
+  resolvedAt: z.string().nullable().default(null),
+});
+export type MemoryProposal = z.infer<typeof MemoryProposalSchema>;
+
+export const AutoMemoryStatusSchema = z.object({
+  enabled: z.boolean(),
+  autoApprove: z.boolean(),
+  memoryIndexPath: z.string(),
+  memoryIndexExists: z.boolean(),
+  memoryIndexEntries: z.number().int().nonnegative(),
+  pendingCount: z.number().int().nonnegative(),
+  approvedCount: z.number().int().nonnegative(),
+  rejectedCount: z.number().int().nonnegative(),
+});
+export type AutoMemoryStatus = z.infer<typeof AutoMemoryStatusSchema>;
 
 // ============================================================================
 // Artifacts / Live Canvas (Phase 13)

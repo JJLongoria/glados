@@ -23,6 +23,7 @@ import { ToolCatalog } from "./tools/catalog.js";
 import { ToolForgeService } from "./tools/forge.js";
 import { OmniDocService } from "./docs/omnidoc.js";
 import { PageIndexService } from "./docs/pageindex.js";
+import { AutoMemoryService } from "./memory/auto-memory.js";
 import { SessionCompactor } from "./engine/compactor.js";
 import { ProjectManager } from "./projects/manager.js";
 import { CheckpointManager } from "./engine/checkpoints.js";
@@ -105,6 +106,13 @@ export function startGladosDaemon(options?: {
     agentRegistry,
     configStore,
   });
+  const autoMemory = new AutoMemoryService(database, vault, configStore, {
+    skillsRegistry,
+    omniDoc,
+    modelResolver,
+    agentRegistry,
+  });
+  autoMemory.ensureMemoryIndex();
   const janitor = new JanitorService(paths, configStore, database, projectManager);
   janitor.startAutoSchedule();
   const reactEngine = new ReactEngine(
@@ -126,6 +134,7 @@ export function startGladosDaemon(options?: {
   reactEngine.setCheckpointManager(checkpointManager);
   reactEngine.setPrivacyShield(privacyShield);
   reactEngine.setStandardsService(standardsService);
+  reactEngine.setAutoMemory(autoMemory);
   toolCatalog.setSessionCompactor(sessionCompactor);
   toolCatalog.setStandardsService(standardsService);
   toolCatalog.setCodeGraphService(codeGraphService);
@@ -134,6 +143,7 @@ export function startGladosDaemon(options?: {
   toolCatalog.setToolForge(toolForge);
   toolCatalog.setOmniDoc(omniDoc);
   toolCatalog.setPageIndex(pageIndex);
+  toolCatalog.setAutoMemory(autoMemory);
 
   // Locate compiled web SPA (works in both src/ and dist/ execution)
   const webDistCandidates = [
@@ -234,6 +244,7 @@ export function startGladosDaemon(options?: {
     toolForge,
     omniDoc,
     pageIndex,
+    autoMemory,
     hitlGate,
     userInputGate,
     stt,

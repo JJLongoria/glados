@@ -10,6 +10,7 @@ import {
   AskUserFieldTypeSchema,
   ForgedToolCapabilitySchema,
   ForgedToolTestCaseSchema,
+  MemoryProposalCategorySchema,
   PlanStepStatusSchema,
   type AskUserField,
   type AskUserOption,
@@ -44,6 +45,7 @@ import type {
 import type { ToolForgeService } from "./forge.js";
 import type { OmniDocService } from "../docs/omnidoc.js";
 import { formatTreeOutlineForPrompt, type PageIndexService } from "../docs/pageindex.js";
+import type { AutoMemoryService } from "../memory/auto-memory.js";
 import { editTypeScriptSymbol } from "../code/ast-edit.js";
 import { applyUnifiedPatchAtomic } from "../code/patch.js";
 import { runCodeDiagnostics } from "../code/diagnostics.js";
@@ -299,6 +301,7 @@ export class ToolCatalog {
   private toolForge?: ToolForgeService;
   private omniDoc?: OmniDocService;
   private pageIndex?: PageIndexService;
+  private autoMemory?: AutoMemoryService;
 
   constructor(
     private readonly vault: VaultService,
@@ -364,6 +367,10 @@ export class ToolCatalog {
 
   setPageIndex(service: PageIndexService): void {
     this.pageIndex = service;
+  }
+
+  setAutoMemory(service: AutoMemoryService): void {
+    this.autoMemory = service;
   }
 
   listApprovedForgedTools(workspaceRoot?: string): ForgedToolDefinition[] {
@@ -4289,6 +4296,130 @@ export class ToolCatalog {
           signal: ctx.signal,
         });
         return JSON.stringify(result, null, 2);
+      },
+    });
+
+    // ---- Auto-Learning (/learn) & Auto-Memory over Vault (Phase 28) ----
+
+    this.register({
+      descriptor: {
+        name: "learn_distill_skill",
+        description:
+          "Crystallize a solved workflow from this conversation, a topic, or an OmniDoc source (URL, YouTube video, PDF, DOCX) into a reusable SKILL.md skill. Respects Hermes write_approval: queues the skill in the Auto-Memory Pending Review Inbox unless the user enabled auto-approval.",
+        category: "vault",
+        readOnly: false,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        topic: z.string().optional().describe("Short topic/focus for the distilled skill (e.g. 'desplegar-docker-windows')"),
+        source: z
+          .string()
+          .optional()
+          .describe("Optional URL (YouTube/web/GitHub/Reddit) or local file path to ingest via OmniDoc before distilling"),
+        includeConversation: z
+          .boolean()
+          .optional()
+          .describe("Include recent turns from the current conversation (default true)"),
+      }),
+      execute: async (args, ctx) => {
+        if (!this.autoMemory) throw new Error("AutoMemoryService not initialized.");
+        const res = await this.autoMemory.distillSkill({
+          sessionId: args.includeConversation === false ? undefined : ctx.sessionId,
+          topic: args.topic,
+          source: args.source,
+          workspaceRoot: ctx.workspaceRoot,
+          signal: ctx.signal,
+        });
+        return JSON.stringify({
+          proposalId: res.proposal.id,
+          skillName: res.proposal.targetPath,
+          description: res.proposal.summary,
+          status: res.proposal.status,
+          autoApproved: res.autoApproved,
+          mode: res.mode,
+          message: res.autoApproved
+            ? `Skill "/${res.proposal.targetPath}" guardada y activada automáticamente en Skills.`
+            : `Skill "/${res.proposal.targetPath}" propuesta en la bandeja Auto-Memory (Vault → Auto-Memory) pendiente de tu revisión y aprobación.`,
+        });
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "memory_propose",
+        description:
+          "Propose a durable atomic memory note to be stored in the Vault and linked from `_memory/MEMORY.md` (preferences, technical decisions, recurring corrections, or stable context). Respects Hermes write_approval: lands in the Pending Review Inbox unless auto-approval is enabled.",
+        category: "vault",
+        readOnly: false,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        title: z.string().min(2).max(120),
+        summary: z.string().min(4).max(240).describe("Concise 1-line summary for _memory/MEMORY.md"),
+        content: z.string().min(4).describe("Atomic Markdown content for the Vault note"),
+        category: MemoryProposalCategorySchema.default("context"),
+        targetPath: z.string().optional().describe("Optional relative Vault note path (auto-placed under _memory/<category>/ if omitted)"),
+        tags: z.array(z.string()).optional(),
+      }),
+      execute: async (args, ctx) => {
+        if (!this.autoMemory) throw new Error("AutoMemoryService not initialized.");
+        const { proposal, autoApproved } = this.autoMemory.proposeMemory({
+          title: args.title,
+          summary: args.summary,
+          content: args.content,
+          category: args.category,
+          targetPath: args.targetPath,
+          tags: args.tags,
+          sourceSessionId: ctx.sessionId,
+          sourceRef: `session://${ctx.sessionId}`,
+        });
+        return JSON.stringify({
+          proposalId: proposal.id,
+          title: proposal.title,
+          targetPath: proposal.targetPath,
+          category: proposal.category,
+          status: proposal.status,
+          autoApproved,
+          message: autoApproved
+            ? `Recuerdo guardado directamente en ${proposal.targetPath} e indexado en _memory/MEMORY.md.`
+            : `Propuesta de memoria "${proposal.title}" añadida a la bandeja de revisión (Vault → Auto-Memory) pendiente de aprobación.`,
+        });
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "memory_pending_list",
+        description:
+          "List pending Auto-Memory notes and `/learn` skill proposals waiting in the human review inbox (`write_approval`).",
+        category: "vault",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({}),
+      execute: async () => {
+        if (!this.autoMemory) throw new Error("AutoMemoryService not initialized.");
+        const status = this.autoMemory.getStatus();
+        const pending = this.autoMemory.listProposals({ status: "pending", limit: 30 });
+        return JSON.stringify(
+          {
+            status,
+            pending: pending.map((p) => ({
+              id: p.id,
+              kind: p.kind,
+              category: p.category,
+              title: p.title,
+              summary: p.summary,
+              targetPath: p.targetPath,
+              createdAt: p.createdAt,
+            })),
+          },
+          null,
+          2
+        );
       },
     });
   }

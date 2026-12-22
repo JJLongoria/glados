@@ -5,6 +5,7 @@ import type {
   ArtifactVersion,
   AskUserFormRequest,
   AskUserResponse,
+  AutoMemoryStatus,
   ChannelActivity,
   ChannelConfig,
   ChannelId,
@@ -37,6 +38,10 @@ import type {
   McpServerConfig,
   McpServerStatus,
   MemoryConsolidationStatus,
+  MemoryProposal,
+  MemoryProposalCategory,
+  MemoryProposalKind,
+  MemoryProposalStatus,
   ModelCatalogStatus,
   ModelSpec,
   OAuthFlowMethod,
@@ -129,6 +134,8 @@ export const api = {
     janitorToolResultsDays?: number;
     janitorTranscriptsDays?: number;
     activeOutputStyle?: string | null;
+    autoMemoryEnabled?: boolean;
+    autoMemoryAutoApprove?: boolean;
   }) =>
     requestJson<{ config: GladosConfig; providers: PublicProviderStatus[] }>("/api/config", {
       method: "PATCH",
@@ -1479,6 +1486,89 @@ export const api = {
   deletePageIndexDoc: (docId: string) =>
     requestJson<{ ok: boolean }>(`/api/pageindex/docs/${encodeURIComponent(docId)}`, {
       method: "DELETE",
+    }),
+
+  getAutoMemoryStatus: () =>
+    requestJson<{ status: AutoMemoryStatus }>("/api/memory/auto/status"),
+
+  listMemoryProposals: (opts?: {
+    status?: MemoryProposalStatus | "all";
+    kind?: MemoryProposalKind;
+  }) => {
+    const qs = new URLSearchParams();
+    if (opts?.status) qs.set("status", opts.status);
+    if (opts?.kind) qs.set("kind", opts.kind);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<{ proposals: MemoryProposal[]; status: AutoMemoryStatus | null }>(
+      `/api/memory/auto/proposals${suffix}`
+    );
+  },
+
+  createMemoryProposal: (payload: {
+    kind?: MemoryProposalKind;
+    title: string;
+    summary: string;
+    content: string;
+    category?: MemoryProposalCategory;
+    targetPath?: string;
+    tags?: string[];
+    forcePending?: boolean;
+  }) =>
+    requestJson<{
+      proposal: MemoryProposal;
+      autoApproved: boolean;
+      status: AutoMemoryStatus;
+    }>("/api/memory/auto/proposals", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  approveMemoryProposal: (
+    id: string,
+    edits?: {
+      title?: string;
+      summary?: string;
+      targetPath?: string;
+      content?: string;
+      tags?: string[];
+      category?: MemoryProposalCategory;
+    }
+  ) =>
+    requestJson<{
+      proposal: MemoryProposal;
+      appliedTarget: string;
+      status: AutoMemoryStatus;
+    }>(`/api/memory/auto/proposals/${encodeURIComponent(id)}/approve`, {
+      method: "POST",
+      body: JSON.stringify(edits ?? {}),
+    }),
+
+  rejectMemoryProposal: (id: string) =>
+    requestJson<{ proposal: MemoryProposal; status: AutoMemoryStatus }>(
+      `/api/memory/auto/proposals/${encodeURIComponent(id)}/reject`,
+      { method: "POST" }
+    ),
+
+  deleteMemoryProposal: (id: string) =>
+    requestJson<{ ok: boolean; status: AutoMemoryStatus }>(
+      `/api/memory/auto/proposals/${encodeURIComponent(id)}`,
+      { method: "DELETE" }
+    ),
+
+  learnDistillSkill: (payload: {
+    sessionId?: string;
+    topic?: string;
+    source?: string;
+    forcePending?: boolean;
+  }) =>
+    requestJson<{
+      proposal: MemoryProposal;
+      autoApproved: boolean;
+      mode: "llm" | "deterministic";
+      status: AutoMemoryStatus;
+    }>("/api/memory/auto/learn", {
+      method: "POST",
+      body: JSON.stringify(payload),
     }),
 
   transcribeAudio: async (pcm16: Int16Array, lang = "spanish") => {

@@ -20,7 +20,7 @@ export type ProjectExplorerTab =
   | "workflows"
   | "standards";
 
-export type VaultViewMode = "editor" | "graph" | "split" | "library";
+export type VaultViewMode = "editor" | "graph" | "split" | "library" | "memory";
 export type SettingsSection = "general" | "windows" | "voice" | "system";
 export type SkillsSection = "skills" | "forge";
 
@@ -47,7 +47,7 @@ const VALID_PROJECT_TABS = new Set<ProjectExplorerTab>([
   "standards",
 ]);
 
-const VALID_VAULT_MODES = new Set<VaultViewMode>(["editor", "graph", "split", "library"]);
+const VALID_VAULT_MODES = new Set<VaultViewMode>(["editor", "graph", "split", "library", "memory"]);
 const VALID_SETTINGS_SECTIONS = new Set<SettingsSection>([
   "general",
   "windows",

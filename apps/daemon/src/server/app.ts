@@ -15,6 +15,7 @@ import {
   ForkFileModeSchema,
   type GlobalSearchResponse,
   McpServerConfigSchema,
+  MemoryProposalCategorySchema,
   OAuthFlowMethodSchema,
   PermissionModeSchema,
   ArtifactTypeSchema,
@@ -43,6 +44,7 @@ import type { ToolCatalog } from "../tools/catalog.js";
 import type { ToolForgeService } from "../tools/forge.js";
 import type { OmniDocService } from "../docs/omnidoc.js";
 import type { PageIndexService } from "../docs/pageindex.js";
+import type { AutoMemoryService } from "../memory/auto-memory.js";
 import type { HitlGate } from "../engine/hitl.js";
 import type { UserInputGate } from "../engine/user-input.js";
 import type { LocalWhisperStt } from "../voice/stt.js";
@@ -92,6 +94,7 @@ export interface AppDependencies {
   toolForge?: ToolForgeService;
   omniDoc?: OmniDocService;
   pageIndex?: PageIndexService;
+  autoMemory?: AutoMemoryService;
   hitlGate: HitlGate;
   userInputGate?: UserInputGate;
   stt?: LocalWhisperStt;
@@ -135,6 +138,8 @@ const ConfigPatchSchema = z.object({
   janitorToolResultsDays: z.number().int().min(1).max(365).optional(),
   janitorTranscriptsDays: z.number().int().min(7).max(3650).optional(),
   activeOutputStyle: z.string().nullable().optional(),
+  autoMemoryEnabled: z.boolean().optional(),
+  autoMemoryAutoApprove: z.boolean().optional(),
 });
 
 const SystemAgentModelPatchSchema = z.object({
@@ -2515,6 +2520,133 @@ export function createHonoApp(deps: AppDependencies): Hono {
     const ok = deps.pageIndex.deleteDoc(c.req.param("id"));
     if (!ok) return c.json({ error: "PageIndex document not found" }, 404);
     return c.json({ ok: true });
+  });
+
+  // --------------------------------------------------------------------------
+  // Auto-Learning (/learn) & Auto-Memory over Vault (Phase 28)
+  // --------------------------------------------------------------------------
+
+  const AutoMemoryCreateSchema = z.object({
+    kind: z.enum(["memory", "skill"]).default("memory"),
+    title: z.string().min(1).max(160),
+    summary: z.string().min(1).max(300),
+    content: z.string().min(1),
+    category: MemoryProposalCategorySchema.optional(),
+    targetPath: z.string().optional(),
+    tags: z.array(z.string()).optional(),
+    forcePending: z.boolean().optional(),
+  });
+
+  const AutoMemoryApproveSchema = z.object({
+    title: z.string().min(1).max(160).optional(),
+    summary: z.string().min(1).max(300).optional(),
+    targetPath: z.string().min(1).optional(),
+    content: z.string().min(1).optional(),
+    tags: z.array(z.string()).optional(),
+    category: MemoryProposalCategorySchema.optional(),
+  });
+
+  const AutoMemoryLearnSchema = z.object({
+    sessionId: z.string().optional(),
+    topic: z.string().optional(),
+    source: z.string().optional(),
+    forcePending: z.boolean().optional(),
+  });
+
+  const AutoMemoryExtractSchema = z.object({
+    sessionId: z.string().min(1),
+    forcePending: z.boolean().optional(),
+  });
+
+  app.get("/api/memory/auto/status", (c) => {
+    if (!deps.autoMemory) return c.json({ error: "AutoMemory not initialized" }, 503);
+    return c.json({ status: deps.autoMemory.getStatus() });
+  });
+
+  app.get("/api/memory/auto/proposals", (c) => {
+    if (!deps.autoMemory) return c.json({ proposals: [], status: null });
+    const statusParam = c.req.query("status");
+    const kindParam = c.req.query("kind");
+    const status =
+      statusParam === "pending" ||
+      statusParam === "approved" ||
+      statusParam === "rejected" ||
+      statusParam === "all"
+        ? statusParam
+        : "pending";
+    const kind = kindParam === "memory" || kindParam === "skill" ? kindParam : undefined;
+    return c.json({
+      proposals: deps.autoMemory.listProposals({ status, kind }),
+      status: deps.autoMemory.getStatus(),
+    });
+  });
+
+  app.post("/api/memory/auto/proposals", async (c) => {
+    if (!deps.autoMemory) return c.json({ error: "AutoMemory not initialized" }, 503);
+    const body = AutoMemoryCreateSchema.parse(await c.req.json());
+    const result =
+      body.kind === "skill"
+        ? deps.autoMemory.proposeSkill({
+            name: body.targetPath || body.title,
+            description: body.summary,
+            instructions: body.content,
+            tags: body.tags,
+            forcePending: body.forcePending,
+          })
+        : deps.autoMemory.proposeMemory({
+            title: body.title,
+            summary: body.summary,
+            content: body.content,
+            category: body.category,
+            targetPath: body.targetPath,
+            tags: body.tags,
+            forcePending: body.forcePending,
+          });
+    return c.json({ ...result, status: deps.autoMemory.getStatus() });
+  });
+
+  app.post("/api/memory/auto/proposals/:id/approve", async (c) => {
+    if (!deps.autoMemory) return c.json({ error: "AutoMemory not initialized" }, 503);
+    const body = AutoMemoryApproveSchema.parse(await c.req.json().catch(() => ({})));
+    const result = deps.autoMemory.approveProposal(c.req.param("id"), body);
+    return c.json({ ...result, status: deps.autoMemory.getStatus() });
+  });
+
+  app.post("/api/memory/auto/proposals/:id/reject", (c) => {
+    if (!deps.autoMemory) return c.json({ error: "AutoMemory not initialized" }, 503);
+    const proposal = deps.autoMemory.rejectProposal(c.req.param("id"));
+    return c.json({ proposal, status: deps.autoMemory.getStatus() });
+  });
+
+  app.delete("/api/memory/auto/proposals/:id", (c) => {
+    if (!deps.autoMemory) return c.json({ error: "AutoMemory not initialized" }, 503);
+    const ok = deps.autoMemory.deleteProposal(c.req.param("id"));
+    if (!ok) return c.json({ error: "Proposal not found" }, 404);
+    return c.json({ ok: true, status: deps.autoMemory.getStatus() });
+  });
+
+  app.post("/api/memory/auto/learn", async (c) => {
+    if (!deps.autoMemory) return c.json({ error: "AutoMemory not initialized" }, 503);
+    const body = AutoMemoryLearnSchema.parse(await c.req.json());
+    const res = await deps.autoMemory.distillSkill({
+      sessionId: body.sessionId,
+      topic: body.topic,
+      source: body.source,
+      workspaceRoot: deps.configStore.get().workspacePath,
+      forcePending: body.forcePending,
+    });
+    return c.json({ ...res, status: deps.autoMemory.getStatus() });
+  });
+
+  app.post("/api/memory/auto/extract", async (c) => {
+    if (!deps.autoMemory) return c.json({ error: "AutoMemory not initialized" }, 503);
+    const body = AutoMemoryExtractSchema.parse(await c.req.json());
+    const res = await deps.autoMemory.extractMemoriesFromSession({
+      sessionId: body.sessionId,
+      force: true,
+      forcePending: body.forcePending,
+    });
+    return c.json({ ...res, status: deps.autoMemory.getStatus() });
   });
 
   // --------------------------------------------------------------------------

@@ -80,6 +80,12 @@ import {
   PageIndexService,
   buildHierarchicalTreeFromMarkdown,
 } from "../docs/pageindex.js";
+import {
+  AutoMemoryService,
+  MEMORY_INDEX_PATH,
+  detectDurableMemorySignal,
+  upsertMemoryIndexEntry,
+} from "../memory/auto-memory.js";
 import { WorkflowEngine } from "../workflows/engine.js";
 import { createHonoApp } from "../server/app.js";
 
@@ -5390,6 +5396,194 @@ process.stdin.on("end", () => {
     });
     expect(delHttp.status).toBe(200);
     expect(pageIndex.listDocs()).toHaveLength(0);
+  });
+
+  it("supports /learn skill distillation, _memory/MEMORY.md Vault Auto-Memory, and Hermes write_approval inbox (Phase 28)", async () => {
+    // 1. Zero-token signal detector & idempotent _memory/MEMORY.md wikilink upserter
+    expect(detectDurableMemorySignal("hola que tal").matched).toBe(false);
+    expect(detectDurableMemorySignal("Recuerda que siempre prefiero TypeScript puro sin C++").matched).toBe(true);
+    expect(detectDurableMemorySignal("Nunca uses rm -rf en mis scripts de Windows").category).toBe("correction");
+
+    const idx1 = upsertMemoryIndexEntry("", {
+      category: "preference",
+      notePath: "_memory/preferences/ts-puro.md",
+      title: "TypeScript puro",
+      summary: "Sin dependencias nativas C++ en Windows",
+    });
+    expect(idx1).toContain("[[_memory/preferences/ts-puro|TypeScript puro]]");
+    // Re-upserting same note deduplicates cleanly
+    const idx2 = upsertMemoryIndexEntry(idx1, {
+      category: "preference",
+      notePath: "_memory/preferences/ts-puro.md",
+      title: "TypeScript puro",
+      summary: "Sin C++ ni Python",
+    });
+    expect(idx2.match(/_memory\/preferences\/ts-puro/g)?.length).toBe(1);
+    expect(idx2).toContain("Sin C++ ni Python");
+
+    // 2. End-to-end AutoMemoryService + SkillsRegistry + Vault + system-memory worker
+    const paths = resolveGladosPaths(tmpDir);
+    const secrets = new SecretsStore(paths.secretsFile);
+    const oauthManager = new OAuthManager(secrets);
+    const configStore = new ConfigStore(paths, secrets, oauthManager);
+    db = new GladosDatabase(paths.dbFile);
+    vault = new VaultService(configStore.get().vaultPath, db);
+    const registry = new AgentRegistry(paths.agentsDir, vault, configStore);
+    expect(registry.listSystemWorkers().some((w) => w.name === "system-memory")).toBe(true);
+
+    const skillsRegistry = new SkillsRegistry(paths.skillsDir, () => configStore.get().workspacePath);
+    const omniDoc = new OmniDocService({ vault, configStore });
+    const autoMemory = new AutoMemoryService(db, vault, configStore, {
+      skillsRegistry,
+      omniDoc,
+      agentRegistry: registry,
+    });
+    autoMemory.ensureMemoryIndex();
+    expect(vault.readNote(MEMORY_INDEX_PATH)).not.toBeNull();
+
+    const hitl = new HitlGate();
+    const toolCatalog = new ToolCatalog(vault, registry, hitl, skillsRegistry);
+    toolCatalog.setDatabase(db);
+    toolCatalog.setOmniDoc(omniDoc);
+    toolCatalog.setAutoMemory(autoMemory);
+    const modelResolver = new ModelResolver(configStore, secrets, oauthManager);
+
+    const session = db.createSession({ title: "Auto-Memory E2E" });
+    db.appendMessage({
+      sessionId: session.id,
+      role: "user",
+      content: "Recuerda que en mis proyectos siempre usamos PowerShell 5.1 con ; en lugar de &&",
+    });
+    db.appendMessage({
+      sessionId: session.id,
+      role: "assistant",
+      content: "Anotado: usaré `;` y comprobaré `$LASTEXITCODE` en Windows PowerShell 5.1.",
+    });
+
+    const ctx: ToolExecutionContext = {
+      sessionId: session.id,
+      runId: "run-28",
+      workspaceRoot: configStore.get().workspacePath,
+      permissionMode: "auto",
+      desktopMode: "off",
+      readFiles: new Map(),
+      emit: () => {},
+      depth: 0,
+      runChildAgent: async () => "ok",
+    };
+
+    // 3. `memory_propose` respects Hermes write_approval -> lands in `pending`, does NOT write Vault yet
+    const propRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("memory_propose")!,
+      {
+        title: "Regla PowerShell 5.1",
+        summary: "Usar ; y $LASTEXITCODE en Windows PowerShell 5.1 (no &&)",
+        content: "En Windows PowerShell 5.1 no existe `&&`; encadenar comandos con `;`.",
+        category: "correction",
+      },
+      ctx
+    );
+    expect(propRes.isError).toBe(false);
+    const propJson = JSON.parse(propRes.output) as {
+      proposalId: string;
+      status: string;
+      targetPath: string;
+      autoApproved: boolean;
+    };
+    expect(propJson.status).toBe("pending");
+    expect(propJson.autoApproved).toBe(false);
+    expect(vault.readNote(propJson.targetPath)).toBeNull();
+
+    // 4. `learn_distill_skill` crystallizes conversation into a pending Skill proposal
+    const learnRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("learn_distill_skill")!,
+      { topic: "powershell-windows-safe" },
+      ctx
+    );
+    expect(learnRes.isError).toBe(false);
+    const learnJson = JSON.parse(learnRes.output) as {
+      proposalId: string;
+      skillName: string;
+      status: string;
+    };
+    expect(learnJson.status).toBe("pending");
+    expect(learnJson.skillName).toBe("powershell-windows-safe");
+    expect(skillsRegistry.get("powershell-windows-safe")).toBeUndefined();
+
+    // 5. `memory_pending_list` lists both pending proposals
+    const pendingRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("memory_pending_list")!,
+      {},
+      ctx
+    );
+    expect(pendingRes.isError).toBe(false);
+    expect(JSON.parse(pendingRes.output).status.pendingCount).toBe(2);
+
+    // 6. REST API approval writes atomic Vault note + updates _memory/MEMORY.md + saves SKILL.md
+    const app = createHonoApp({
+      configStore,
+      secrets,
+      oauthManager,
+      database: db,
+      vault,
+      modelResolver,
+      agentRegistry: registry,
+      skillsRegistry,
+      toolCatalog,
+      omniDoc,
+      autoMemory,
+      hitlGate: hitl,
+    });
+
+    const approveMemHttp = await app.request(
+      `/api/memory/auto/proposals/${propJson.proposalId}/approve`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          summary: "PowerShell 5.1: usar ; + $LASTEXITCODE (editado por usuario)",
+        }),
+      }
+    );
+    expect(approveMemHttp.status).toBe(200);
+    expect(vault.readNote(propJson.targetPath)?.content).toContain("PowerShell 5.1");
+    const memoryIndexContent = vault.readNote(MEMORY_INDEX_PATH)?.content ?? "";
+    expect(memoryIndexContent).toContain("editado por usuario");
+    expect(autoMemory.getMemoryIndexPromptBlock()).toContain("Regla PowerShell 5.1");
+
+    const approveSkillHttp = await app.request(
+      `/api/memory/auto/proposals/${learnJson.proposalId}/approve`,
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }
+    );
+    expect(approveSkillHttp.status).toBe(200);
+    expect(skillsRegistry.get("powershell-windows-safe")?.description).toContain(
+      "powershell-windows-safe"
+    );
+
+    // 7. Rejecting a proposal leaves Vault untouched; enabling autoMemoryAutoApprove writes immediately
+    const rejCreate = autoMemory.proposeMemory({
+      title: "Nota descartable",
+      summary: "No guardar",
+      content: "Descartar esto",
+      category: "context",
+    });
+    const rejHttp = await app.request(
+      `/api/memory/auto/proposals/${rejCreate.proposal.id}/reject`,
+      { method: "POST" }
+    );
+    expect(rejHttp.status).toBe(200);
+    expect(vault.readNote(rejCreate.proposal.targetPath)).toBeNull();
+
+    configStore.update({ autoMemoryAutoApprove: true });
+    const autoRes = autoMemory.proposeMemory({
+      title: "Preferencia idioma",
+      summary: "Responder siempre en español conciso",
+      content: "El usuario prefiere respuestas directas en español.",
+      category: "preference",
+    });
+    expect(autoRes.autoApproved).toBe(true);
+    expect(vault.readNote(autoRes.proposal.targetPath)?.content).toContain("español");
+    expect(vault.readNote(MEMORY_INDEX_PATH)?.content).toContain("Preferencia idioma");
   });
 });
 

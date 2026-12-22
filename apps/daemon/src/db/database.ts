@@ -17,6 +17,10 @@ import type {
   FileCheckpoint,
   FinOpsSummary,
   GlobalSearchChatHit,
+  MemoryProposal,
+  MemoryProposalCategory,
+  MemoryProposalKind,
+  MemoryProposalStatus,
   OmniDocFormat,
   PageIndexDoc,
   PageIndexNodeDetail,
@@ -548,6 +552,26 @@ export class GladosDatabase {
 
       CREATE UNIQUE INDEX IF NOT EXISTS idx_page_index_nodes_doc_nodeid
         ON page_index_nodes(doc_id, node_id);
+
+      CREATE TABLE IF NOT EXISTS memory_proposals (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        category TEXT NOT NULL DEFAULT 'context',
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        target_path TEXT NOT NULL,
+        content TEXT NOT NULL,
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        source_session_id TEXT,
+        source_ref TEXT,
+        confidence REAL NOT NULL DEFAULT 0.8,
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at TEXT NOT NULL,
+        resolved_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_memory_proposals_status_created
+        ON memory_proposals(status, created_at DESC);
     `);
 
     // Idempotent column migrations for existing SQLite databases
@@ -2898,6 +2922,110 @@ export class GladosDatabase {
 
   deletePageIndexDoc(id: string): boolean {
     const res = this.db.prepare(`DELETE FROM page_index_docs WHERE id = ?`).run(id);
+    return Number(res.changes) > 0;
+  }
+
+  // ==========================================================================
+  // Auto-Memory & Procedural /learn Proposals (Phase 28 — write_approval)
+  // ==========================================================================
+
+  private mapMemoryProposalRow(row: Record<string, unknown>): MemoryProposal {
+    let tags: string[] = [];
+    try {
+      const parsed = JSON.parse(String(row.tags_json ?? "[]"));
+      if (Array.isArray(parsed)) tags = parsed.filter((t): t is string => typeof t === "string");
+    } catch {
+      tags = [];
+    }
+    return {
+      id: String(row.id),
+      kind: (row.kind === "skill" ? "skill" : "memory") as MemoryProposalKind,
+      category: String(row.category ?? "context") as MemoryProposalCategory,
+      title: String(row.title ?? ""),
+      summary: String(row.summary ?? ""),
+      targetPath: String(row.target_path ?? ""),
+      content: String(row.content ?? ""),
+      tags,
+      sourceSessionId: row.source_session_id ? String(row.source_session_id) : null,
+      sourceRef: row.source_ref ? String(row.source_ref) : null,
+      confidence: Number(row.confidence ?? 0.8),
+      status: String(row.status ?? "pending") as MemoryProposalStatus,
+      createdAt: String(row.created_at),
+      resolvedAt: row.resolved_at ? String(row.resolved_at) : null,
+    };
+  }
+
+  saveMemoryProposal(proposal: MemoryProposal): MemoryProposal {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO memory_proposals
+         (id, kind, category, title, summary, target_path, content, tags_json,
+          source_session_id, source_ref, confidence, status, created_at, resolved_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        proposal.id,
+        proposal.kind,
+        proposal.category,
+        proposal.title,
+        proposal.summary,
+        proposal.targetPath,
+        proposal.content,
+        JSON.stringify(proposal.tags ?? []),
+        proposal.sourceSessionId ?? null,
+        proposal.sourceRef ?? null,
+        proposal.confidence,
+        proposal.status,
+        proposal.createdAt,
+        proposal.resolvedAt ?? null
+      );
+    return proposal;
+  }
+
+  getMemoryProposal(id: string): MemoryProposal | undefined {
+    const row = this.db
+      .prepare(`SELECT * FROM memory_proposals WHERE id = ?`)
+      .get(id) as unknown as Record<string, unknown> | undefined;
+    return row ? this.mapMemoryProposalRow(row) : undefined;
+  }
+
+  listMemoryProposals(filter?: {
+    status?: MemoryProposalStatus | "all";
+    kind?: MemoryProposalKind;
+    limit?: number;
+  }): MemoryProposal[] {
+    const limit = Math.min(200, Math.max(1, filter?.limit ?? 80));
+    const where: string[] = [];
+    const args: Array<string | number> = [];
+    if (filter?.status && filter.status !== "all") {
+      where.push("status = ?");
+      args.push(filter.status);
+    }
+    if (filter?.kind) {
+      where.push("kind = ?");
+      args.push(filter.kind);
+    }
+    const sql = `SELECT * FROM memory_proposals${where.length > 0 ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY created_at DESC LIMIT ?`;
+    args.push(limit);
+    const rows = this.db.prepare(sql).all(...args) as unknown as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapMemoryProposalRow(r));
+  }
+
+  countMemoryProposalsByStatus(): { pending: number; approved: number; rejected: number } {
+    const rows = this.db
+      .prepare(`SELECT status, COUNT(*) as cnt FROM memory_proposals GROUP BY status`)
+      .all() as unknown as Array<{ status: string; cnt: number }>;
+    const counts = { pending: 0, approved: 0, rejected: 0 };
+    for (const r of rows) {
+      if (r.status === "pending") counts.pending = Number(r.cnt ?? 0);
+      else if (r.status === "approved") counts.approved = Number(r.cnt ?? 0);
+      else if (r.status === "rejected") counts.rejected = Number(r.cnt ?? 0);
+    }
+    return counts;
+  }
+
+  deleteMemoryProposal(id: string): boolean {
+    const res = this.db.prepare(`DELETE FROM memory_proposals WHERE id = ?`).run(id);
     return Number(res.changes) > 0;
   }
 }

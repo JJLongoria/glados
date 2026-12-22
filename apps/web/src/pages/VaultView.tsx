@@ -12,6 +12,7 @@ import {
   FolderOpen,
   FolderPlus,
   FolderTree,
+  GraduationCap,
   Link2,
   Loader2,
   Moon,
@@ -37,8 +38,9 @@ import { api } from "../api.js";
 import { VaultGraphCanvas } from "../components/VaultGraphCanvas.js";
 import { OmniDocImportModal } from "../components/OmniDocImportModal.js";
 import { PageIndexPanel } from "../components/PageIndexPanel.js";
+import { AutoMemoryInboxPanel } from "../components/AutoMemoryInboxPanel.js";
 
-type ViewMode = "editor" | "graph" | "split" | "library";
+type ViewMode = "editor" | "graph" | "split" | "library" | "memory";
 
 interface VaultViewProps {
   externalNoteRequest?: { path: string; nonce: number } | null;
@@ -160,6 +162,7 @@ export function VaultView({
   const [omniDocDroppedFile, setOmniDocDroppedFile] = useState<File | null>(null);
   const [vaultDragOver, setVaultDragOver] = useState(false);
   const [pageIndexCount, setPageIndexCount] = useState(0);
+  const [pendingMemoryCount, setPendingMemoryCount] = useState(0);
   const [creatingFolder, setCreatingFolder] = useState(false);
   const [newFolderPath, setNewFolderPath] = useState("");
   const [movingNote, setMovingNote] = useState(false);
@@ -202,16 +205,18 @@ export function VaultView({
   const loadVault = useCallback(
     async (selectPath?: string) => {
       try {
-        const [notesRes, graphRes, pidxRes] = await Promise.all([
+        const [notesRes, graphRes, pidxRes, autoMemRes] = await Promise.all([
           api.listVaultNotes(),
           api.getVaultGraph({ tags: includeTagEdges, phantoms: includePhantoms }),
           api.listPageIndexDocs().catch(() => ({ docs: [] })),
+          api.getAutoMemoryStatus().catch(() => ({ status: null })),
         ]);
         setVaultPath(notesRes.vaultPath);
         setNotes(notesRes.notes);
         setFolders(notesRes.folders);
         setGraph(graphRes.graph);
         setPageIndexCount(pidxRes.docs.length);
+        if (autoMemRes.status) setPendingMemoryCount(autoMemRes.status.pendingCount);
 
         if (selectPath) {
           await openNote(selectPath);
@@ -542,7 +547,7 @@ export function VaultView({
   return (
     <div className="flex h-full min-h-0 bg-[#0b0d11]">
       {/* Left Sidebar: Folder Tree + FTS5 Search + OmniDoc Dropzone */}
-      {viewMode !== "library" && (
+      {viewMode !== "library" && viewMode !== "memory" && (
       <aside
         onDragOver={(e) => {
           e.preventDefault();
@@ -831,6 +836,26 @@ export function VaultView({
                 </span>
               )}
             </button>
+            <button
+              type="button"
+              onClick={() => {
+                setViewMode("memory");
+                onRouteChange?.({ viewMode: "memory" }, "push");
+              }}
+              className={`px-3 py-1 rounded-lg text-xs font-medium flex items-center gap-1.5 cursor-pointer ${
+                viewMode === "memory"
+                  ? "bg-[#1a2232] text-[#ff8c1a]"
+                  : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              <GraduationCap className="w-3.5 h-3.5" />
+              Auto-Memory
+              {pendingMemoryCount > 0 && (
+                <span className="text-[10px] font-bold px-1.5 py-0.2 rounded-full bg-[#ff8c1a] text-[#0b0d11]">
+                  {pendingMemoryCount}
+                </span>
+              )}
+            </button>
           </div>
 
           <div className="flex items-center gap-2 text-xs min-w-0">
@@ -952,6 +977,17 @@ export function VaultView({
                 setViewMode("editor");
                 onRouteChange?.({ viewMode: "editor", notePath }, "push");
                 void openNote(notePath, false);
+              }}
+            />
+          )}
+
+          {viewMode === "memory" && (
+            <AutoMemoryInboxPanel
+              onPendingCountChange={setPendingMemoryCount}
+              onOpenVaultNote={(notePath) => {
+                setViewMode("editor");
+                onRouteChange?.({ viewMode: "editor", notePath }, "push");
+                void loadVault(notePath);
               }}
             />
           )}

@@ -44,6 +44,7 @@ import type { ProjectManager } from "../projects/manager.js";
 import type { CheckpointManager } from "./checkpoints.js";
 import type { PrivacyShield } from "./privacy-shield.js";
 import type { ProjectStandardsService } from "../standards/manager.js";
+import type { AutoMemoryService } from "../memory/auto-memory.js";
 import type { WorkflowExecutionContext } from "../workflows/engine.js";
 
 const MAX_MAIN_TURNS = 14;
@@ -123,6 +124,7 @@ function buildSystemPrompt(params: {
   activeProject?: ProjectDefinition;
   projectInstructions?: { fileName: string; content: string } | null;
   standardsInstructionsBlock?: string | null;
+  autoMemoryBlock?: string | null;
   sessionArtifacts?: Artifact[];
   activePlan?: SessionPlan | null;
   planMode?: boolean;
@@ -213,12 +215,17 @@ function buildSystemPrompt(params: {
     `Modo de permisos: ${params.permissionMode}`,
     `Control de escritorio (Skydive/Windows): ${params.desktopMode}`,
     "Memoria neuronal (Vault Obsidian): organiza el conocimiento duradero en carpetas y subcarpetas temáticas (`vault_list_folders`, `vault_create_folder`, `vault_move`, `vault_write`) en lugar de acumular todo en la raíz, enlaza siempre conceptos relacionados con `[[wikilinks]]` para formar caminos neuronales y usa `vault_graph` para recorrer ideas conectadas.",
+    "Auto-Memory y /learn: cuando el usuario te corrija una regla recurrente o exprese una preferencia/decisión duradera, propón guardarla en `_memory/MEMORY.md` usando `memory_propose` (pasa por la bandeja de aprobación salvo auto-aprobación). Cuando completes un procedimiento complejo reutilizable o te pidan `/learn`, usa `learn_distill_skill` para cristalizarlo en una `SKILL.md`.",
     "OmniDoc (Conversión Universal a Markdown): usa `doc_convert_to_markdown` para leer o ingerir cualquier documento local (PDF, DOCX, XLSX/CSV, PPTX, EPUB, audio/vídeo, imágenes) o URL (artículos web, YouTube con transcripción y capítulos, GitHub, Reddit, X/Twitter, Bluesky, Hacker News, Wikipedia) en Markdown estructurado y, si procede, guardarlo directamente en el Vault (`saveToVault: true`).",
     "PageIndex (RAG sin Vectores por Árbol de Razonamiento): para documentos largos y complejos (PDFs extensos, contratos, manuales, libros EPUB, transcripciones largas), indícelos con `pageindex_index_doc`, inspecciona su árbol jerárquico con `pageindex_get_tree`, lee secciones exactas intactas con `pageindex_read_nodes` o haz consultas razonadas citadas con `pageindex_query` (`[nodeId · pág. X-Y]`).",
     "Artifacts / Live Canvas: cuando el usuario te pida prototipos interactivos HTML/CSS/JS, calculadoras, dashboards, diagramas Mermaid, gráficos SVG, informes largos en Markdown, tablas CSV/JSON o módulos de código completos, créalos con `artifact_create` y refínalos con `artifact_update` (consulta la skill `live-canvas` para mejores prácticas). El usuario puede editar artifacts manualmente en el Live Canvas: llama SIEMPRE a `artifact_read` antes de `artifact_update` para revisar y respetar sus cambios.",
     "Modo Plan Interactivo: cuando el usuario pida planificar una arquitectura, refactorización o tarea compleja antes de modificar nada (p. ej. 'vamos a planificar X'), llama primero a `plan_enter` para activar el Modo Plan (solo lectura), investiga con herramientas de lectura y presenta un plan estructurado con checklist usando `plan_create`. Cuando el plan ya haya sido aprobado y estés ejecutándolo, actualiza cada paso en vivo con `plan_update_step` (`in_progress` al empezar y `done`/`failed` al terminar).",
     "Interfaz de voz: la consola web de GLaDOS incluye micrófono (STT) y síntesis de voz (TTS) integrada; cuando el usuario activa 'Voz: ON', tus respuestas se leen en voz alta automáticamente, así que no digas que careces de salida de voz.",
   ];
+
+  if (params.autoMemoryBlock && !params.isChild) {
+    dynamicParts.push("", params.autoMemoryBlock);
+  }
 
   if (params.activeProject) {
     const stack = params.activeProject.stack;
@@ -378,6 +385,7 @@ export class ReactEngine {
   private checkpointManager?: CheckpointManager;
   private privacyShield?: PrivacyShield;
   private standardsService?: ProjectStandardsService;
+  private autoMemory?: AutoMemoryService;
 
   constructor(
     private readonly configStore: ConfigStore,
@@ -413,6 +421,10 @@ export class ReactEngine {
 
   setStandardsService(standards: ProjectStandardsService): void {
     this.standardsService = standards;
+  }
+
+  setAutoMemory(service: AutoMemoryService): void {
+    this.autoMemory = service;
   }
 
   private getSessionReadMap(sessionId: string): Map<string, ReadFileRecord> {
@@ -546,6 +558,120 @@ export class ReactEngine {
         message: assistantMessage,
       });
 
+      return assistantMessage;
+    }
+
+    // Phase 28: Handle `/learn [topic, URL, or "de esta conversación"]` slash command
+    const learnCmdMatch = effectiveUserText.match(/^\/learn(?:\s+([\s\S]*))?$/i);
+    if (learnCmdMatch && this.autoMemory) {
+      const rawArg = learnCmdMatch[1]?.trim() || "";
+      const runId = crypto.randomUUID();
+      const effectiveModelId =
+        params.modelOverride?.trim() || session.modelOverride?.trim() || config.defaultModel;
+
+      this.database.appendMessage({
+        sessionId: params.sessionId,
+        role: "user",
+        content: effectiveUserText,
+      });
+
+      params.emit({
+        type: "chat.started",
+        sessionId: params.sessionId,
+        runId,
+        agentName: "system-memory",
+        model: effectiveModelId,
+      });
+
+      const urlMatch = rawArg.match(/https?:\/\/\S+/i);
+      const source = urlMatch?.[0];
+      const topic = rawArg.replace(/https?:\/\/\S+/gi, "").trim() || undefined;
+      const activeProj = session.projectId ? this.projectManager?.get(session.projectId) : undefined;
+
+      const distilled = await this.autoMemory.distillSkill({
+        sessionId: params.sessionId,
+        topic,
+        source,
+        workspaceRoot: activeProj?.rootPath ?? config.workspacePath,
+        signal: params.signal,
+      });
+
+      const statusBadge = distilled.autoApproved
+        ? `✅ **Skill \`/${distilled.proposal.targetPath}\` guardada y activada automáticamente** en Skills.`
+        : `📥 **Skill \`/${distilled.proposal.targetPath}\` enviada a la bandeja de revisión** (**Vault → Auto-Memory**) esperando tu aprobación (\`write_approval\`).`;
+
+      const replyContent = [
+        statusBadge,
+        "",
+        `- **Descripción:** ${distilled.proposal.summary}`,
+        `- **Etiquetas:** ${distilled.proposal.tags.map((t) => `\`${t}\``).join(", ")}`,
+        ...(distilled.proposal.sourceRef ? [`- **Fuente:** \`${distilled.proposal.sourceRef}\``] : []),
+        "",
+        "### Vista previa de la Skill cristalizada",
+        "",
+        distilled.proposal.content.slice(0, 2400),
+      ].join("\n");
+
+      const assistantMessage = this.database.appendMessage({
+        sessionId: params.sessionId,
+        role: "assistant",
+        content: replyContent,
+        agentName: "system-memory",
+        model: effectiveModelId,
+      });
+
+      params.emit({
+        type: "chat.done",
+        sessionId: params.sessionId,
+        runId,
+        message: assistantMessage,
+      });
+
+      return assistantMessage;
+    }
+
+    // Phase 28: Handle `/memory` or `/memory pending` slash command
+    const memoryCmdMatch = effectiveUserText.match(/^\/memory(?:\s+(pending|status))?$/i);
+    if (memoryCmdMatch && this.autoMemory) {
+      const runId = crypto.randomUUID();
+      const effectiveModelId =
+        params.modelOverride?.trim() || session.modelOverride?.trim() || config.defaultModel;
+      this.database.appendMessage({
+        sessionId: params.sessionId,
+        role: "user",
+        content: effectiveUserText,
+      });
+      const st = this.autoMemory.getStatus();
+      const pending = this.autoMemory.listProposals({ status: "pending", limit: 20 });
+      const lines = [
+        `### 🧠 Auto-Memory del Vault (\`${st.memoryIndexPath}\`)`,
+        `- **Estado:** ${st.enabled ? "Activa" : "Desactivada"} · **Auto-aprobación:** ${st.autoApprove ? "Activada" : "Revisión manual (`write_approval`)"}`,
+        `- **Recuerdos en \`MEMORY.md\`:** ${st.memoryIndexEntries} · **Pendientes:** ${st.pendingCount} · **Aprobados:** ${st.approvedCount}`,
+        "",
+      ];
+      if (pending.length === 0) {
+        lines.push("No hay propuestas pendientes de revisión en la bandeja.");
+      } else {
+        lines.push("## Propuestas pendientes de revisión (Vault → Auto-Memory)");
+        for (const p of pending) {
+          lines.push(
+            `- **[${p.kind === "skill" ? "SKILL" : p.category.toUpperCase()}] ${p.title}** (\`${p.targetPath}\`): ${p.summary}`
+          );
+        }
+      }
+      const assistantMessage = this.database.appendMessage({
+        sessionId: params.sessionId,
+        role: "assistant",
+        content: lines.join("\n"),
+        agentName: "system-memory",
+        model: effectiveModelId,
+      });
+      params.emit({
+        type: "chat.done",
+        sessionId: params.sessionId,
+        runId,
+        message: assistantMessage,
+      });
       return assistantMessage;
     }
 
@@ -1006,6 +1132,17 @@ export class ReactEngine {
       usage: result.usage,
     });
 
+    // Phase 28: Non-blocking continuous Auto-Memory extraction (0 tokens unless a durable signal is present)
+    if (this.autoMemory && cleanedMessage) {
+      void this.autoMemory
+        .extractMemoriesFromSession({
+          sessionId: params.sessionId,
+          latestUserMessage: cleanedMessage,
+          latestAssistantMessage: assistantMessage.content,
+        })
+        .catch(() => {});
+    }
+
     return assistantMessage;
   }
 
@@ -1296,6 +1433,8 @@ export class ReactEngine {
           ).values(),
         ];
 
+    const autoMemoryBlock = !isChild ? this.autoMemory?.getMemoryIndexPromptBlock() ?? null : null;
+
     const systemPrompt = buildSystemPrompt({
       agent: params.agent,
       userProfile,
@@ -1307,6 +1446,7 @@ export class ReactEngine {
       activeProject: params.activeProject,
       projectInstructions,
       standardsInstructionsBlock,
+      autoMemoryBlock,
       sessionArtifacts,
       activePlan,
       planMode: currentPlanMode,

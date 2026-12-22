@@ -120,6 +120,12 @@ export function SettingsView({
   const [vaultSemanticSearchEnabled, setVaultSemanticSearchEnabled] = useState(
     config.vaultSemanticSearchEnabled ?? true
   );
+  const [autoMemoryEnabled, setAutoMemoryEnabled] = useState(
+    config.autoMemoryEnabled ?? true
+  );
+  const [autoMemoryAutoApprove, setAutoMemoryAutoApprove] = useState(
+    config.autoMemoryAutoApprove ?? false
+  );
   const [privacyShieldEnabled, setPrivacyShieldEnabled] = useState(
     config.privacyShieldEnabled ?? true
   );
@@ -183,6 +189,8 @@ export function SettingsView({
     setWebSearchSearxngUrl(config.webSearchSearxngUrl ?? "");
     setDailyCostAlertUsd(config.dailyCostAlertUsd ?? 0);
     setVaultSemanticSearchEnabled(config.vaultSemanticSearchEnabled ?? true);
+    setAutoMemoryEnabled(config.autoMemoryEnabled ?? true);
+    setAutoMemoryAutoApprove(config.autoMemoryAutoApprove ?? false);
     setPrivacyShieldEnabled(config.privacyShieldEnabled ?? true);
     setPrivacyShieldRedactPii(config.privacyShieldRedactPii ?? false);
     setJanitorAutoEnabled(config.janitorAutoEnabled ?? true);
@@ -201,6 +209,8 @@ export function SettingsView({
     config.webSearchSearxngUrl,
     config.dailyCostAlertUsd,
     config.vaultSemanticSearchEnabled,
+    config.autoMemoryEnabled,
+    config.autoMemoryAutoApprove,
     config.privacyShieldEnabled,
     config.privacyShieldRedactPii,
     config.janitorAutoEnabled,
@@ -279,6 +289,8 @@ export function SettingsView({
         webSearchSearxngUrl: webSearchSearxngUrl.trim(),
         dailyCostAlertUsd: Math.max(0, Number(dailyCostAlertUsd) || 0),
         vaultSemanticSearchEnabled,
+        autoMemoryEnabled,
+        autoMemoryAutoApprove,
         privacyShieldEnabled,
         privacyShieldRedactPii,
       });
@@ -870,6 +882,25 @@ export function SettingsView({
                         className="accent-purple-400"
                       />
                       <span>Activar búsqueda semántica híbrida en el Vault (embeddings locales multilingües + FTS5)</span>
+                    </label>
+                    <label className="flex items-center gap-2.5 text-xs text-slate-200 cursor-pointer pt-1">
+                      <input
+                        type="checkbox"
+                        checked={autoMemoryEnabled}
+                        onChange={(e) => setAutoMemoryEnabled(e.target.checked)}
+                        className="accent-cyan-400"
+                      />
+                      <span>Activar Auto-Memory duradera (`_memory/MEMORY.md` inyectado en cada sesión + extracción continua)</span>
+                    </label>
+                    <label className="flex items-center gap-2.5 text-xs text-slate-300 cursor-pointer pl-5">
+                      <input
+                        type="checkbox"
+                        disabled={!autoMemoryEnabled}
+                        checked={autoMemoryAutoApprove}
+                        onChange={(e) => setAutoMemoryAutoApprove(e.target.checked)}
+                        className="accent-[#ff8c1a]"
+                      />
+                      <span>Auto-aprobar propuestas de Auto-Memory y `/learn` (sin pasar por la bandeja manual `write_approval`)</span>
                     </label>
                   </div>
 

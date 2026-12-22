@@ -98,6 +98,9 @@ export const ALL_GLADOS_TOOLS = [
   "pageindex_get_tree",
   "pageindex_read_nodes",
   "pageindex_query",
+  "learn_distill_skill",
+  "memory_propose",
+  "memory_pending_list",
 ] as const;
 
 const SYSTEM_COMPACTOR_INSTRUCTIONS = [
@@ -131,10 +134,21 @@ const SYSTEM_INDEXER_INSTRUCTIONS = [
   "3. Al sintetizar respuestas finales, cita siempre la sección y páginas exactas (`[nodeId · pág. X-Y]`) sin inventar nada fuera del texto leído.",
 ].join("\n");
 
+const SYSTEM_MEMORY_INSTRUCTIONS = [
+  "Eres `system-memory`, el Agente de Sistema interno de Auto-Memory y Auto-Aprendizaje (`/learn`) de GLaDOS.",
+  "Tus dos misiones son:",
+  "1. Extraer recuerdos duraderos, concisos y verificables (preferencias del usuario, correcciones recurrentes, decisiones técnicas, contexto estable) para notas atómicas del Vault enlazadas desde `_memory/MEMORY.md`.",
+  "2. Cristalizar procedimientos complejos o documentación ingerida en skills reutilizables (`SKILL.md`) claras, paso a paso y con verificación.",
+  "Reglas estrictas:",
+  "- Ignora ruido conversacional, saludos, pruebas desechables o hechos efímeros.",
+  "- Sé conciso, concreto y fiel: nunca inventes preferencias ni pasos no confirmados.",
+].join("\n");
+
 export const SYSTEM_WORKER_NAMES = new Set([
   "system-compactor",
   "system-memory-consolidator",
   "system-indexer",
+  "system-memory",
 ]);
 
 /**
@@ -216,6 +230,19 @@ export class AgentRegistry {
         reasoningEffort: assignedEfforts["system-indexer"] ?? "low",
         tools: [],
         instructions: SYSTEM_INDEXER_INSTRUCTIONS,
+        isSystem: true,
+        kind: "system_worker",
+      },
+      {
+        name: "system-memory",
+        displayName: "System Auto-Memory & /learn",
+        description:
+          "Agente de sistema interno que propone notas atómicas para `_memory/MEMORY.md` tras correcciones/decisiones y cristaliza skills reutilizables con `/learn`.",
+        model: assigned["system-memory"]?.trim() || fallbackModel,
+        temperature: 0.15,
+        reasoningEffort: assignedEfforts["system-memory"] ?? "low",
+        tools: [],
+        instructions: SYSTEM_MEMORY_INSTRUCTIONS,
         isSystem: true,
         kind: "system_worker",
       },
