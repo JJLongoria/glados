@@ -3056,5 +3056,226 @@ process.stdin.on("end", () => {
     const switchMainJson = (await switchMainRes.json()) as { git: { branch: string | null } };
     expect(switchMainJson.git.branch).toBe("main");
   });
+
+  it("supports Phase 18 interactive Plan Mode (autonomous plan_enter, strict read-only guard, versioned plans, inline comments, co-editing guard, approval, and live checklist)", async () => {
+    const paths = resolveGladosPaths(tmpDir);
+    const secrets = new SecretsStore(paths.secretsFile);
+    const oauthManager = new OAuthManager(secrets);
+    const configStore = new ConfigStore(paths, secrets, oauthManager);
+    db = new GladosDatabase(paths.dbFile);
+    vault = new VaultService(configStore.get().vaultPath, db);
+    const registry = new AgentRegistry(paths.agentsDir, vault, configStore);
+    const hitl = new HitlGate();
+    const toolCatalog = new ToolCatalog(vault, registry, hitl);
+    const modelResolver = new ModelResolver(configStore, secrets, oauthManager);
+    toolCatalog.setDatabase(db);
+
+    const session = db.createSession({ title: "Phase 18 Plan Test" });
+    expect(session.planMode).toBe(false);
+
+    const wsEvents: Array<{ type: string; [k: string]: unknown }> = [];
+    const readFiles = new Map();
+    const readPlanVersions = new Map<string, number>();
+
+    let planMode = false;
+    const localDb = db;
+    const makeCtx = () => ({
+      sessionId: session.id,
+      runId: "run-plan-18",
+      workspaceRoot: tmpDir,
+      permissionMode: "auto" as const,
+      desktopMode: "off" as const,
+      planMode,
+      setPlanMode: (enabled: boolean, reason?: string) => {
+        planMode = enabled;
+        localDb.updateSession(session.id, { planMode: enabled });
+        wsEvents.push({ type: "chat.plan_mode", sessionId: session.id, enabled, reason });
+      },
+      readFiles,
+      readPlanVersions,
+      emit: (ev: unknown) => {
+        wsEvents.push(ev as { type: string });
+      },
+      depth: 0,
+      runChildAgent: async () => "ok",
+    });
+
+    // 1. GLaDOS autonomously calls plan_enter -> turns on Plan Mode in DB & WS
+    const enterRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("plan_enter")!,
+      { reason: "Diseñar sistema de caché" },
+      makeCtx()
+    );
+    expect(enterRes.isError).toBe(false);
+    expect(planMode).toBe(true);
+    expect(db.getSession(session.id)?.planMode).toBe(true);
+    expect(wsEvents.some((e) => e.type === "chat.plan_mode" && e.enabled === true)).toBe(true);
+
+    // 2. Strict read-only guard blocks mutating tools while Plan Mode is ON
+    const blockedWrite = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("fs_write")!,
+      { path: "should-not-exist.txt", content: "blocked" },
+      makeCtx()
+    );
+    expect(blockedWrite.isError).toBe(true);
+    expect(blockedWrite.output).toContain("MODO PLAN");
+    expect(fs.existsSync(path.join(tmpDir, "should-not-exist.txt"))).toBe(false);
+
+    // Read-only tools still succeed in Plan Mode
+    fs.writeFileSync(path.join(tmpDir, "existing.txt"), "hello plan", "utf8");
+    const allowedRead = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("fs_read")!,
+      { path: "existing.txt" },
+      makeCtx()
+    );
+    expect(allowedRead.isError).toBe(false);
+    expect(allowedRead.output).toContain("hello plan");
+
+    // 3. plan_create creates v1 with checklist steps and emits chat.plan
+    const createRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("plan_create")!,
+      {
+        title: "Plan de caché local",
+        summary: "Añadir capa LRU con métricas",
+        content: "# Plan\n\nUsar LRU en memoria con TTL configurable.",
+        steps: [
+          { id: "step-1", title: "Crear módulo LRU", description: "src/cache/lru.ts" },
+          { id: "step-2", title: "Añadir tests unitarios" },
+        ],
+      },
+      makeCtx()
+    );
+    expect(createRes.isError).toBe(false);
+    const createdMeta = JSON.parse(createRes.output) as { planId: string; version: number };
+    expect(createdMeta.version).toBe(1);
+    expect(wsEvents.some((e) => e.type === "chat.plan" && e.action === "created")).toBe(true);
+
+    const app = createHonoApp({
+      configStore,
+      secrets,
+      oauthManager,
+      database: db,
+      vault,
+      modelResolver,
+      agentRegistry: registry,
+      toolCatalog,
+      hitlGate: hitl,
+    });
+
+    // 4. User adds an inline review comment & manually edits the plan to v2
+    const commentRes = await app.request(`/api/plans/${createdMeta.planId}/comments`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        stepId: "step-1",
+        quotedText: "TTL configurable",
+        comment: "Añade también límite máximo de entradas (maxItems).",
+      }),
+    });
+    expect(commentRes.status).toBe(201);
+
+    const manualEditRes = await app.request(`/api/plans/${createdMeta.planId}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        content: "# Plan\n\nUsar LRU con TTL y maxItems=500.",
+      }),
+    });
+    expect(manualEditRes.status).toBe(200);
+    const manualEditJson = (await manualEditRes.json()) as {
+      plan: { version: number; lastEditedBy: string };
+    };
+    expect(manualEditJson.plan.version).toBe(2);
+    expect(manualEditJson.plan.lastEditedBy).toBe("user");
+
+    // 5. Co-editing guard blocks plan_update until plan_read inspects user's v2 & comments
+    const guardedUpdate = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("plan_update")!,
+      { planId: createdMeta.planId, content: "overwrite attempt" },
+      makeCtx()
+    );
+    expect(guardedUpdate.isError).toBe(true);
+    expect(guardedUpdate.output).toContain("plan_read");
+
+    const readPlanRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("plan_read")!,
+      { planId: createdMeta.planId },
+      makeCtx()
+    );
+    expect(readPlanRes.isError).toBe(false);
+    expect(readPlanRes.output).toContain("maxItems=500");
+    expect(readPlanRes.output).toContain("límite máximo de entradas");
+
+    const refinedRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("plan_update")!,
+      {
+        planId: createdMeta.planId,
+        content: "# Plan v3\n\nUsar LRU con TTL y maxItems=500 + métricas.",
+        resolveComments: true,
+      },
+      makeCtx()
+    );
+    expect(refinedRes.isError).toBe(false);
+    expect(db.getPlan(createdMeta.planId)?.version).toBe(3);
+    expect(db.getPlan(createdMeta.planId)?.comments.every((c: { resolved: boolean }) => c.resolved)).toBe(true);
+
+    // 6. User approves plan via REST -> turns OFF planMode and marks plan approved
+    const approveRes = await app.request(`/api/plans/${createdMeta.planId}/approve`, {
+      method: "POST",
+    });
+    expect(approveRes.status).toBe(200);
+    expect(db.getSession(session.id)?.planMode).toBe(false);
+    expect(db.getPlan(createdMeta.planId)?.status).toBe("approved");
+    planMode = false;
+
+    // Now mutating tools are unlocked again
+    const allowedWrite = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("fs_write")!,
+      { path: "created-after-approval.txt", content: "ok" },
+      makeCtx()
+    );
+    expect(allowedWrite.isError).toBe(false);
+    expect(fs.existsSync(path.join(tmpDir, "created-after-approval.txt"))).toBe(true);
+
+    // 7. Live checklist updates via plan_update_step -> executing -> completed
+    const step1Res = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("plan_update_step")!,
+      {
+        planId: createdMeta.planId,
+        updates: [{ stepId: "step-1", status: "in_progress", note: "Implementando LRU" }],
+      },
+      makeCtx()
+    );
+    expect(step1Res.isError).toBe(false);
+    expect(db.getPlan(createdMeta.planId)?.status).toBe("executing");
+
+    const finishRes = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("plan_update_step")!,
+      {
+        planId: createdMeta.planId,
+        updates: [
+          { stepId: "step-1", status: "done" },
+          { stepId: "step-2", status: "done", note: "Tests en verde" },
+        ],
+      },
+      makeCtx()
+    );
+    expect(finishRes.isError).toBe(false);
+    expect(db.getPlan(createdMeta.planId)?.status).toBe("completed");
+
+    // 8. Starter plan-mode skill is seeded & MCP read-only heuristic allows Context7 while blocking mutations
+    const skillsReg = new SkillsRegistry(paths.skillsDir, () => tmpDir);
+    const planSkill = skillsReg.get("plan-mode");
+    expect(planSkill).toBeDefined();
+    expect(planSkill?.instructions).toContain("Context7");
+
+    const { isMcpToolReadOnlySafe } = await import("../tools/catalog.js");
+    expect(isMcpToolReadOnlySafe("resolve-library-id", undefined)).toBe(true);
+    expect(isMcpToolReadOnlySafe("query-docs", undefined)).toBe(true);
+    expect(isMcpToolReadOnlySafe("get-library-docs", undefined)).toBe(true);
+    expect(isMcpToolReadOnlySafe("create_issue", undefined)).toBe(false);
+    expect(isMcpToolReadOnlySafe("delete_file", undefined)).toBe(false);
+    expect(isMcpToolReadOnlySafe("custom_tool", true)).toBe(true);
+  });
 });
 

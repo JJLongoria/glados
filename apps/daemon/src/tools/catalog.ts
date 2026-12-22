@@ -5,7 +5,14 @@ import { promisify } from "node:util";
 import { z } from "zod";
 
 const execFileAsync = promisify(execFile);
-import { ArtifactTypeSchema, type DesktopMode, type PermissionMode, type ServerWsMessage, type ToolDescriptor } from "@glados/shared";
+import {
+  ArtifactTypeSchema,
+  PlanStepStatusSchema,
+  type DesktopMode,
+  type PermissionMode,
+  type ServerWsMessage,
+  type ToolDescriptor,
+} from "@glados/shared";
 import type { GladosDatabase } from "../db/database.js";
 import type { ConfigStore } from "../config/store.js";
 import type { SecretsStore } from "../config/secrets.js";
@@ -57,8 +64,11 @@ export interface ToolExecutionContext {
   screenshotsDir?: string;
   permissionMode: PermissionMode;
   desktopMode: DesktopMode;
+  planMode?: boolean;
+  setPlanMode?: (enabled: boolean, reason?: string) => void;
   readFiles: Map<string, ReadFileRecord>;
   readArtifactVersions?: Map<string, number>;
+  readPlanVersions?: Map<string, number>;
   pendingImages?: PendingImageAttachment[];
   recordFileCheckpoint?: (params: {
     toolName: string;
@@ -235,6 +245,19 @@ function htmlToReadableText(html: string): string {
     .trim();
 }
 
+const MCP_MUTATING_TOKENS =
+  /(?:^|[_-])(create|write|edit|update|delete|remove|drop|insert|put|post|patch|send|run|exec|execute|deploy|push|merge|kill|set|add|modify|save|apply|install|uninstall|publish|trigger|start|stop|restart|reset|clear|purge|revoke|approve|reject|commit|checkout|rename|move)(?:$|[_-])/i;
+
+const MCP_READONLY_TOKENS =
+  /(?:^|[_-])(get|read|list|search|query|find|fetch|resolve|lookup|docs|doc|inspect|describe|show|status|info|check|view|explain|browse|count|stats|summary|outline|symbols|graph|diff|log|history)(?:$|[_-])/i;
+
+export function isMcpToolReadOnlySafe(originalName: string, readOnlyHint?: boolean): boolean {
+  if (readOnlyHint === true) return true;
+  if (readOnlyHint === false) return false;
+  if (MCP_MUTATING_TOKENS.test(originalName)) return false;
+  return MCP_READONLY_TOKENS.test(originalName);
+}
+
 export class ToolCatalog {
   private readonly tools = new Map<string, GladosToolDefinition<unknown>>();
   private cronScheduler?: CronScheduler;
@@ -323,6 +346,16 @@ export class ToolCatalog {
       rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)
         ? (rawArgs as Record<string, unknown>)
         : {};
+
+    // Phase 18: Strict read-only guard while Plan Mode is active.
+    // Allow MCP tools explicitly marked readOnlyHint=true, plus read/query/lookup tools
+    // (such as Context7 docs lookup or web search MCPs) that omit MCP annotations.
+    if (ctx.planMode && !isMcpToolReadOnlySafe(mcpTool.originalName, mcpTool.readOnlyHint)) {
+      return {
+        output: `MODO PLAN (solo lectura) está activo: no puedes ejecutar la herramienta MCP mutante "${mcpTool.fullName}". Usa solo herramientas de lectura/consulta (código, web, Vault o MCPs de consulta como Context7) y actualiza el plan con plan_create o plan_update hasta que el usuario lo apruebe.`,
+        isError: true,
+      };
+    }
 
     // Phase 16: Granular allow/ask/deny permissions (deny > ask > allow)
     const permEval = this.standardsService?.evaluatePermission(
@@ -413,6 +446,14 @@ export class ToolCatalog {
     if (!parsed.success) {
       return {
         output: `Invalid tool arguments for ${tool.descriptor.name}: ${parsed.error.message}`,
+        isError: true,
+      };
+    }
+
+    // Phase 18: Strict read-only guard while Plan Mode is active
+    if (ctx.planMode && !tool.descriptor.readOnly && tool.descriptor.category !== "plan") {
+      return {
+        output: `MODO PLAN (solo lectura) está activo: no puedes ejecutar la herramienta mutante "${tool.descriptor.name}". Explora el código/contexto con herramientas de solo lectura y crea o actualiza el plan con plan_create / plan_update. El usuario aprobará el plan antes de ejecutar cambios.`,
         isError: true,
       };
     }
@@ -2313,6 +2354,292 @@ export class ToolCatalog {
           "",
           artifact.content,
         ].join("\n");
+      },
+    });
+
+    // ---- Interactive Plan Mode, Live Checklist & Review Comments (Phase 18) ----
+
+    this.register({
+      descriptor: {
+        name: "plan_enter",
+        description:
+          "Activate interactive Plan Mode (strict read-only planning phase) on the current chat session. Call this whenever the user asks to plan a feature, refactor, architecture, or complex task before editing anything.",
+        category: "plan",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        reason: z
+          .string()
+          .optional()
+          .describe("Short explanation of what you are going to plan (shown in the UI)"),
+      }),
+      execute: async (args, ctx) => {
+        ctx.planMode = true;
+        if (ctx.setPlanMode) {
+          ctx.setPlanMode(true, args.reason);
+        } else if (this.database) {
+          this.database.updateSession(ctx.sessionId, { planMode: true });
+          ctx.emit({
+            type: "chat.plan_mode",
+            sessionId: ctx.sessionId,
+            enabled: true,
+            reason: args.reason,
+          });
+        }
+        return JSON.stringify({
+          planMode: true,
+          reason: args.reason ?? "Modo Plan activado",
+          note: "Plan Mode is now ACTIVE (strict read-only). Explore the codebase/context with read-only tools and call plan_create when ready to present the structured plan to the user.",
+        });
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "plan_create",
+        description:
+          "Create a structured, versioned implementation plan with an interactive checklist of steps and detailed Markdown documentation (supports Mermaid diagrams and GitHub callouts). Opens automatically in the user's Plan review side panel.",
+        category: "plan",
+        readOnly: false,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        title: z.string().min(1).max(180).describe("Clear title for the plan"),
+        summary: z.string().optional().describe("Short executive summary (1-2 sentences)"),
+        content: z
+          .string()
+          .min(1)
+          .describe("Detailed Markdown plan: architecture, files to change, risks, verification steps (supports Mermaid & callouts)"),
+        steps: z
+          .array(
+            z.object({
+              id: z.string().optional().describe("Optional short stable ID like 'step-1'"),
+              title: z.string().min(1).describe("Concise actionable step title"),
+              description: z.string().optional().describe("Optional detail on files or approach for this step"),
+              status: PlanStepStatusSchema.optional().describe("Defaults to 'pending'"),
+            })
+          )
+          .min(1)
+          .describe("Ordered checklist of executable steps"),
+        note: z.string().optional().describe("Version note"),
+      }),
+      execute: async (args, ctx) => {
+        if (!this.database) {
+          throw new Error("Database not attached to ToolCatalog for plans.");
+        }
+        const session = this.database.getSession(ctx.sessionId);
+        const plan = this.database.createPlan({
+          sessionId: ctx.sessionId,
+          projectId: session?.projectId ?? null,
+          title: args.title,
+          summary: args.summary ?? "",
+          content: args.content,
+          steps: args.steps,
+          status: "review",
+          author: "assistant",
+          note: args.note ?? "Versión inicial del plan",
+        });
+        ctx.readPlanVersions?.set(plan.id, plan.version);
+        ctx.emit({
+          type: "chat.plan",
+          sessionId: ctx.sessionId,
+          action: "created",
+          plan,
+        });
+        return JSON.stringify({
+          planId: plan.id,
+          version: plan.version,
+          title: plan.title,
+          status: plan.status,
+          steps: plan.steps.map((s) => ({ id: s.id, title: s.title, status: s.status })),
+          note: "Plan created and opened in the user's Plan panel for review and inline comments. Wait for user approval before executing mutations.",
+        });
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "plan_update",
+        description:
+          "Update an existing session plan (creating v2, v3, ...) to incorporate user inline review comments or refinements. Always call plan_read first if the user edited the plan manually.",
+        category: "plan",
+        readOnly: false,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        planId: z.string().optional().describe("Plan ID (defaults to the latest plan in this session)"),
+        title: z.string().min(1).max(180).optional(),
+        summary: z.string().optional(),
+        content: z.string().optional().describe("Full updated Markdown plan"),
+        steps: z
+          .array(
+            z.object({
+              id: z.string().optional(),
+              title: z.string().min(1),
+              description: z.string().optional(),
+              status: PlanStepStatusSchema.optional(),
+              note: z.string().optional(),
+            })
+          )
+          .optional()
+          .describe("Updated checklist of steps"),
+        note: z.string().optional().describe("Short description of what changed in this revision"),
+        resolveComments: z
+          .boolean()
+          .optional()
+          .describe("Set true after addressing the user's pending inline review comments"),
+      }),
+      execute: async (args, ctx) => {
+        if (!this.database) {
+          throw new Error("Database not attached to ToolCatalog for plans.");
+        }
+        const existing = args.planId
+          ? this.database.getPlan(args.planId)
+          : this.database.getLatestSessionPlan(ctx.sessionId);
+        if (!existing) {
+          throw new Error("No existing plan found in this session. Use plan_create first.");
+        }
+        if (
+          existing.lastEditedBy === "user" &&
+          ctx.readPlanVersions?.get(existing.id) !== existing.version
+        ) {
+          throw new Error(
+            `Co-editing guard: the user manually edited plan "${existing.title}" to v${existing.version}. Call plan_read({ planId: "${existing.id}" }) first to preserve their edits before calling plan_update.`
+          );
+        }
+        const plan = this.database.updatePlan(existing.id, {
+          title: args.title,
+          summary: args.summary,
+          content: args.content,
+          steps: args.steps,
+          author: "assistant",
+          note: args.note,
+          resolveComments: args.resolveComments,
+        });
+        ctx.readPlanVersions?.set(plan.id, plan.version);
+        ctx.emit({
+          type: "chat.plan",
+          sessionId: ctx.sessionId,
+          action: "updated",
+          plan,
+        });
+        return JSON.stringify({
+          planId: plan.id,
+          version: plan.version,
+          title: plan.title,
+          status: plan.status,
+          steps: plan.steps.map((s) => ({ id: s.id, title: s.title, status: s.status })),
+          note: `Plan updated to v${plan.version} in the Plan review panel.`,
+        });
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "plan_read",
+        description:
+          "Read the active plan for this session, including its full Markdown content, step IDs/statuses, version history metadata, and any unresolved inline review comments left by the user.",
+        category: "plan",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        planId: z.string().optional().describe("Optional plan ID (defaults to latest plan in this session)"),
+      }),
+      execute: async (args, ctx) => {
+        if (!this.database) {
+          throw new Error("Database not attached to ToolCatalog for plans.");
+        }
+        const plan = args.planId
+          ? this.database.getPlan(args.planId)
+          : this.database.getLatestSessionPlan(ctx.sessionId);
+        if (!plan) return "No plan exists in this session yet.";
+        ctx.readPlanVersions?.set(plan.id, plan.version);
+
+        const openComments = plan.comments.filter((c) => !c.resolved);
+        const lines = [
+          `Plan: ${plan.title} (${plan.id})`,
+          `Version: v${plan.version} | Status: ${plan.status} | Last edited by: ${plan.lastEditedBy}`,
+          ...(plan.summary ? [`Summary: ${plan.summary}`] : []),
+          "",
+          "## Checklist Steps",
+          ...plan.steps.map(
+            (s, idx) =>
+              `${idx + 1}. [${s.status}] (${s.id}) ${s.title}${s.description ? ` — ${s.description}` : ""}${s.note ? ` [nota: ${s.note}]` : ""}`
+          ),
+        ];
+
+        if (openComments.length > 0) {
+          lines.push(
+            "",
+            `## Unresolved User Review Comments (${openComments.length})`,
+            ...openComments.map(
+              (c, idx) =>
+                `#${idx + 1}${c.stepId ? ` [step ${c.stepId}]` : ""}${c.quotedText ? ` sobre "${c.quotedText}"` : ""}: ${c.comment}`
+            )
+          );
+        }
+
+        lines.push("", "## Full Plan Markdown", plan.content);
+        return lines.join("\n");
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "plan_update_step",
+        description:
+          "Update the live checklist status of one or more steps in the active plan during execution (pending, in_progress, done, skipped, failed). Updates the user's live progress bar and Plan panel immediately.",
+        category: "plan",
+        readOnly: false,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        planId: z.string().optional().describe("Optional plan ID (defaults to latest plan in this session)"),
+        updates: z
+          .array(
+            z.object({
+              stepId: z.string().min(1).describe("Step ID from the plan (e.g. 'step-1')"),
+              status: PlanStepStatusSchema,
+              note: z.string().optional().describe("Optional concise progress note"),
+            })
+          )
+          .min(1)
+          .describe("One or more step status updates"),
+      }),
+      execute: async (args, ctx) => {
+        if (!this.database) {
+          throw new Error("Database not attached to ToolCatalog for plans.");
+        }
+        const target = args.planId
+          ? this.database.getPlan(args.planId)
+          : this.database.getLatestSessionPlan(ctx.sessionId);
+        if (!target) {
+          throw new Error("No active plan found in this session.");
+        }
+        let updatedPlan = target;
+        for (const u of args.updates) {
+          updatedPlan = this.database.updatePlanStep(updatedPlan.id, u.stepId, u.status, u.note);
+        }
+        ctx.emit({
+          type: "chat.plan",
+          sessionId: ctx.sessionId,
+          action: "step_updated",
+          plan: updatedPlan,
+        });
+        const doneCount = updatedPlan.steps.filter((s) => s.status === "done").length;
+        return JSON.stringify({
+          planId: updatedPlan.id,
+          planStatus: updatedPlan.status,
+          progress: `${doneCount}/${updatedPlan.steps.length}`,
+          steps: updatedPlan.steps.map((s) => ({ id: s.id, title: s.title, status: s.status })),
+        });
       },
     });
   }

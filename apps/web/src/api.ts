@@ -32,6 +32,9 @@ import type {
   OAuthFlowState,
   PendingRewindUndo,
   PermissionMode,
+  PlanComment,
+  PlanStepStatus,
+  PlanVersion,
   PrivacyShieldStatus,
   PrivacyTestResult,
   ProjectDefinition,
@@ -49,6 +52,7 @@ import type {
   RewindUndoResult,
   SessionCompaction,
   SessionContextStatus,
+  SessionPlan,
   SkillDefinition,
   SkillsShListing,
   SkillSummary,
@@ -375,6 +379,77 @@ export const api = {
     requestJson<{ ok: boolean }>(`/api/artifacts/${encodeURIComponent(artifactId)}`, {
       method: "DELETE",
     }),
+
+  setSessionPlanMode: (sessionId: string, enabled: boolean, reason?: string) =>
+    requestJson<{ session: ChatSession; planMode: boolean }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/plan-mode`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ enabled, reason }),
+      }
+    ),
+
+  getSessionPlan: (sessionId: string) =>
+    requestJson<{
+      planMode: boolean;
+      plan: SessionPlan | null;
+      plans: SessionPlan[];
+      versions: PlanVersion[];
+    }>(`/api/sessions/${encodeURIComponent(sessionId)}/plan`),
+
+  getPlanWithVersions: (planId: string) =>
+    requestJson<{ plan: SessionPlan; versions: PlanVersion[] }>(
+      `/api/plans/${encodeURIComponent(planId)}`
+    ),
+
+  updatePlan: (
+    planId: string,
+    payload: { title?: string; summary?: string; content?: string; note?: string }
+  ) =>
+    requestJson<{ plan: SessionPlan; versions: PlanVersion[] }>(
+      `/api/plans/${encodeURIComponent(planId)}`,
+      {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  updatePlanStep: (
+    planId: string,
+    stepId: string,
+    payload: { status: PlanStepStatus; note?: string }
+  ) =>
+    requestJson<{ plan: SessionPlan }>(
+      `/api/plans/${encodeURIComponent(planId)}/steps/${encodeURIComponent(stepId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  addPlanComment: (
+    planId: string,
+    payload: { stepId?: string | null; quotedText: string; comment: string }
+  ) =>
+    requestJson<{ plan: SessionPlan; comment: PlanComment }>(
+      `/api/plans/${encodeURIComponent(planId)}/comments`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  deletePlanComment: (planId: string, commentId: string) =>
+    requestJson<{ plan: SessionPlan }>(
+      `/api/plans/${encodeURIComponent(planId)}/comments/${encodeURIComponent(commentId)}`,
+      { method: "DELETE" }
+    ),
+
+  approvePlan: (planId: string) =>
+    requestJson<{ plan: SessionPlan; planMode: boolean }>(
+      `/api/plans/${encodeURIComponent(planId)}/approve`,
+      { method: "POST" }
+    ),
 
   saveArtifactToVault: (artifactId: string, notePath?: string) =>
     requestJson<{ note: VaultNote }>(

@@ -119,6 +119,50 @@ El usuario puede pulsar **Editar** en cualquier momento dentro del Live Canvas p
 4. **Reutilización entre formatos:** si el usuario pide exportar un artifact (p. ej. meter un Mermaid dentro de un Markdown o guardarlo en un archivo del proyecto), lee primero su contenido exacto con \`artifact_read\` en lugar de reconstruirlo de memoria.`,
   },
   {
+    name: "plan-mode",
+    description:
+      "Metodología de planificación estructurada para GLaDOS y sus agentes: investigación 360° (código, web, MCPs de consulta como Context7 y Vault), detección de ambigüedades, auto-crítica de riesgos, checklist verificable y co-edición con comentarios inline.",
+    tags: ["plan", "arquitectura", "investigacion", "metodologia"],
+    instructions: `# Metodología de Modo Plan (Investigación 360° → Diseño → Checklist → Ejecución)
+
+Usa esta guía siempre que el usuario quiera planificar una tarea, arquitectura, investigación, proyecto personal o cambio complejo antes de ejecutar acciones.
+
+## 1. Activación y proporcionalidad
+- Si el Modo Plan aún no está activo y el usuario pide planificar o diseñar antes de tocar nada, llama primero a \`plan_enter({ reason })\`.
+- **Adapta el nivel de detalle al tamaño de la tarea:**
+  - Tarea pequeña y clara → investiga lo imprescindible y presenta un plan conciso (3–5 pasos).
+  - Tarea compleja, arquitectónica o abierta → realiza investigación profunda y aclara decisiones importantes antes de cerrar el plan.
+
+## 2. Investigación 360° basada en evidencia (NO te limites solo al código)
+Antes de proponer soluciones de memoria, recopila hechos reales usando todas las fuentes de solo lectura a tu alcance:
+- **Proyecto y código (si aplica):** \`fs_glob\`, \`fs_grep\`, \`fs_read\`, \`git_status\`, \`git_diff\`, \`git_log\` y \`GLADOS.md\`. Cita siempre rutas y símbolos verificados; nunca inventes nombres de archivos o APIs.
+- **Internet y estado del arte:** \`web_search\` y \`web_fetch\` para contrastar documentación oficial, repositorios de referencia, comparativas de librerías, precios, normativa o mejores prácticas actualizadas.
+- **Servidores MCP de consulta:** si hay servidores MCP conectados como **Context7** (documentación viva de frameworks/librerías) u otras herramientas MCP de lectura/búsqueda, úsalos para verificar firmas, versiones y patrones reales.
+- **Memoria propia (Vault Obsidian):** \`vault_search\`, \`vault_read\` y \`vault_graph\` para revisar preferencias del usuario, proyectos previos o decisiones ya tomadas.
+- **Exploración en paralelo:** en tareas amplias puedes delegar sub-investigaciones simultáneas con \`spawn_subagent\` o \`@researcher\` (heredan automáticamente el modo solo lectura).
+
+## 3. Alineación, alternativas y auto-crítica
+- Si existen **ambigüedades reales** o decisiones con compromisos claros (p. ej. arquitectura A vs B, dependencias, alcance), presenta brevemente 2–3 enfoques con pros/contras y tu recomendación antes o dentro del plan.
+- Antes de publicar el plan, haz una **auto-crítica rápida**:
+  - ¿Falta alguna dependencia, migración o requisito previo oculto?
+  - ¿Qué podría romperse o qué casos borde existen?
+  - ¿Estamos sobre-ingenierizando algo que tiene una solución más limpia y mantenible?
+
+## 4. Redacción del plan estructurado (\`plan_create\`)
+Llama a \`plan_create\` con:
+- **\`title\` y \`summary\`:** objetivo claro en 1–2 frases.
+- **\`content\` (Markdown enriquecido):**
+  - Contexto y hallazgos clave de la investigación (con fuentes/rutas reales).
+  - Enfoque elegido y, si ayuda a visualizar el flujo o arquitectura, un diagrama \`\`\`mermaid\`\`\` o alertas \`> [!IMPORTANT]\` / \`> [!WARNING]\`.
+  - Cambios/entregables concretos, riesgos conocidos y **criterios de verificación** (cómo probar que funciona: build, typecheck, tests o validación manual).
+- **\`steps\` (checklist atómico de 3–10 pasos):** cada paso con título claro e imperativo, descripción breve (archivos o entregables concretos) y estado inicial \`pending\`.
+
+## 5. Revisión colaborativa y ejecución con checklist en vivo
+- **Comentarios inline y ediciones del usuario:** el usuario puede seleccionar texto o pasos del plan para dejar comentarios inline o editar el Markdown manualmente. Llama siempre a \`plan_read\` para revisar sus ediciones y comentarios, y actualiza con \`plan_update(..., resolveComments: true)\` sin pisar su trabajo.
+- **Nunca ejecutes mutaciones hasta la aprobación del usuario.**
+- **Una vez aprobado el plan:** avanza paso a paso llamando a \`plan_update_step\` (\`in_progress\` al iniciar cada paso, \`done\` con nota breve al verificarlo, o \`failed\`/\`skipped\` si procede) y ejecuta la verificación final antes de dar el plan por completado.`,
+  },
+  {
     name: "skill-creator",
     description:
       "Crear o actualizar una nueva skill reutilizable en formato SKILL.md (estándar agentskills.io) a partir de una instrucción o flujo completado.",
@@ -240,7 +284,7 @@ export class SkillsRegistry {
 
   private seedDefaultsOnce(): void {
     fs.mkdirSync(this.globalSkillsDir, { recursive: true });
-    const marker = path.join(this.globalSkillsDir, ".seeded-v3");
+    const marker = path.join(this.globalSkillsDir, ".seeded-v4");
     if (fs.existsSync(marker)) return;
 
     for (const starter of STARTER_SKILLS) {

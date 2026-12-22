@@ -17,7 +17,13 @@ import type {
   FileCheckpoint,
   FinOpsSummary,
   GlobalSearchChatHit,
+  PlanComment,
+  PlanStatus,
+  PlanStep,
+  PlanStepStatus,
+  PlanVersion,
   SessionCompaction,
+  SessionPlan,
   SubagentActivity,
   ToolCallRecord,
 } from "@glados/shared";
@@ -121,8 +127,38 @@ interface SessionRow {
   agent_name: string;
   model_override: string | null;
   project_id: string | null;
+  plan_mode: number | null;
   created_at: string;
   updated_at: string;
+}
+
+interface SessionPlanRow {
+  id: string;
+  session_id: string;
+  project_id: string | null;
+  title: string;
+  summary: string;
+  content: string;
+  steps_json: string;
+  comments_json: string;
+  status: PlanStatus;
+  version: number;
+  last_edited_by: ArtifactAuthor | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface PlanVersionRow {
+  id: string;
+  plan_id: string;
+  version: number;
+  title: string;
+  summary: string;
+  content: string;
+  steps_json: string;
+  author: ArtifactAuthor | null;
+  note: string | null;
+  created_at: string;
 }
 
 interface MessageRow {
@@ -353,6 +389,40 @@ export class GladosDatabase {
         vector_blob BLOB NOT NULL,
         updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS session_plans (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        project_id TEXT,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        content TEXT NOT NULL,
+        steps_json TEXT NOT NULL DEFAULT '[]',
+        comments_json TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL DEFAULT 'review',
+        version INTEGER NOT NULL DEFAULT 1,
+        last_edited_by TEXT NOT NULL DEFAULT 'assistant',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_session_plans_session_updated
+        ON session_plans(session_id, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS plan_versions (
+        id TEXT PRIMARY KEY,
+        plan_id TEXT NOT NULL REFERENCES session_plans(id) ON DELETE CASCADE,
+        version INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        content TEXT NOT NULL,
+        steps_json TEXT NOT NULL DEFAULT '[]',
+        author TEXT NOT NULL DEFAULT 'assistant',
+        note TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_plan_versions_plan_ver
+        ON plan_versions(plan_id, version DESC);
     `);
 
     // Idempotent column migrations for existing SQLite databases
@@ -361,6 +431,9 @@ export class GladosDatabase {
       .all() as unknown as Array<{ name: string }>;
     if (!cols.some((c) => c.name === "project_id")) {
       this.db.exec(`ALTER TABLE sessions ADD COLUMN project_id TEXT;`);
+    }
+    if (!cols.some((c) => c.name === "plan_mode")) {
+      this.db.exec(`ALTER TABLE sessions ADD COLUMN plan_mode INTEGER NOT NULL DEFAULT 0;`);
     }
 
     const msgCols = this.db
@@ -423,6 +496,7 @@ export class GladosDatabase {
       agentName,
       modelOverride: modelOverride ?? undefined,
       projectId,
+      planMode: false,
       createdAt: now,
       updatedAt: now,
     };
@@ -438,6 +512,7 @@ export class GladosDatabase {
       agentName: row.agent_name,
       modelOverride: row.model_override ?? undefined,
       projectId: row.project_id ?? null,
+      planMode: Boolean(row.plan_mode),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     }));
@@ -454,6 +529,7 @@ export class GladosDatabase {
       agentName: row.agent_name,
       modelOverride: row.model_override ?? undefined,
       projectId: row.project_id ?? null,
+      planMode: Boolean(row.plan_mode),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -466,6 +542,7 @@ export class GladosDatabase {
       agentName?: string;
       modelOverride?: string | null;
       projectId?: string | null;
+      planMode?: boolean;
     }
   ): ChatSession | undefined {
     const existing = this.getSession(id);
@@ -479,13 +556,15 @@ export class GladosDatabase {
         : patch.modelOverride;
     const projectId =
       patch.projectId === undefined ? existing.projectId ?? null : patch.projectId;
+    const planMode =
+      patch.planMode === undefined ? (existing.planMode ? 1 : 0) : patch.planMode ? 1 : 0;
 
     this.db
       .prepare(
-        `UPDATE sessions SET title = ?, agent_name = ?, model_override = ?, project_id = ?, updated_at = ?
+        `UPDATE sessions SET title = ?, agent_name = ?, model_override = ?, project_id = ?, plan_mode = ?, updated_at = ?
          WHERE id = ?`
       )
-      .run(title, agentName, modelOverride, projectId, now, id);
+      .run(title, agentName, modelOverride, projectId, planMode, now, id);
 
     return this.getSession(id);
   }
@@ -1894,6 +1973,359 @@ export class GladosDatabase {
     this.db.exec("VACUUM;");
     const bytesAfter = this.getDbSizeBytes();
     return { bytesBefore, bytesAfter };
+  }
+
+  // ==========================================================================
+  // Interactive Plan Mode, Versioned Plans, Live Checklist & Comments (Phase 18)
+  // ==========================================================================
+
+  private mapPlanRow(row: SessionPlanRow): SessionPlan {
+    let steps: PlanStep[] = [];
+    let comments: PlanComment[] = [];
+    try {
+      steps = JSON.parse(row.steps_json || "[]") as PlanStep[];
+    } catch {
+      steps = [];
+    }
+    try {
+      comments = JSON.parse(row.comments_json || "[]") as PlanComment[];
+    } catch {
+      comments = [];
+    }
+    return {
+      id: row.id,
+      sessionId: row.session_id,
+      projectId: row.project_id,
+      title: row.title,
+      summary: row.summary,
+      content: row.content,
+      steps,
+      comments,
+      status: row.status,
+      version: Number(row.version),
+      lastEditedBy: row.last_edited_by ?? "assistant",
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  private normalizePlanSteps(
+    rawSteps: Array<{
+      id?: string;
+      title: string;
+      description?: string;
+      status?: PlanStepStatus;
+      note?: string;
+    }>
+  ): PlanStep[] {
+    const seen = new Set<string>();
+    return rawSteps.map((s, idx) => {
+      let id = (s.id?.trim() || `step-${idx + 1}`).replace(/[^A-Za-z0-9._-]+/g, "-");
+      if (!id || seen.has(id)) {
+        id = `step-${idx + 1}-${crypto.randomUUID().slice(0, 4)}`;
+      }
+      seen.add(id);
+      return {
+        id,
+        title: s.title.trim(),
+        description: s.description?.trim() || undefined,
+        status: s.status ?? "pending",
+        note: s.note?.trim() || undefined,
+      };
+    });
+  }
+
+  createPlan(input: {
+    sessionId: string;
+    projectId?: string | null;
+    title: string;
+    summary?: string;
+    content: string;
+    steps: Array<{
+      id?: string;
+      title: string;
+      description?: string;
+      status?: PlanStepStatus;
+      note?: string;
+    }>;
+    status?: PlanStatus;
+    author?: ArtifactAuthor;
+    note?: string;
+  }): SessionPlan {
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    const steps = this.normalizePlanSteps(input.steps);
+    const status: PlanStatus = input.status ?? "review";
+    const author: ArtifactAuthor = input.author ?? "assistant";
+    const summary = input.summary?.trim() ?? "";
+
+    this.db
+      .prepare(
+        `INSERT INTO session_plans
+         (id, session_id, project_id, title, summary, content, steps_json, comments_json, status, version, last_edited_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, '[]', ?, 1, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.sessionId,
+        input.projectId ?? null,
+        input.title.trim(),
+        summary,
+        input.content,
+        JSON.stringify(steps),
+        status,
+        author,
+        now,
+        now
+      );
+
+    this.db
+      .prepare(
+        `INSERT INTO plan_versions
+         (id, plan_id, version, title, summary, content, steps_json, author, note, created_at)
+         VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        crypto.randomUUID(),
+        id,
+        input.title.trim(),
+        summary,
+        input.content,
+        JSON.stringify(steps),
+        author,
+        input.note ?? "Versión inicial del plan",
+        now
+      );
+
+    return this.getPlan(id)!;
+  }
+
+  getPlan(id: string): SessionPlan | undefined {
+    const row = this.db
+      .prepare(`SELECT * FROM session_plans WHERE id = ?`)
+      .get(id) as unknown as SessionPlanRow | undefined;
+    return row ? this.mapPlanRow(row) : undefined;
+  }
+
+  listSessionPlans(sessionId: string): SessionPlan[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM session_plans WHERE session_id = ? ORDER BY updated_at DESC`)
+      .all(sessionId) as unknown as SessionPlanRow[];
+    return rows.map((r) => this.mapPlanRow(r));
+  }
+
+  getLatestSessionPlan(sessionId: string): SessionPlan | undefined {
+    const row = this.db
+      .prepare(`SELECT * FROM session_plans WHERE session_id = ? ORDER BY updated_at DESC LIMIT 1`)
+      .get(sessionId) as unknown as SessionPlanRow | undefined;
+    return row ? this.mapPlanRow(row) : undefined;
+  }
+
+  listPlanVersions(planId: string): PlanVersion[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM plan_versions WHERE plan_id = ? ORDER BY version DESC`)
+      .all(planId) as unknown as PlanVersionRow[];
+    return rows.map((r) => {
+      let steps: PlanStep[] = [];
+      try {
+        steps = JSON.parse(r.steps_json || "[]") as PlanStep[];
+      } catch {
+        steps = [];
+      }
+      return {
+        version: Number(r.version),
+        title: r.title,
+        summary: r.summary,
+        content: r.content,
+        steps,
+        author: r.author ?? "assistant",
+        note: r.note,
+        createdAt: r.created_at,
+      };
+    });
+  }
+
+  updatePlan(
+    id: string,
+    patch: {
+      title?: string;
+      summary?: string;
+      content?: string;
+      steps?: Array<{
+        id?: string;
+        title: string;
+        description?: string;
+        status?: PlanStepStatus;
+        note?: string;
+      }>;
+      status?: PlanStatus;
+      author?: ArtifactAuthor;
+      note?: string;
+      resolveComments?: boolean;
+    }
+  ): SessionPlan {
+    const existing = this.getPlan(id);
+    if (!existing) throw new Error(`Plan not found: ${id}`);
+
+    const now = new Date().toISOString();
+    const nextVersion = existing.version + 1;
+    const title = patch.title?.trim() || existing.title;
+    const summary = patch.summary !== undefined ? patch.summary.trim() : existing.summary;
+    const content = patch.content !== undefined ? patch.content : existing.content;
+    const steps = patch.steps ? this.normalizePlanSteps(patch.steps) : existing.steps;
+    const status = patch.status ?? existing.status;
+    const author: ArtifactAuthor = patch.author ?? "assistant";
+    const comments = patch.resolveComments
+      ? existing.comments.map((c) => ({ ...c, resolved: true }))
+      : existing.comments;
+
+    this.db
+      .prepare(
+        `UPDATE session_plans
+         SET title = ?, summary = ?, content = ?, steps_json = ?, comments_json = ?, status = ?, version = ?, last_edited_by = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        title,
+        summary,
+        content,
+        JSON.stringify(steps),
+        JSON.stringify(comments),
+        status,
+        nextVersion,
+        author,
+        now,
+        id
+      );
+
+    this.db
+      .prepare(
+        `INSERT INTO plan_versions
+         (id, plan_id, version, title, summary, content, steps_json, author, note, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        crypto.randomUUID(),
+        id,
+        nextVersion,
+        title,
+        summary,
+        content,
+        JSON.stringify(steps),
+        author,
+        patch.note ?? (author === "user" ? "Editado por el usuario" : `Actualización v${nextVersion}`),
+        now
+      );
+
+    return this.getPlan(id)!;
+  }
+
+  updatePlanStep(
+    planId: string,
+    stepId: string,
+    status: PlanStepStatus,
+    note?: string
+  ): SessionPlan {
+    const existing = this.getPlan(planId);
+    if (!existing) throw new Error(`Plan not found: ${planId}`);
+
+    let matched = false;
+    const updatedSteps = existing.steps.map((s) => {
+      if (s.id === stepId) {
+        matched = true;
+        return {
+          ...s,
+          status,
+          note: note !== undefined ? note.trim() || undefined : s.note,
+        };
+      }
+      return s;
+    });
+
+    if (!matched) {
+      throw new Error(
+        `Step "${stepId}" not found in plan "${existing.title}". Available step IDs: ${existing.steps.map((s) => s.id).join(", ")}`
+      );
+    }
+
+    let nextPlanStatus: PlanStatus = existing.status;
+    if (updatedSteps.length > 0 && updatedSteps.every((s) => s.status === "done" || s.status === "skipped")) {
+      nextPlanStatus = "completed";
+    } else if (
+      (status === "in_progress" || status === "done") &&
+      (existing.status === "approved" || existing.status === "review" || existing.status === "draft")
+    ) {
+      nextPlanStatus = "executing";
+    }
+
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE session_plans
+         SET steps_json = ?, status = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(JSON.stringify(updatedSteps), nextPlanStatus, now, planId);
+
+    return this.getPlan(planId)!;
+  }
+
+  addPlanComment(
+    planId: string,
+    input: { stepId?: string | null; quotedText: string; comment: string }
+  ): { plan: SessionPlan; comment: PlanComment } {
+    const existing = this.getPlan(planId);
+    if (!existing) throw new Error(`Plan not found: ${planId}`);
+
+    const newComment: PlanComment = {
+      id: crypto.randomUUID(),
+      planId,
+      stepId: input.stepId ?? null,
+      quotedText: input.quotedText.trim().slice(0, 500),
+      comment: input.comment.trim(),
+      resolved: false,
+      createdAt: new Date().toISOString(),
+    };
+
+    const nextComments = [...existing.comments, newComment];
+    const now = new Date().toISOString();
+    this.db
+      .prepare(`UPDATE session_plans SET comments_json = ?, updated_at = ? WHERE id = ?`)
+      .run(JSON.stringify(nextComments), now, planId);
+
+    return { plan: this.getPlan(planId)!, comment: newComment };
+  }
+
+  deletePlanComment(planId: string, commentId: string): SessionPlan {
+    const existing = this.getPlan(planId);
+    if (!existing) throw new Error(`Plan not found: ${planId}`);
+    const nextComments = existing.comments.filter((c) => c.id !== commentId);
+    const now = new Date().toISOString();
+    this.db
+      .prepare(`UPDATE session_plans SET comments_json = ?, updated_at = ? WHERE id = ?`)
+      .run(JSON.stringify(nextComments), now, planId);
+    return this.getPlan(planId)!;
+  }
+
+  approvePlan(planId: string): SessionPlan {
+    const existing = this.getPlan(planId);
+    if (!existing) throw new Error(`Plan not found: ${planId}`);
+    const now = new Date().toISOString();
+    const resolvedComments = existing.comments.map((c) => ({ ...c, resolved: true }));
+    this.db
+      .prepare(
+        `UPDATE session_plans
+         SET status = 'approved', comments_json = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(JSON.stringify(resolvedComments), now, planId);
+    this.updateSession(existing.sessionId, { planMode: false });
+    return this.getPlan(planId)!;
+  }
+
+  deletePlan(planId: string): boolean {
+    const res = this.db.prepare(`DELETE FROM session_plans WHERE id = ?`).run(planId);
+    return Number(res.changes) > 0;
   }
 }
 

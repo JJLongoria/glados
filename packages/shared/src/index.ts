@@ -215,6 +215,7 @@ export const ChatSessionSchema = z.object({
   agentName: z.string().default("glados"),
   modelOverride: z.string().optional(),
   projectId: z.string().nullable().optional(),
+  planMode: z.boolean().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -498,6 +499,7 @@ export const ClientWsMessageSchema = z.discriminatedUnion("type", [
     agentOverride: z.string().optional(),
     permissionMode: PermissionModeSchema.optional(),
     desktopMode: DesktopModeSchema.optional(),
+    planMode: z.boolean().optional(),
   }),
   z.object({
     type: z.literal("chat.abort"),
@@ -554,6 +556,77 @@ export const ArtifactSchema = z.object({
   updatedAt: z.string(),
 });
 export type Artifact = z.infer<typeof ArtifactSchema>;
+
+// ============================================================================
+// Interactive Plan Mode, Live Checklist & Inline Comments (Phase 18)
+// ============================================================================
+
+export const PlanStepStatusSchema = z.enum([
+  "pending",
+  "in_progress",
+  "done",
+  "skipped",
+  "failed",
+]);
+export type PlanStepStatus = z.infer<typeof PlanStepStatusSchema>;
+
+export const PlanStepSchema = z.object({
+  id: z.string().min(1),
+  title: z.string().min(1),
+  description: z.string().optional(),
+  status: PlanStepStatusSchema.default("pending"),
+  note: z.string().optional(),
+});
+export type PlanStep = z.infer<typeof PlanStepSchema>;
+
+export const PlanStatusSchema = z.enum([
+  "draft",
+  "review",
+  "approved",
+  "executing",
+  "completed",
+]);
+export type PlanStatus = z.infer<typeof PlanStatusSchema>;
+
+export const PlanCommentSchema = z.object({
+  id: z.string(),
+  planId: z.string(),
+  stepId: z.string().nullable().default(null),
+  quotedText: z.string(),
+  comment: z.string().min(1),
+  resolved: z.boolean().default(false),
+  createdAt: z.string(),
+});
+export type PlanComment = z.infer<typeof PlanCommentSchema>;
+
+export const PlanVersionSchema = z.object({
+  version: z.number().int().positive(),
+  title: z.string(),
+  summary: z.string(),
+  content: z.string(),
+  steps: z.array(PlanStepSchema),
+  author: ArtifactAuthorSchema.default("assistant"),
+  note: z.string().nullable().default(null),
+  createdAt: z.string(),
+});
+export type PlanVersion = z.infer<typeof PlanVersionSchema>;
+
+export const SessionPlanSchema = z.object({
+  id: z.string(),
+  sessionId: z.string(),
+  projectId: z.string().nullable().default(null),
+  title: z.string().min(1),
+  summary: z.string().default(""),
+  content: z.string(),
+  steps: z.array(PlanStepSchema).default([]),
+  comments: z.array(PlanCommentSchema).default([]),
+  status: PlanStatusSchema.default("review"),
+  version: z.number().int().positive().default(1),
+  lastEditedBy: ArtifactAuthorSchema.default("assistant"),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type SessionPlan = z.infer<typeof SessionPlanSchema>;
 
 export const ServerWsMessageSchema = z.discriminatedUnion("type", [
   z.object({
@@ -668,6 +741,18 @@ export const ServerWsMessageSchema = z.discriminatedUnion("type", [
     artifact: ArtifactSchema,
   }),
   z.object({
+    type: z.literal("chat.plan_mode"),
+    sessionId: z.string(),
+    enabled: z.boolean(),
+    reason: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("chat.plan"),
+    sessionId: z.string(),
+    action: z.enum(["created", "updated", "step_updated", "approved", "commented"]),
+    plan: SessionPlanSchema,
+  }),
+  z.object({
     type: z.literal("cron.notification"),
     jobId: z.string(),
     runId: z.string(),
@@ -709,6 +794,7 @@ export const ToolDescriptorSchema = z.object({
     "session",
     "git",
     "artifacts",
+    "plan",
   ]),
   readOnly: z.boolean(),
   requiresApproval: z.boolean(),

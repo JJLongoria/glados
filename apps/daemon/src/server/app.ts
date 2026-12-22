@@ -835,6 +835,185 @@ export function createHonoApp(deps: AppDependencies): Hono {
     return c.json({ ok: true });
   });
 
+  // --------------------------------------------------------------------------
+  // Interactive Plan Mode, Live Checklist & Inline Review Comments (Phase 18)
+  // --------------------------------------------------------------------------
+
+  app.put("/api/sessions/:id/plan-mode", async (c) => {
+    const id = c.req.param("id");
+    const session = deps.database.getSession(id);
+    if (!session) return c.json({ error: "Session not found" }, 404);
+    const body = z
+      .object({
+        enabled: z.boolean(),
+        reason: z.string().optional(),
+      })
+      .parse(await c.req.json());
+
+    const updated = deps.database.updateSession(id, { planMode: body.enabled });
+    deps.broadcastWs?.({
+      type: "chat.plan_mode",
+      sessionId: id,
+      enabled: body.enabled,
+      reason: body.reason,
+    });
+    return c.json({ session: updated, planMode: body.enabled });
+  });
+
+  app.get("/api/sessions/:id/plan", (c) => {
+    const id = c.req.param("id");
+    const session = deps.database.getSession(id);
+    if (!session) return c.json({ error: "Session not found" }, 404);
+    const plans = deps.database.listSessionPlans(id);
+    const plan = plans[0] ?? null;
+    const versions = plan ? deps.database.listPlanVersions(plan.id) : [];
+    return c.json({
+      planMode: Boolean(session.planMode),
+      plan,
+      plans,
+      versions,
+    });
+  });
+
+  app.get("/api/plans/:id", (c) => {
+    const id = c.req.param("id");
+    const plan = deps.database.getPlan(id);
+    if (!plan) return c.json({ error: "Plan not found" }, 404);
+    const versions = deps.database.listPlanVersions(id);
+    return c.json({ plan, versions });
+  });
+
+  app.put("/api/plans/:id", async (c) => {
+    const id = c.req.param("id");
+    const existing = deps.database.getPlan(id);
+    if (!existing) return c.json({ error: "Plan not found" }, 404);
+    const body = z
+      .object({
+        title: z.string().min(1).max(180).optional(),
+        summary: z.string().optional(),
+        content: z.string().optional(),
+        steps: z
+          .array(
+            z.object({
+              id: z.string().optional(),
+              title: z.string().min(1),
+              description: z.string().optional(),
+              status: z.enum(["pending", "in_progress", "done", "skipped", "failed"]).optional(),
+              note: z.string().optional(),
+            })
+          )
+          .optional(),
+        note: z.string().optional(),
+      })
+      .parse(await c.req.json());
+
+    const plan = deps.database.updatePlan(id, {
+      ...body,
+      author: "user",
+      note: body.note ?? "Editado manualmente por el usuario",
+    });
+    const versions = deps.database.listPlanVersions(id);
+    deps.broadcastWs?.({
+      type: "chat.plan",
+      sessionId: plan.sessionId,
+      action: "updated",
+      plan,
+    });
+    return c.json({ plan, versions });
+  });
+
+  app.patch("/api/plans/:id/steps/:stepId", async (c) => {
+    const id = c.req.param("id");
+    const stepId = c.req.param("stepId");
+    const body = z
+      .object({
+        status: z.enum(["pending", "in_progress", "done", "skipped", "failed"]),
+        note: z.string().optional(),
+      })
+      .parse(await c.req.json());
+    try {
+      const plan = deps.database.updatePlanStep(id, stepId, body.status, body.note);
+      deps.broadcastWs?.({
+        type: "chat.plan",
+        sessionId: plan.sessionId,
+        action: "step_updated",
+        plan,
+      });
+      return c.json({ plan });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 404);
+    }
+  });
+
+  app.post("/api/plans/:id/comments", async (c) => {
+    const id = c.req.param("id");
+    const body = z
+      .object({
+        stepId: z.string().nullable().optional(),
+        quotedText: z.string().default(""),
+        comment: z.string().min(1),
+      })
+      .parse(await c.req.json());
+    try {
+      const { plan, comment } = deps.database.addPlanComment(id, body);
+      deps.broadcastWs?.({
+        type: "chat.plan",
+        sessionId: plan.sessionId,
+        action: "commented",
+        plan,
+      });
+      return c.json({ plan, comment }, 201);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 404);
+    }
+  });
+
+  app.delete("/api/plans/:id/comments/:commentId", (c) => {
+    const id = c.req.param("id");
+    const commentId = c.req.param("commentId");
+    try {
+      const plan = deps.database.deletePlanComment(id, commentId);
+      deps.broadcastWs?.({
+        type: "chat.plan",
+        sessionId: plan.sessionId,
+        action: "commented",
+        plan,
+      });
+      return c.json({ plan });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 404);
+    }
+  });
+
+  app.post("/api/plans/:id/approve", (c) => {
+    const id = c.req.param("id");
+    try {
+      const plan = deps.database.approvePlan(id);
+      deps.broadcastWs?.({
+        type: "chat.plan_mode",
+        sessionId: plan.sessionId,
+        enabled: false,
+        reason: "Plan aprobado para ejecución",
+      });
+      deps.broadcastWs?.({
+        type: "chat.plan",
+        sessionId: plan.sessionId,
+        action: "approved",
+        plan,
+      });
+      return c.json({ plan, planMode: false });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 404);
+    }
+  });
+
+  app.delete("/api/plans/:id", (c) => {
+    const id = c.req.param("id");
+    const ok = deps.database.deletePlan(id);
+    if (!ok) return c.json({ error: "Plan not found" }, 404);
+    return c.json({ ok: true });
+  });
+
   app.post("/api/artifacts/:id/save-to-vault", async (c) => {
     const id = c.req.param("id");
     const artifact = deps.database.getArtifact(id);

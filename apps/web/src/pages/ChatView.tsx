@@ -2,8 +2,11 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Bot,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Circle,
+  ClipboardList,
   Clock,
   Cpu,
   FileArchive,
@@ -48,6 +51,7 @@ import type {
   HitlDecision,
   PendingRewindUndo,
   PermissionMode,
+  PlanVersion,
   ProjectDefinition,
   ProjectSlashCommand,
   PublicProviderStatus,
@@ -56,6 +60,7 @@ import type {
   ServerWsMessage,
   SessionCompaction,
   SessionContextStatus,
+  SessionPlan,
   SkillSummary,
   SubagentActivity,
   ToolCallRecord,
@@ -63,6 +68,7 @@ import type {
 import { api } from "../api.js";
 import { useVoice } from "../hooks/useVoice.js";
 import { ArtifactCanvas } from "../components/ArtifactCanvas.js";
+import { PlanCanvas } from "../components/PlanCanvas.js";
 import { RichMarkdown } from "../components/RichMarkdown.js";
 
 interface PendingHitl {
@@ -99,12 +105,36 @@ interface ChatViewProps {
 function ToolCallCard({
   item,
   onOpenArtifact,
+  onOpenPlan,
 }: {
   item: ToolCallRecord;
   onOpenArtifact?: (artifactId: string) => void;
+  onOpenPlan?: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const done = item.result !== undefined;
+
+  const planMeta = useMemo(() => {
+    if (
+      !done ||
+      item.isError ||
+      (item.toolName !== "plan_create" && item.toolName !== "plan_update")
+    ) {
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(item.result ?? "{}") as {
+        planId?: string;
+        title?: string;
+        version?: number;
+        steps?: Array<{ id: string }>;
+      };
+      if (parsed.planId) return parsed;
+    } catch {
+      // ignore non-JSON output
+    }
+    return null;
+  }, [done, item.isError, item.result, item.toolName]);
 
   const artifactMeta = useMemo(() => {
     if (
@@ -127,6 +157,31 @@ function ToolCallCard({
     }
     return null;
   }, [done, item.isError, item.result, item.toolName]);
+
+  if (planMeta?.planId && onOpenPlan) {
+    return (
+      <div className="rounded-xl border border-violet-500/60 bg-[#141122] px-3.5 py-2.5 text-xs flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <ClipboardList className="w-4 h-4 text-violet-400 shrink-0" />
+          <div className="min-w-0">
+            <div className="font-semibold text-violet-100 truncate">
+              {planMeta.title || "Plan de ejecución"}
+            </div>
+            <div className="text-[10px] text-slate-400 font-mono">
+              Plan v{planMeta.version ?? 1} · {planMeta.steps?.length ?? 0} pasos · Revisión interactiva
+            </div>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => onOpenPlan()}
+          className="px-2.5 py-1 rounded-lg bg-violet-500 hover:bg-violet-400 text-white text-[11px] font-semibold shrink-0 cursor-pointer"
+        >
+          Abrir Plan
+        </button>
+      </div>
+    );
+  }
 
   if (artifactMeta?.artifactId && onOpenArtifact) {
     return (
@@ -269,6 +324,13 @@ export function ChatView({
   const [artifacts, setArtifacts] = useState<Artifact[]>([]);
   const [canvasOpen, setCanvasOpen] = useState(false);
   const [selectedArtifactId, setSelectedArtifactId] = useState<string | null>(null);
+
+  // Interactive Plan Mode, Live Checklist & Inline Review Comments (Phase 18)
+  const [planMode, setPlanMode] = useState(false);
+  const [activePlan, setActivePlan] = useState<SessionPlan | null>(null);
+  const [planVersions, setPlanVersions] = useState<PlanVersion[]>([]);
+  const [planPanelOpen, setPlanPanelOpen] = useState(false);
+  const [checklistBarExpanded, setChecklistBarExpanded] = useState(false);
   const [canvasWidthPx, setCanvasWidthPx] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem("glados.canvasWidthPx"));
@@ -468,6 +530,12 @@ export function ChatView({
     const needle = trimmed.slice(1).toLowerCase();
     const items: Array<{ name: string; kind: "builtin" | "command" | "skill"; desc: string; hint?: string | null }> = [
       {
+        name: "plan",
+        kind: "builtin",
+        desc: "Activa el Modo Plan (solo lectura) para diseñar y revisar antes de modificar nada",
+        hint: "[objetivo opcional]",
+      },
+      {
         name: "compact",
         kind: "builtin",
         desc: "Compacta el historial antiguo guardando transcripción íntegra en disco",
@@ -572,6 +640,19 @@ export function ChatView({
       setStreamError(null);
       setRewindNotice(null);
       setPendingUndo(null);
+      setPlanMode(Boolean(res.session.planMode));
+      void api
+        .getSessionPlan(activeSessionId)
+        .then((pRes) => {
+          setPlanMode(pRes.planMode);
+          setActivePlan(pRes.plan);
+          setPlanVersions(pRes.versions ?? []);
+          if (!pRes.plan) setPlanPanelOpen(false);
+        })
+        .catch(() => {
+          setActivePlan(null);
+          setPlanVersions([]);
+        });
       void api
         .getPendingRewindUndo(activeSessionId)
         .then((u) => setPendingUndo(u.undo ?? null))
@@ -610,8 +691,8 @@ export function ChatView({
   }, [activeSessionId, config.defaultModel, projectScope?.id]);
 
   useEffect(() => {
-    onCanvasOpenChange?.(canvasOpen);
-  }, [canvasOpen, onCanvasOpenChange]);
+    onCanvasOpenChange?.(canvasOpen || planPanelOpen);
+  }, [canvasOpen, planPanelOpen, onCanvasOpenChange]);
 
   useEffect(() => {
     if (!activeSessionId) return;
@@ -723,7 +804,33 @@ export function ChatView({
             return [msg.artifact, ...rest];
           });
           setSelectedArtifactId(msg.artifact.id);
+          setPlanPanelOpen(false);
           setCanvasOpen(true);
+        }
+        return;
+      }
+
+      if (msg.type === "chat.plan_mode") {
+        if (msg.sessionId === activeSessionId) {
+          setPlanMode(msg.enabled);
+        }
+        setSessions((prev) =>
+          prev.map((s) => (s.id === msg.sessionId ? { ...s, planMode: msg.enabled } : s))
+        );
+        return;
+      }
+
+      if (msg.type === "chat.plan") {
+        if (msg.sessionId === activeSessionId) {
+          setActivePlan(msg.plan);
+          if (msg.action === "created" || msg.action === "updated") {
+            setCanvasOpen(false);
+            setPlanPanelOpen(true);
+            void api
+              .getPlanWithVersions(msg.plan.id)
+              .then((res) => setPlanVersions(res.versions))
+              .catch(() => {});
+          }
         }
         return;
       }
@@ -1142,7 +1249,7 @@ export function ChatView({
     }
   };
 
-  const dispatchMessage = (rawText: string) => {
+  const dispatchMessage = (rawText: string, overridePlanMode?: boolean) => {
     const trimmed = rawText.trim();
     if ((!trimmed && attachments.length === 0) || !activeSessionId || isStreaming || !wsConnected) {
       return;
@@ -1171,6 +1278,8 @@ export function ChatView({
     setStreamError(null);
     setPendingUndo(null);
 
+    const effectivePlanMode = overridePlanMode !== undefined ? overridePlanMode : planMode;
+
     sendWs({
       type: "chat.send",
       sessionId: activeSessionId,
@@ -1180,7 +1289,32 @@ export function ChatView({
       modelOverride: modelOverride || undefined,
       permissionMode,
       desktopMode,
+      planMode: effectivePlanMode,
     });
+  };
+
+  const handleTogglePlanMode = async () => {
+    if (!activeSessionId) return;
+    const next = !planMode;
+    setPlanMode(next);
+    try {
+      await api.setSessionPlanMode(
+        activeSessionId,
+        next,
+        next ? "Activado manualmente por el usuario" : "Desactivado manualmente por el usuario"
+      );
+    } catch {
+      setPlanMode(!next);
+    }
+  };
+
+  const handleApproveAndExecutePlan = async () => {
+    if (!activePlan || !activeSessionId) return;
+    const res = await api.approvePlan(activePlan.id);
+    setActivePlan(res.plan);
+    setPlanMode(false);
+    const execPrompt = `He aprobado el plan "${res.plan.title}" (v${res.plan.version}). Ejecútalo paso a paso siguiendo el checklist y actualiza el progreso de cada paso en tiempo real con \`plan_update_step\` (\`in_progress\` al empezar cada paso y \`done\` al completarlo).`;
+    dispatchMessage(execPrompt, false);
   };
 
   sendTextRef.current = dispatchMessage;
@@ -1441,6 +1575,49 @@ export function ChatView({
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
+            {/* Phase 18: Interactive Plan Mode Toggle & Plan Panel Trigger */}
+            <button
+              type="button"
+              onClick={() => void handleTogglePlanMode()}
+              className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 cursor-pointer transition ${
+                planMode
+                  ? "bg-violet-950/60 border-violet-400 text-violet-100 shadow-[0_0_12px_rgba(167,139,250,0.25)]"
+                  : "bg-[#151a25] border-[#252e40] hover:border-violet-500/60 text-slate-300 hover:text-white"
+              }`}
+              title={
+                planMode
+                  ? "Modo Plan ACTIVO (solo lectura): pulsa para salir"
+                  : "Activar Modo Plan (solo lectura) para diseñar y revisar un plan antes de modificar nada"
+              }
+            >
+              <ClipboardList className={`w-3.5 h-3.5 ${planMode ? "text-violet-300" : "text-slate-400"}`} />
+              {planMode ? "Plan: ON" : "Modo Plan"}
+            </button>
+
+            {activePlan && (
+              <button
+                type="button"
+                onClick={() => {
+                  setCanvasOpen(false);
+                  setPlanPanelOpen((v) => !v);
+                }}
+                className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 cursor-pointer transition ${
+                  planPanelOpen
+                    ? "bg-violet-500/20 border-violet-400 text-violet-100"
+                    : "bg-[#151a25] border-violet-700/50 hover:border-violet-400 text-violet-200"
+                }`}
+                title={`Abrir o cerrar el plan "${activePlan.title}"`}
+              >
+                <CheckCircle2 className="w-3.5 h-3.5 text-violet-300" />
+                Plan v{activePlan.version}
+                {activePlan.steps.length > 0 && (
+                  <span className="font-mono text-[10px] text-violet-300">
+                    ({activePlan.steps.filter((s) => s.status === "done").length}/{activePlan.steps.length})
+                  </span>
+                )}
+              </button>
+            )}
+
             {/* Live Canvas / Artifacts Toggle (always accessible in Console & Projects) */}
             <button
               type="button"
@@ -1448,6 +1625,7 @@ export function ChatView({
                 if (!selectedArtifactId && artifacts[0]) {
                   setSelectedArtifactId(artifacts[0].id);
                 }
+                setPlanPanelOpen(false);
                 setCanvasOpen((v) => !v);
               }}
               className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 cursor-pointer transition ${
@@ -1937,7 +2115,12 @@ export function ChatView({
                                 item={tc}
                                 onOpenArtifact={(artifactId) => {
                                   setSelectedArtifactId(artifactId);
+                                  setPlanPanelOpen(false);
                                   setCanvasOpen(true);
+                                }}
+                                onOpenPlan={() => {
+                                  setCanvasOpen(false);
+                                  setPlanPanelOpen(true);
                                 }}
                               />
                             );
@@ -1964,7 +2147,12 @@ export function ChatView({
                                 item={tc}
                                 onOpenArtifact={(artifactId) => {
                                   setSelectedArtifactId(artifactId);
+                                  setPlanPanelOpen(false);
                                   setCanvasOpen(true);
+                                }}
+                                onOpenPlan={() => {
+                                  setCanvasOpen(false);
+                                  setPlanPanelOpen(true);
                                 }}
                               />
                             ))}
@@ -2073,7 +2261,12 @@ export function ChatView({
                             item={tc}
                             onOpenArtifact={(artifactId) => {
                               setSelectedArtifactId(artifactId);
+                              setPlanPanelOpen(false);
                               setCanvasOpen(true);
+                            }}
+                            onOpenPlan={() => {
+                              setCanvasOpen(false);
+                              setPlanPanelOpen(true);
                             }}
                           />
                         );
@@ -2618,6 +2811,98 @@ export function ChatView({
             isDragOver ? "border-[#00c8ff] bg-cyan-950/20" : "border-[#252e40]"
           }`}
         >
+          {/* Phase 18: Plan Mode Read-Only Banner + Live Checklist Progress Strip */}
+          {(planMode || (activePlan && activePlan.steps.length > 0)) && (
+            <div className="max-w-4xl mx-auto space-y-1.5">
+              {planMode && (
+                <div className="px-3 py-1.5 rounded-xl bg-violet-950/45 border border-violet-500/50 text-[11px] text-violet-200 flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-2 min-w-0">
+                    <ClipboardList className="w-3.5 h-3.5 text-violet-300 shrink-0" />
+                    <span className="truncate">
+                      <strong>Modo Plan activo (solo lectura)</strong> — GLaDOS explorará y diseñará el plan sin modificar ficheros hasta que lo apruebes.
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleTogglePlanMode()}
+                    className="text-[10px] px-2 py-0.5 rounded bg-violet-900/60 hover:bg-violet-800/70 text-violet-100 shrink-0 cursor-pointer"
+                  >
+                    Salir
+                  </button>
+                </div>
+              )}
+
+              {activePlan && activePlan.steps.length > 0 && (
+                <div className="rounded-xl bg-[#111521] border border-[#252e45] overflow-hidden text-xs">
+                  <div className="px-3 py-1.5 flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setChecklistBarExpanded((v) => !v)}
+                      className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
+                    >
+                      {checklistBarExpanded ? (
+                        <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      ) : (
+                        <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      )}
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      <span className="font-medium text-slate-200 truncate">
+                        {activePlan.title}
+                      </span>
+                      <span className="font-mono text-[10px] text-violet-300 shrink-0">
+                        {activePlan.steps.filter((s) => s.status === "done").length}/
+                        {activePlan.steps.length}
+                      </span>
+                      {(() => {
+                        const inProg = activePlan.steps.find((s) => s.status === "in_progress");
+                        return inProg ? (
+                          <span className="text-[11px] text-amber-300 truncate hidden sm:inline">
+                            · En curso: {inProg.title}
+                          </span>
+                        ) : null;
+                      })()}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCanvasOpen(false);
+                        setPlanPanelOpen(true);
+                      }}
+                      className="text-[10px] px-2 py-0.5 rounded bg-[#182134] hover:bg-violet-950/70 border border-violet-600/40 text-violet-200 shrink-0 cursor-pointer"
+                    >
+                      Ver plan
+                    </button>
+                  </div>
+                  {checklistBarExpanded && (
+                    <div className="px-3 pb-2.5 pt-1 border-t border-[#1c2438] space-y-1 max-h-40 overflow-y-auto">
+                      {activePlan.steps.map((step, i) => (
+                        <div key={step.id} className="flex items-center gap-2 text-[11px]">
+                          {step.status === "done" ? (
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                          ) : step.status === "in_progress" ? (
+                            <Loader2 className="w-3.5 h-3.5 text-[#ff8c1a] animate-spin shrink-0" />
+                          ) : (
+                            <Circle className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                          )}
+                          <span
+                            className={`truncate ${
+                              step.status === "done"
+                                ? "text-slate-400 line-through"
+                                : step.status === "in_progress"
+                                  ? "text-amber-200 font-medium"
+                                  : "text-slate-300"
+                            }`}
+                          >
+                            {i + 1}. {step.title}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
           {(voice.listening || voice.transcribing || voice.voiceError || killNotice || desktopMode !== "off") && (
             <div className="max-w-4xl mx-auto flex items-center justify-between text-[11px] px-1">
               <div className="flex items-center gap-3">
@@ -2840,8 +3125,45 @@ export function ChatView({
         </div>
       </div>
 
+      {/* Interactive Plan Review Side Panel (Phase 18) with shared drag-resize splitter */}
+      {planPanelOpen && activePlan && (
+        <>
+          <div
+            onMouseDown={(e) => {
+              e.preventDefault();
+              setIsResizingCanvas(true);
+            }}
+            title="Arrastra para redimensionar el panel del Plan"
+            className={`w-1.5 shrink-0 cursor-col-resize relative group transition-colors ${
+              isResizingCanvas
+                ? "bg-violet-400"
+                : "bg-[#252e40] hover:bg-violet-400"
+            }`}
+          >
+            <div className="absolute inset-y-0 -left-1 -right-1" />
+            <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-1 h-10 rounded-full bg-slate-400/50 group-hover:bg-white transition-colors" />
+          </div>
+          <PlanCanvas
+            plan={activePlan}
+            versions={planVersions}
+            planMode={planMode}
+            isStreaming={isStreaming}
+            widthPx={canvasWidthPx}
+            onClose={() => setPlanPanelOpen(false)}
+            onPlanChange={(updated, versions) => {
+              setActivePlan(updated);
+              if (versions) setPlanVersions(versions);
+            }}
+            onSubmitCommentsForRefinement={(promptText) => {
+              dispatchMessage(promptText, true);
+            }}
+            onApproveAndExecute={handleApproveAndExecutePlan}
+          />
+        </>
+      )}
+
       {/* Live Canvas Side Panel (Phase 13) with interactive drag-resize splitter */}
-      {canvasOpen && (
+      {canvasOpen && !planPanelOpen && (
         <>
           <div
             onMouseDown={(e) => {

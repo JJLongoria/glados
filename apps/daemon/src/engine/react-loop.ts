@@ -12,6 +12,7 @@ import type {
   PermissionMode,
   ProjectDefinition,
   ServerWsMessage,
+  SessionPlan,
   SkillDefinition,
   SkillSummary,
   SubagentActivity,
@@ -50,6 +51,7 @@ export interface RunChatParams {
   agentOverride?: string;
   permissionMode?: PermissionMode;
   desktopMode?: DesktopMode;
+  planMode?: boolean;
   emit: (event: ServerWsMessage) => void;
   signal?: AbortSignal;
 }
@@ -111,6 +113,8 @@ function buildSystemPrompt(params: {
   projectInstructions?: { fileName: string; content: string } | null;
   standardsInstructionsBlock?: string | null;
   sessionArtifacts?: Artifact[];
+  activePlan?: SessionPlan | null;
+  planMode?: boolean;
   workspaceRoot: string;
   vaultRoot: string;
   permissionMode: PermissionMode;
@@ -180,6 +184,7 @@ function buildSystemPrompt(params: {
     `Control de escritorio (Skydive/Windows): ${params.desktopMode}`,
     "Memoria neuronal (Vault Obsidian): organiza el conocimiento duradero en carpetas y subcarpetas temáticas (`vault_list_folders`, `vault_create_folder`, `vault_move`, `vault_write`) en lugar de acumular todo en la raíz, enlaza siempre conceptos relacionados con `[[wikilinks]]` para formar caminos neuronales y usa `vault_graph` para recorrer ideas conectadas.",
     "Artifacts / Live Canvas: cuando el usuario te pida prototipos interactivos HTML/CSS/JS, calculadoras, dashboards, diagramas Mermaid, gráficos SVG, informes largos en Markdown, tablas CSV/JSON o módulos de código completos, créalos con `artifact_create` y refínalos con `artifact_update` (consulta la skill `live-canvas` para mejores prácticas). El usuario puede editar artifacts manualmente en el Live Canvas: llama SIEMPRE a `artifact_read` antes de `artifact_update` para revisar y respetar sus cambios.",
+    "Modo Plan Interactivo: cuando el usuario pida planificar una arquitectura, refactorización o tarea compleja antes de modificar nada (p. ej. 'vamos a planificar X'), llama primero a `plan_enter` para activar el Modo Plan (solo lectura), investiga con herramientas de lectura y presenta un plan estructurado con checklist usando `plan_create`. Cuando el plan ya haya sido aprobado y estés ejecutándolo, actualiza cada paso en vivo con `plan_update_step` (`in_progress` al empezar y `done`/`failed` al terminar).",
     "Interfaz de voz: la consola web de GLaDOS incluye micrófono (STT) y síntesis de voz (TTS) integrada; cuando el usuario activa 'Voz: ON', tus respuestas se leen en voz alta automáticamente, así que no digas que careces de salida de voz.",
   ];
 
@@ -220,6 +225,45 @@ function buildSystemPrompt(params: {
       "",
       "### Instrucciones y reglas del workspace (cascada de estándares)",
       params.standardsInstructionsBlock
+    );
+  }
+
+  if (params.planMode) {
+    dynamicParts.push(
+      "",
+      "## MODO PLAN ACTIVO (SOLO LECTURA — ESTRICTO)",
+      "- Las herramientas mutantes (escritura/edición de archivos, shell, escritura en Vault, acciones de escritorio, envío a canales o MCPs mutantes) están BLOQUEADAS hasta que el usuario apruebe el plan.",
+      "- Investiga a fondo con todas las fuentes de solo lectura disponibles según la tarea: código/Git (`fs_read`, `fs_glob`, `fs_grep`, `git_status`, `git_diff`, `git_log`), internet (`web_search`, `web_fetch`), servidores MCP de consulta conectados (p. ej. Context7 para documentación actualizada), Vault (`vault_search`, `vault_read`, `vault_graph`) y subagentes de investigación (`spawn_subagent` / `@researcher`).",
+      "- Consulta la skill `plan-mode` (`skill_read({ name: 'plan-mode' })`) cuando necesites la guía completa de investigación, auto-crítica y estructura de planes.",
+      "- Crea o actualiza un plan claro, detallado y accionable con checklist usando `plan_create` o `plan_update` (admite diagramas Mermaid y callouts en Markdown).",
+      "- Si el usuario te envía comentarios de revisión inline, incorpóralos con `plan_update(..., resolveComments: true)` y NO intentes ejecutar cambios hasta que apruebe el plan."
+    );
+  }
+
+  if (params.activePlan && !params.isChild) {
+    const openComments = params.activePlan.comments.filter((c) => !c.resolved);
+    dynamicParts.push(
+      "",
+      `## Plan Activo de la Sesión: "${params.activePlan.title}" (${params.activePlan.id} · v${params.activePlan.version} · estado: ${params.activePlan.status})`,
+      ...params.activePlan.steps.map(
+        (s, i) => `${i + 1}. [${s.status}] (id: \`${s.id}\`) ${s.title}${s.note ? ` — ${s.note}` : ""}`
+      ),
+      ...(params.activePlan.lastEditedBy === "user"
+        ? [
+            "IMPORTANTE: el usuario editó el plan manualmente; llama a `plan_read` antes de `plan_update` para no pisar sus cambios.",
+          ]
+        : []),
+      ...(openComments.length > 0
+        ? [
+            `Hay ${openComments.length} comentario(s) inline del usuario pendientes de revisión en el plan (usa \`plan_read\` si necesitas verlos completos).`,
+          ]
+        : []),
+      ...(!params.planMode &&
+      (params.activePlan.status === "approved" || params.activePlan.status === "executing")
+        ? [
+            "El plan está APROBADO para ejecución: ve marcando el progreso real de cada paso usando `plan_update_step` (`in_progress` al iniciar cada paso y `done` al completarlo).",
+          ]
+        : [])
     );
   }
 
@@ -265,6 +309,7 @@ function buildSystemPrompt(params: {
 export class ReactEngine {
   private readonly sessionReadFiles = new Map<string, Map<string, ReadFileRecord>>();
   private readonly sessionReadArtifacts = new Map<string, Map<string, number>>();
+  private readonly sessionReadPlans = new Map<string, Map<string, number>>();
   private sessionCompactor?: SessionCompactor;
   private modelCatalog?: ModelCatalogService;
   private projectManager?: ProjectManager;
@@ -326,6 +371,15 @@ export class ReactEngine {
     return map;
   }
 
+  private getSessionReadPlansMap(sessionId: string): Map<string, number> {
+    let map = this.sessionReadPlans.get(sessionId);
+    if (!map) {
+      map = new Map<string, number>();
+      this.sessionReadPlans.set(sessionId, map);
+    }
+    return map;
+  }
+
   private resolveTargetAgent(
     userContent: string,
     agentOverride?: string,
@@ -368,7 +422,7 @@ export class ReactEngine {
     }
 
     const attachments = params.attachments ?? [];
-    const effectiveUserText =
+    let effectiveUserText =
       params.userContent.trim() ||
       (attachments.length > 0 ? "Analiza los archivos adjuntos." : "");
 
@@ -431,6 +485,46 @@ export class ReactEngine {
       });
 
       return assistantMessage;
+    }
+
+    // Phase 18: Handle /plan [topic] slash command right away
+    let effectivePlanMode = params.planMode ?? Boolean(session.planMode);
+    const planSlashMatch = effectiveUserText.match(/^\/plan(?:\s+([\s\S]*))?$/i);
+    if (planSlashMatch) {
+      effectivePlanMode = true;
+      this.database.updateSession(params.sessionId, { planMode: true });
+      params.emit({
+        type: "chat.plan_mode",
+        sessionId: params.sessionId,
+        enabled: true,
+        reason: "Activado con /plan",
+      });
+      const topic = planSlashMatch[1]?.trim();
+      if (!topic) {
+        this.database.appendMessage({
+          sessionId: params.sessionId,
+          role: "user",
+          content: "/plan",
+        });
+        const assistantMessage = this.database.appendMessage({
+          sessionId: params.sessionId,
+          role: "assistant",
+          content:
+            "📋 **Modo Plan activado (solo lectura).** Cuéntame qué quieres diseñar o construir y prepararé un plan estructurado con checklist para que puedas revisarlo, añadir comentarios inline y aprobarlo antes de modificar nada.",
+          agentName: "glados",
+          model: session.modelOverride?.trim() || config.defaultModel,
+        });
+        params.emit({
+          type: "chat.done",
+          sessionId: params.sessionId,
+          runId: crypto.randomUUID(),
+          message: assistantMessage,
+        });
+        return assistantMessage;
+      }
+      effectiveUserText = topic;
+    } else if (params.planMode !== undefined && params.planMode !== Boolean(session.planMode)) {
+      this.database.updateSession(params.sessionId, { planMode: params.planMode });
     }
 
     const activeProject =
@@ -708,6 +802,7 @@ export class ReactEngine {
           messages: buildCoreMessages(),
           permissionMode,
           desktopMode,
+          planMode: effectivePlanMode,
           emit: params.emit,
           signal: params.signal,
           depth: 0,
@@ -858,6 +953,7 @@ export class ReactEngine {
     messages: CoreMessage[];
     permissionMode: PermissionMode;
     desktopMode: DesktopMode;
+    planMode?: boolean;
     emit: (event: ServerWsMessage) => void;
     signal?: AbortSignal;
     depth: number;
@@ -883,6 +979,8 @@ export class ReactEngine {
         : [];
 
     const sessionArtifacts = !isChild ? this.database.listArtifacts(params.sessionId) : [];
+    const activePlan = !isChild ? (this.database.getLatestSessionPlan(params.sessionId) ?? null) : null;
+    let currentPlanMode = Boolean(params.planMode);
 
     // Phase 16: Resolve full open agentic standards (cascade + modular rules + project skills/agents)
     const resolvedStandards = this.standardsService?.resolve(effectiveWorkspaceRoot);
@@ -938,6 +1036,8 @@ export class ReactEngine {
       projectInstructions,
       standardsInstructionsBlock,
       sessionArtifacts,
+      activePlan,
+      planMode: currentPlanMode,
       workspaceRoot: effectiveWorkspaceRoot,
       vaultRoot: this.vault.getRoot(),
       permissionMode: params.permissionMode,
@@ -973,6 +1073,7 @@ export class ReactEngine {
 
     const messages: CoreMessage[] = [...params.messages];
     const readArtifactVersions = this.getSessionReadArtifactsMap(params.sessionId);
+    const readPlanVersions = this.getSessionReadPlansMap(params.sessionId);
     let finalText = "";
     let totalInputTokens = 0;
     let totalOutputTokens = 0;
@@ -1031,6 +1132,7 @@ export class ReactEngine {
           messages: [{ role: "user", content: childParams.goal }],
           permissionMode: params.permissionMode,
           desktopMode: params.desktopMode,
+          planMode: currentPlanMode,
           emit: params.emit,
           signal: params.signal,
           depth: params.depth + 1,
@@ -1195,8 +1297,20 @@ export class ReactEngine {
         workspaceRoot: effectiveWorkspaceRoot,
         permissionMode: params.permissionMode,
         desktopMode: params.desktopMode,
+        planMode: currentPlanMode,
+        setPlanMode: (enabled: boolean, reason?: string) => {
+          currentPlanMode = enabled;
+          this.database.updateSession(params.sessionId, { planMode: enabled });
+          params.emit({
+            type: "chat.plan_mode",
+            sessionId: params.sessionId,
+            enabled,
+            reason,
+          });
+        },
         readFiles,
         readArtifactVersions,
+        readPlanVersions,
         pendingImages,
         recordFileCheckpoint:
           this.checkpointManager && params.turnAnchorMessageId

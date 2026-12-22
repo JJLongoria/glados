@@ -294,6 +294,7 @@ export function startGladosDaemon(options?: {
             agentOverride: msg.agentOverride,
             permissionMode: msg.permissionMode,
             desktopMode: msg.desktopMode,
+            planMode: msg.planMode,
             emit: broadcast,
             signal: controller.signal,
           })
