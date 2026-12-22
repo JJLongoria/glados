@@ -91,6 +91,7 @@ export class ChannelManager {
           modelOverride: config.modelOverride ?? undefined,
           permissionMode: config.allowMutations ? "auto" : "deny",
           desktopMode: "off",
+          supportsInteractiveQuestions: false,
           emit: () => {
             // Keep external channel turns isolated from browser live streaming
           },

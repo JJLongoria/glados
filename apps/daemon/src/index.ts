@@ -17,6 +17,7 @@ import { AgentRegistry } from "./agents/loader.js";
 import { SkillsRegistry } from "./skills/loader.js";
 import { McpManager } from "./mcp/manager.js";
 import { HitlGate } from "./engine/hitl.js";
+import { UserInputGate } from "./engine/user-input.js";
 import { ToolResultStore } from "./engine/tool-result-store.js";
 import { ToolCatalog } from "./tools/catalog.js";
 import { SessionCompactor } from "./engine/compactor.js";
@@ -72,6 +73,7 @@ export function startGladosDaemon(options?: {
   const mcpManager = new McpManager(paths.mcpConfigFile);
   mcpManager.connectAllEnabledBackground();
   const hitlGate = new HitlGate();
+  const userInputGate = new UserInputGate();
   const toolResultStore = new ToolResultStore(paths.toolResultsDir);
   const toolCatalog = new ToolCatalog(vault, agentRegistry, hitlGate, skillsRegistry, mcpManager);
   toolCatalog.setDatabase(database);
@@ -117,6 +119,7 @@ export function startGladosDaemon(options?: {
   toolCatalog.setStandardsService(standardsService);
   toolCatalog.setCodeGraphService(codeGraphService);
   toolCatalog.setWorkflowEngine(workflowEngine);
+  toolCatalog.setUserInputGate(userInputGate);
 
   // Locate compiled web SPA (works in both src/ and dist/ execution)
   const webDistCandidates = [
@@ -215,6 +218,7 @@ export function startGladosDaemon(options?: {
     reactEngine,
     toolCatalog,
     hitlGate,
+    userInputGate,
     stt,
     tts,
     overlayManager,
@@ -279,7 +283,18 @@ export function startGladosDaemon(options?: {
         return;
       }
 
+      if (msg.type === "chat.question_respond") {
+        userInputGate.respond(msg.requestId, {
+          status: msg.status,
+          answers: msg.answers,
+          otherTexts: msg.otherTexts,
+          additionalContext: msg.additionalContext,
+        });
+        return;
+      }
+
       if (msg.type === "chat.abort") {
+        userInputGate.cancelSession(msg.sessionId);
         const controller = activeRuns.get(msg.sessionId);
         if (controller) {
           controller.abort();

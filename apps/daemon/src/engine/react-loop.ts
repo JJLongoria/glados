@@ -59,6 +59,7 @@ export interface RunChatParams {
   desktopMode?: DesktopMode;
   planMode?: boolean;
   workflowsEnabled?: boolean;
+  supportsInteractiveQuestions?: boolean;
   reasoningEffort?: ReasoningEffort;
   emit: (event: ServerWsMessage) => void;
   signal?: AbortSignal;
@@ -265,7 +266,17 @@ function buildSystemPrompt(params: {
       "- Investiga a fondo con todas las fuentes de solo lectura disponibles según la tarea: código/Git (`fs_read`, `fs_glob`, `fs_grep`, `git_status`, `git_diff`, `git_log`), internet (`web_search`, `web_fetch`), servidores MCP de consulta conectados (p. ej. Context7 para documentación actualizada), Vault (`vault_search`, `vault_read`, `vault_graph`) y subagentes de investigación (`spawn_subagent` / `@researcher`).",
       "- Consulta la skill `plan-mode` (`skill_read({ name: 'plan-mode' })`) cuando necesites la guía completa de investigación, auto-crítica y estructura de planes.",
       "- Crea o actualiza un plan claro, detallado y accionable con checklist usando `plan_create` o `plan_update` (admite diagramas Mermaid y callouts en Markdown).",
-      "- Si el usuario te envía comentarios de revisión inline, incorpóralos con `plan_update(..., resolveComments: true)` y NO intentes ejecutar cambios hasta que apruebe el plan."
+      "- Si el usuario te envía comentarios de revisión inline, incorpóralos con `plan_update(..., resolveComments: true)` y NO intentes ejecutar cambios hasta que apruebe el plan.",
+      "- Cuando existan decisiones abiertas o requisitos ambiguos antes de diseñar el plan, usa `ask_user` para presentar un formulario interactivo (opciones, checks, campos de texto o wizard multi-página) y alinear preferencias rápidamente."
+    );
+  }
+
+  if (!params.isChild) {
+    dynamicParts.push(
+      "",
+      "## Preguntas y Formularios Interactivos (`ask_user`)",
+      "- Cuando necesites aclarar requisitos, elegir entre alternativas técnicas o recoger varios datos estructurados del usuario (configuraciones, entrevistas de diseño, opciones múltiples), usa la tool `ask_user` en lugar de soltar un muro de preguntas de texto plano.",
+      "- Soporta `single_select`, `multi_select`, `text`, `textarea`, `select`, `boolean`, `number` y formularios multi-página (`pages[]`); el usuario siempre tendrá opción de respuesta libre y contexto adicional."
     );
   }
 
@@ -843,6 +854,7 @@ export class ReactEngine {
         desktopMode,
         planMode: effectivePlanMode,
         workflowsEnabled: effectiveWorkflowsEnabled,
+        supportsInteractiveQuestions: params.supportsInteractiveQuestions !== false,
         reasoningEffort: requestedEffort,
         emit: params.emit,
         signal: params.signal,
@@ -887,6 +899,7 @@ export class ReactEngine {
           desktopMode,
           planMode: effectivePlanMode,
           workflowsEnabled: effectiveWorkflowsEnabled,
+          supportsInteractiveQuestions: params.supportsInteractiveQuestions !== false,
           reasoningEffort: requestedEffort,
           emit: params.emit,
           signal: params.signal,
@@ -1180,6 +1193,7 @@ export class ReactEngine {
     desktopMode: DesktopMode;
     planMode?: boolean;
     workflowsEnabled?: boolean;
+    supportsInteractiveQuestions?: boolean;
     reasoningEffort?: ReasoningEffort;
     emit: (event: ServerWsMessage) => void;
     signal?: AbortSignal;
@@ -1565,6 +1579,8 @@ export class ReactEngine {
         desktopMode: params.desktopMode,
         planMode: currentPlanMode,
         workflowsEnabled: Boolean(params.workflowsEnabled),
+        supportsInteractiveQuestions:
+          !isChild && params.supportsInteractiveQuestions !== false,
         projectId: params.activeProject?.id ?? null,
         defaultModel: params.modelId,
         setPlanMode: (enabled: boolean, reason?: string) => {

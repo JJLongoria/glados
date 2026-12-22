@@ -531,8 +531,86 @@ export const ClientWsMessageSchema = z.discriminatedUnion("type", [
     requestId: z.string().min(1),
     decision: HitlDecisionSchema,
   }),
+  z.object({
+    type: z.literal("chat.question_respond"),
+    requestId: z.string().min(1),
+    status: z.enum(["submitted", "cancelled"]),
+    answers: z.record(z.string(), z.unknown()).default({}),
+    otherTexts: z.record(z.string(), z.string()).optional(),
+    additionalContext: z.string().optional(),
+  }),
 ]);
 export type ClientWsMessage = z.infer<typeof ClientWsMessageSchema>;
+
+// ============================================================================
+// Interactive User Questions & Multi-Page Forms (`ask_user` — Phase 24)
+// ============================================================================
+
+export const AskUserFieldTypeSchema = z.enum([
+  "single_select",
+  "multi_select",
+  "text",
+  "textarea",
+  "select",
+  "boolean",
+  "number",
+]);
+export type AskUserFieldType = z.infer<typeof AskUserFieldTypeSchema>;
+
+export const AskUserOptionSchema = z.object({
+  value: z.string().min(1),
+  label: z.string().min(1),
+  description: z.string().optional(),
+  recommended: z.boolean().optional(),
+});
+export type AskUserOption = z.infer<typeof AskUserOptionSchema>;
+
+export const AskUserFieldSchema = z.object({
+  id: z.string().min(1),
+  type: AskUserFieldTypeSchema,
+  label: z.string().min(1),
+  description: z.string().optional(),
+  required: z.boolean().optional(),
+  placeholder: z.string().optional(),
+  defaultValue: z.union([z.string(), z.array(z.string()), z.boolean(), z.number()]).optional(),
+  options: z.array(AskUserOptionSchema).optional(),
+  allowOther: z.boolean().optional(),
+  otherPlaceholder: z.string().optional(),
+  min: z.number().optional(),
+  max: z.number().optional(),
+  step: z.number().optional(),
+});
+export type AskUserField = z.infer<typeof AskUserFieldSchema>;
+
+export const AskUserPageSchema = z.object({
+  id: z.string().optional(),
+  title: z.string().min(1),
+  description: z.string().optional(),
+  fields: z.array(AskUserFieldSchema).min(1),
+});
+export type AskUserPage = z.infer<typeof AskUserPageSchema>;
+
+export const AskUserFormRequestSchema = z.object({
+  requestId: z.string().min(1),
+  sessionId: z.string().min(1),
+  title: z.string().min(1),
+  description: z.string().optional(),
+  submitLabel: z.string().optional(),
+  allowSkip: z.boolean().default(true),
+  pages: z.array(AskUserPageSchema).min(1),
+  createdAt: z.string(),
+});
+export type AskUserFormRequest = z.infer<typeof AskUserFormRequestSchema>;
+
+export const AskUserResponseSchema = z.object({
+  requestId: z.string().min(1),
+  status: z.enum(["submitted", "cancelled"]),
+  answers: z.record(z.string(), z.unknown()).default({}),
+  otherTexts: z.record(z.string(), z.string()).optional(),
+  additionalContext: z.string().optional(),
+  submittedAt: z.string(),
+});
+export type AskUserResponse = z.infer<typeof AskUserResponseSchema>;
 
 // ============================================================================
 // Artifacts / Live Canvas (Phase 13)
@@ -974,6 +1052,17 @@ export const ServerWsMessageSchema = z.discriminatedUnion("type", [
     summary: z.string(),
     args: z.unknown(),
     risk: z.enum(["medium", "high"]),
+  }),
+  z.object({
+    type: z.literal("chat.question"),
+    sessionId: z.string(),
+    form: AskUserFormRequestSchema,
+  }),
+  z.object({
+    type: z.literal("chat.question_resolved"),
+    sessionId: z.string(),
+    requestId: z.string(),
+    response: AskUserResponseSchema,
   }),
   z.object({
     type: z.literal("chat.done"),

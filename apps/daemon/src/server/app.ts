@@ -38,6 +38,7 @@ import type { SkillsRegistry } from "../skills/loader.js";
 import { searchSkillsSh } from "../skills/skills-sh.js";
 import type { ToolCatalog } from "../tools/catalog.js";
 import type { HitlGate } from "../engine/hitl.js";
+import type { UserInputGate } from "../engine/user-input.js";
 import type { LocalWhisperStt } from "../voice/stt.js";
 import type { NeuralTtsService } from "../voice/tts.js";
 import type { OverlayManager } from "../overlay/manager.js";
@@ -83,6 +84,7 @@ export interface AppDependencies {
   reactEngine?: ReactEngine;
   toolCatalog: ToolCatalog;
   hitlGate: HitlGate;
+  userInputGate?: UserInputGate;
   stt?: LocalWhisperStt;
   tts?: NeuralTtsService;
   overlayManager?: OverlayManager;
@@ -1055,6 +1057,32 @@ export function createHonoApp(deps: AppDependencies): Hono {
   // --------------------------------------------------------------------------
   // Dynamic Workflows & Parallel Subagents / UltraCode (Phase 21)
   // --------------------------------------------------------------------------
+
+  app.get("/api/sessions/:id/pending-questions", (c) => {
+    const id = c.req.param("id");
+    const questions = deps.userInputGate?.listPending(id) ?? [];
+    return c.json({ questions });
+  });
+
+  app.post("/api/questions/:requestId/respond", async (c) => {
+    if (!deps.userInputGate) {
+      return c.json({ error: "UserInputGate not initialized" }, 503);
+    }
+    const requestId = c.req.param("requestId");
+    const body = z
+      .object({
+        status: z.enum(["submitted", "cancelled"]),
+        answers: z.record(z.string(), z.unknown()).default({}),
+        otherTexts: z.record(z.string(), z.string()).optional(),
+        additionalContext: z.string().optional(),
+      })
+      .parse(await c.req.json());
+    const result = deps.userInputGate.respond(requestId, body);
+    if (!result.ok) {
+      return c.json({ error: "Pending question not found or already resolved" }, 404);
+    }
+    return c.json({ ok: true, response: result.response });
+  });
 
   app.put("/api/sessions/:id/workflows-mode", async (c) => {
     const id = c.req.param("id");

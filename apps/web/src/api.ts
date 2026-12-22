@@ -3,6 +3,8 @@ import type {
   Artifact,
   ArtifactType,
   ArtifactVersion,
+  AskUserFormRequest,
+  AskUserResponse,
   ChannelActivity,
   ChannelConfig,
   ChannelId,
@@ -412,6 +414,28 @@ export const api = {
       {
         method: "PUT",
         body: JSON.stringify({ enabled }),
+      }
+    ),
+
+  listPendingQuestions: (sessionId: string) =>
+    requestJson<{ questions: AskUserFormRequest[] }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/pending-questions`
+    ),
+
+  respondToQuestion: (
+    requestId: string,
+    payload: {
+      status: "submitted" | "cancelled";
+      answers: Record<string, unknown>;
+      otherTexts?: Record<string, string>;
+      additionalContext?: string;
+    }
+  ) =>
+    requestJson<{ ok: boolean; response: AskUserResponse }>(
+      `/api/questions/${encodeURIComponent(requestId)}/respond`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
       }
     ),
 

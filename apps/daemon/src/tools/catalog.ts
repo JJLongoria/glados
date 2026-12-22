@@ -7,7 +7,11 @@ import { z } from "zod";
 const execFileAsync = promisify(execFile);
 import {
   ArtifactTypeSchema,
+  AskUserFieldTypeSchema,
   PlanStepStatusSchema,
+  type AskUserField,
+  type AskUserOption,
+  type AskUserPage,
   type DesktopMode,
   type PermissionMode,
   type ServerWsMessage,
@@ -20,6 +24,7 @@ import type { VaultService } from "../memory/vault.js";
 import { performWebSearch } from "./web-search.js";
 import type { AgentRegistry } from "../agents/loader.js";
 import type { HitlGate } from "../engine/hitl.js";
+import type { UserInputGate } from "../engine/user-input.js";
 import type { SkillsRegistry } from "../skills/loader.js";
 import type { McpManager } from "../mcp/manager.js";
 import type { CronScheduler } from "../cron/scheduler.js";
@@ -75,6 +80,7 @@ export interface ToolExecutionContext {
   desktopMode: DesktopMode;
   planMode?: boolean;
   workflowsEnabled?: boolean;
+  supportsInteractiveQuestions?: boolean;
   projectId?: string | null;
   defaultModel?: string;
   setPlanMode?: (enabled: boolean, reason?: string) => void;
@@ -283,6 +289,7 @@ export class ToolCatalog {
   private standardsService?: ProjectStandardsService;
   private codeGraphService?: CodeGraphService;
   private workflowEngine?: WorkflowEngine;
+  private userInputGate?: UserInputGate;
 
   constructor(
     private readonly vault: VaultService,
@@ -332,6 +339,10 @@ export class ToolCatalog {
 
   setWorkflowEngine(engine: WorkflowEngine): void {
     this.workflowEngine = engine;
+  }
+
+  setUserInputGate(gate: UserInputGate): void {
+    this.userInputGate = gate;
   }
 
   private register<T>(def: GladosToolDefinition<T>): void {
@@ -3437,6 +3448,202 @@ export class ToolCatalog {
         }
         const saved = this.workflowEngine.saveTemplate(args, ctx.workspaceRoot);
         return `Saved workflow template "${saved.name}" (id: ${saved.id}, scope: ${saved.scope}) at ${saved.filePath}.`;
+      },
+    });
+
+    // ---- Interactive User Questions & Multi-Page Forms (`ask_user` — Phase 24) ----
+
+    const RawOptionSchema = z.union([
+      z.string().min(1),
+      z.object({
+        value: z.string().min(1).optional(),
+        label: z.string().min(1),
+        description: z.string().optional(),
+        recommended: z.boolean().optional(),
+      }),
+    ]);
+
+    const RawFieldSchema = z.object({
+      id: z.string().min(1).optional().describe("Unique field key (auto-generated if omitted)"),
+      type: AskUserFieldTypeSchema.default("single_select").describe(
+        "Field type: single_select, multi_select, text, textarea, select, boolean, or number"
+      ),
+      label: z.string().min(1).describe("Question or field label shown to the user"),
+      description: z.string().optional().describe("Optional helper text explaining the choice"),
+      required: z.boolean().optional(),
+      placeholder: z.string().optional(),
+      defaultValue: z.union([z.string(), z.array(z.string()), z.boolean(), z.number()]).optional(),
+      options: z.array(RawOptionSchema).optional().describe("Choices for single_select, multi_select, or select"),
+      allowOther: z
+        .boolean()
+        .optional()
+        .describe("Include free-text 'Other' option (defaults to true for single_select/multi_select)"),
+      otherPlaceholder: z.string().optional(),
+      min: z.number().optional(),
+      max: z.number().optional(),
+      step: z.number().optional(),
+    });
+
+    const RawPageSchema = z.object({
+      id: z.string().optional(),
+      title: z.string().min(1),
+      description: z.string().optional(),
+      fields: z.array(RawFieldSchema).min(1),
+    });
+
+    this.register({
+      descriptor: {
+        name: "ask_user",
+        description:
+          "Display an interactive form or multi-page wizard inside the chat to ask the user structured questions (single_select, multi_select, text, textarea, select, boolean, number) with automatic free-text 'Other' option and a built-in universal `additionalContext` notes box (no need to add your own 'additional notes' field). Works in both normal chat and Plan Mode. Returns `{ status, answers, otherTexts, additionalContext, summary }`. Provide either `fields` (single page) or `pages` (multi-page wizard).",
+        category: "session",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        title: z.string().min(1).max(160).describe("Form title shown in the card header"),
+        description: z.string().max(400).optional().describe("Brief context explaining why you are asking"),
+        submitLabel: z.string().max(60).optional().describe("Custom submit button label"),
+        allowSkip: z.boolean().optional().describe("Allow the user to skip/cancel (default true)"),
+        fields: z
+          .array(RawFieldSchema)
+          .min(1)
+          .optional()
+          .describe("Fields for a single-page form (alternative to `pages`)"),
+        pages: z
+          .array(RawPageSchema)
+          .min(1)
+          .optional()
+          .describe("Pages for a multi-step wizard form (alternative to `fields`)"),
+      }),
+      execute: async (args, ctx) => {
+        const rawPages =
+          args.pages && args.pages.length > 0
+            ? args.pages
+            : args.fields && args.fields.length > 0
+              ? [{ title: args.title, description: args.description, fields: args.fields }]
+              : [];
+        if (rawPages.length === 0) {
+          throw new Error("ask_user requires at least one field in `fields` or `pages`.");
+        }
+
+        let fieldCounter = 0;
+        const normalizedPages: AskUserPage[] = rawPages.map((p, pIdx) => ({
+          id: p.id?.trim() || `page-${pIdx + 1}`,
+          title: p.title.trim(),
+          description: p.description?.trim() || undefined,
+          fields: p.fields.map((f) => {
+            fieldCounter += 1;
+            const fieldId = f.id?.trim() || `q${fieldCounter}`;
+            const fieldType = f.type ?? "single_select";
+            const options: AskUserOption[] | undefined = f.options?.map((opt) =>
+              typeof opt === "string"
+                ? { value: opt, label: opt }
+                : {
+                    value: (opt.value?.trim() || opt.label.trim()),
+                    label: opt.label.trim(),
+                    description: opt.description?.trim() || undefined,
+                    recommended: opt.recommended,
+                  }
+            );
+            const allowOther =
+              f.allowOther !== undefined
+                ? f.allowOther
+                : fieldType === "single_select" || fieldType === "multi_select";
+            const normalizedField: AskUserField = {
+              id: fieldId,
+              type: fieldType,
+              label: f.label.trim(),
+              description: f.description?.trim() || undefined,
+              required: f.required,
+              placeholder: f.placeholder,
+              defaultValue: f.defaultValue,
+              options,
+              allowOther,
+              otherPlaceholder: f.otherPlaceholder,
+              min: f.min,
+              max: f.max,
+              step: f.step,
+            };
+            return normalizedField;
+          }),
+        }));
+
+        if (
+          !this.userInputGate ||
+          ctx.supportsInteractiveQuestions === false ||
+          ctx.depth > 0
+        ) {
+          return JSON.stringify({
+            status: "unavailable_interactive_ui",
+            title: args.title,
+            message:
+              "Interactive form UI is not available in this headless/subagent channel. Ask the user these questions clearly in numbered plain text in your reply instead.",
+            pages: normalizedPages,
+          });
+        }
+
+        const response = await this.userInputGate.requestInput({
+          sessionId: ctx.sessionId,
+          title: args.title.trim(),
+          description: args.description?.trim() || undefined,
+          submitLabel: args.submitLabel?.trim() || undefined,
+          allowSkip: args.allowSkip ?? true,
+          pages: normalizedPages,
+          emit: ctx.emit,
+          signal: ctx.signal,
+        });
+
+        const summary = normalizedPages.flatMap((page) =>
+          page.fields.map((field) => {
+            const rawVal = response.answers[field.id];
+            const otherText = response.otherTexts?.[field.id];
+            let display = "";
+            if (Array.isArray(rawVal)) {
+              const labels = rawVal.map((v) => {
+                if (v === "__other__") return otherText ? `Otro: ${otherText}` : "Otro";
+                return field.options?.find((o) => o.value === v)?.label ?? String(v);
+              });
+              display = labels.join(", ");
+            } else if (rawVal === "__other__") {
+              display = otherText ? `Otro: ${otherText}` : "Otro";
+            } else if (typeof rawVal === "boolean") {
+              display = rawVal ? "Sí" : "No";
+            } else if (rawVal !== undefined && rawVal !== null && String(rawVal).trim() !== "") {
+              display =
+                field.options?.find((o) => o.value === String(rawVal))?.label ?? String(rawVal);
+            }
+            return {
+              id: field.id,
+              pageTitle: page.title,
+              label: field.label,
+              value: rawVal ?? null,
+              display: display || "(sin respuesta)",
+              ...(otherText ? { otherText } : {}),
+            };
+          })
+        );
+
+        if (response.additionalContext) {
+          summary.push({
+            id: "__additional_context__",
+            pageTitle: "Contexto adicional",
+            label: "Contexto adicional del usuario",
+            value: response.additionalContext,
+            display: response.additionalContext,
+          });
+        }
+
+        return JSON.stringify({
+          requestId: response.requestId,
+          status: response.status,
+          title: args.title.trim(),
+          answers: response.answers,
+          otherTexts: response.otherTexts,
+          additionalContext: response.additionalContext,
+          summary,
+        });
       },
     });
   }

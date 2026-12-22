@@ -275,6 +275,7 @@ export class CronScheduler {
           modelOverride: job.modelOverride ?? undefined,
           permissionMode: job.allowMutations ? "auto" : "deny",
           desktopMode: "off",
+          supportsInteractiveQuestions: false,
           emit: () => {
             // Keep background routine streaming isolated from active user chat
           },

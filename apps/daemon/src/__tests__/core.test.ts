@@ -54,6 +54,7 @@ import {
 } from "../system/windows-integration.js";
 import { AgentRegistry } from "../agents/loader.js";
 import { HitlGate } from "../engine/hitl.js";
+import { UserInputGate } from "../engine/user-input.js";
 import { ToolCatalog, type ToolExecutionContext } from "../tools/catalog.js";
 import { WorkflowEngine } from "../workflows/engine.js";
 import { createHonoApp } from "../server/app.js";
@@ -4369,6 +4370,206 @@ process.stdin.on("end", () => {
     const missingApi = await app.request("/api/does-not-exist");
     expect(missingApi.status).toBe(404);
     expect(missingApi.headers.get("content-type")).toContain("application/json");
+  });
+
+  it("supports Phase 24 interactive multi-page user forms (ask_user), Plan Mode compatibility, F5 rehydration, REST respond, abort safety, and headless fallback", async () => {
+    const paths = resolveGladosPaths(tmpDir);
+    const secrets = new SecretsStore(paths.secretsFile);
+    const oauthManager = new OAuthManager(secrets);
+    const configStore = new ConfigStore(paths, secrets, oauthManager);
+    db = new GladosDatabase(paths.dbFile);
+    vault = new VaultService(configStore.get().vaultPath, db);
+    const registry = new AgentRegistry(paths.agentsDir, vault, configStore);
+    const hitl = new HitlGate();
+    const userInputGate = new UserInputGate();
+    const toolCatalog = new ToolCatalog(vault, registry, hitl);
+    toolCatalog.setUserInputGate(userInputGate);
+    const modelResolver = new ModelResolver(configStore, secrets, oauthManager);
+
+    const session = db.createSession({ title: "Phase24 AskUser Session" });
+    const app = createHonoApp({
+      configStore,
+      secrets,
+      oauthManager,
+      database: db,
+      vault,
+      modelResolver,
+      agentRegistry: registry,
+      toolCatalog,
+      hitlGate: hitl,
+      userInputGate,
+    });
+
+    // 1. Multi-page wizard inside Plan Mode (read-only) + F5 rehydration + REST respond
+    const events: Array<{ type: string; requestId?: string }> = [];
+    let capturedRequestId = "";
+
+    const askPromise = toolCatalog.invokeWithGuards(
+      toolCatalog.get("ask_user")!,
+      {
+        title: "Configuración de arquitectura",
+        description: "Responde estas 2 páginas antes de crear el plan.",
+        pages: [
+          {
+            title: "Base de datos y Stack",
+            fields: [
+              {
+                id: "db",
+                type: "single_select",
+                label: "Motor de base de datos",
+                required: true,
+                options: [
+                  { value: "sqlite", label: "SQLite local", recommended: true },
+                  { value: "postgres", label: "PostgreSQL" },
+                ],
+              },
+              {
+                id: "features",
+                type: "multi_select",
+                label: "Funcionalidades",
+                options: ["Auth OAuth", "WebSockets", "Export PDF"],
+              },
+            ],
+          },
+          {
+            title: "Detalles y límites",
+            fields: [
+              { id: "projectName", type: "text", label: "Nombre del módulo", required: true },
+              { id: "strictMode", type: "boolean", label: "Modo estricto" },
+              { id: "budget", type: "number", label: "Presupuesto USD", min: 1, max: 50 },
+            ],
+          },
+        ],
+      },
+      {
+        sessionId: session.id,
+        runId: "run-24",
+        workspaceRoot: configStore.get().workspacePath,
+        permissionMode: "ask",
+        desktopMode: "off",
+        planMode: true, // MUST work inside strict read-only Plan Mode!
+        supportsInteractiveQuestions: true,
+        readFiles: new Map(),
+        emit: (ev) => {
+          if (ev.type === "chat.question") {
+            capturedRequestId = ev.form.requestId;
+            events.push({ type: ev.type, requestId: ev.form.requestId });
+          } else if (ev.type === "chat.question_resolved") {
+            events.push({ type: ev.type, requestId: ev.requestId });
+          }
+        },
+        depth: 0,
+        runChildAgent: async () => "ok",
+      }
+    );
+
+    // Wait 1 tick for request to register
+    await new Promise((r) => setTimeout(r, 15));
+    expect(capturedRequestId).toBeTruthy();
+
+    // Verify F5 refresh rehydration endpoint returns the active multi-page form with allowOther defaulted
+    const pendingRes = await app.request(`/api/sessions/${session.id}/pending-questions`);
+    expect(pendingRes.status).toBe(200);
+    const pendingJson = (await pendingRes.json()) as {
+      questions: Array<{
+        requestId: string;
+        pages: Array<{ fields: Array<{ id: string; allowOther?: boolean }> }>;
+      }>;
+    };
+    expect(pendingJson.questions).toHaveLength(1);
+    expect(pendingJson.questions[0]?.requestId).toBe(capturedRequestId);
+    expect(pendingJson.questions[0]?.pages).toHaveLength(2);
+    expect(pendingJson.questions[0]?.pages[0]?.fields[0]?.allowOther).toBe(true);
+
+    // Submit answers including "Otro" free-text + universal additionalContext via REST API
+    const respondRes = await app.request(`/api/questions/${capturedRequestId}/respond`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        status: "submitted",
+        answers: {
+          db: "__other__",
+          features: ["WebSockets", "__other__"],
+          projectName: "ApertureCore",
+          strictMode: true,
+          budget: 12,
+        },
+        otherTexts: {
+          db: "DuckDB embebido",
+          features: "Modo offline completo",
+        },
+        additionalContext: "Prioriza cero dependencias C++ en Windows.",
+      }),
+    });
+    expect(respondRes.status).toBe(200);
+
+    const askOutcome = await askPromise;
+    expect(askOutcome.isError).toBe(false);
+    const parsedOut = JSON.parse(askOutcome.output) as {
+      status: string;
+      additionalContext?: string;
+      summary: Array<{ id: string; display: string }>;
+    };
+    expect(parsedOut.status).toBe("submitted");
+    expect(parsedOut.additionalContext).toContain("cero dependencias C++");
+    expect(parsedOut.summary.find((s) => s.id === "db")?.display).toBe("Otro: DuckDB embebido");
+    expect(parsedOut.summary.find((s) => s.id === "features")?.display).toContain(
+      "Otro: Modo offline completo"
+    );
+    expect(parsedOut.summary.find((s) => s.id === "strictMode")?.display).toBe("Sí");
+    expect(events.some((e) => e.type === "chat.question")).toBe(true);
+    expect(events.some((e) => e.type === "chat.question_resolved")).toBe(true);
+
+    // 2. Headless / External Channel fallback (never hangs!)
+    const headlessOutcome = await toolCatalog.invokeWithGuards(
+      toolCatalog.get("ask_user")!,
+      {
+        title: "Pregunta rápida",
+        fields: [{ id: "choice", type: "single_select", label: "Elige", options: ["A", "B"] }],
+      },
+      {
+        sessionId: session.id,
+        runId: "run-24-headless",
+        workspaceRoot: configStore.get().workspacePath,
+        permissionMode: "deny",
+        desktopMode: "off",
+        supportsInteractiveQuestions: false,
+        readFiles: new Map(),
+        emit: () => {},
+        depth: 0,
+        runChildAgent: async () => "ok",
+      }
+    );
+    expect(headlessOutcome.isError).toBe(false);
+    expect(JSON.parse(headlessOutcome.output).status).toBe("unavailable_interactive_ui");
+
+    // 3. Abort signal cancels cleanly
+    const ac = new AbortController();
+    const abortPromise = toolCatalog.invokeWithGuards(
+      toolCatalog.get("ask_user")!,
+      {
+        title: "Cancelable",
+        fields: [{ id: "q1", type: "text", label: "Di algo" }],
+      },
+      {
+        sessionId: session.id,
+        runId: "run-24-abort",
+        workspaceRoot: configStore.get().workspacePath,
+        permissionMode: "ask",
+        desktopMode: "off",
+        supportsInteractiveQuestions: true,
+        readFiles: new Map(),
+        emit: () => {},
+        signal: ac.signal,
+        depth: 0,
+        runChildAgent: async () => "ok",
+      }
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    ac.abort();
+    const abortedOut = await abortPromise;
+    expect(abortedOut.isError).toBe(false);
+    expect(JSON.parse(abortedOut.output).status).toBe("cancelled");
   });
 });
 

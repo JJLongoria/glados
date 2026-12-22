@@ -16,6 +16,7 @@ import {
   FolderKanban,
   GitBranch,
   GitFork,
+  HelpCircle,
   Image as ImageIcon,
   Loader2,
   Mic,
@@ -43,6 +44,7 @@ import {
 import type {
   AgentDefinition,
   Artifact,
+  AskUserFormRequest,
   ChatAttachment,
   ChatMessage,
   ChatMessageBlock,
@@ -77,6 +79,7 @@ import { ArtifactCanvas } from "../components/ArtifactCanvas.js";
 import { PlanCanvas } from "../components/PlanCanvas.js";
 import { RichMarkdown, type OpenInCanvasRequest } from "../components/RichMarkdown.js";
 import { WorkflowsPanel } from "../components/WorkflowsPanel.js";
+import { InteractiveQuestionCard } from "../components/InteractiveQuestionCard.js";
 
 interface PendingHitl {
   requestId: string;
@@ -187,6 +190,26 @@ function ToolCallCard({
     return null;
   }, [done, item.isError, item.result, item.toolName]);
 
+  const askUserMeta = useMemo(() => {
+    if (!done || item.isError || item.toolName !== "ask_user") {
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(item.result ?? "{}") as {
+        status?: string;
+        title?: string;
+        additionalContext?: string;
+        summary?: Array<{ id: string; label: string; display: string }>;
+      };
+      if (parsed.status === "submitted" || parsed.status === "cancelled") {
+        return parsed;
+      }
+    } catch {
+      // ignore non-JSON output
+    }
+    return null;
+  }, [done, item.isError, item.result, item.toolName]);
+
   const planMeta = useMemo(() => {
     if (
       !done ||
@@ -230,6 +253,50 @@ function ToolCallCard({
     }
     return null;
   }, [done, item.isError, item.result, item.toolName]);
+
+  if (askUserMeta) {
+    return (
+      <div className="rounded-xl border border-cyan-700/50 bg-[#0c1420] px-3.5 py-2.5 text-xs space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <HelpCircle className="w-4 h-4 text-[#00c8ff] shrink-0" />
+            <span className="font-semibold text-cyan-100 truncate">
+              {askUserMeta.title || "Respuestas del usuario"}
+            </span>
+          </div>
+          <span
+            className={`text-[10px] px-2 py-0.5 rounded-full font-medium shrink-0 ${
+              askUserMeta.status === "submitted"
+                ? "bg-emerald-950/60 border border-emerald-600/50 text-emerald-200"
+                : "bg-slate-800 text-slate-400"
+            }`}
+          >
+            {askUserMeta.status === "submitted" ? "Respondido" : "Omitido"}
+          </span>
+        </div>
+        {askUserMeta.status === "submitted" &&
+          askUserMeta.summary &&
+          askUserMeta.summary.length > 0 && (
+            <div className="space-y-1 pt-1 border-t border-[#1b2940]">
+              {askUserMeta.summary
+                .filter((row) => row.id !== "__additional_context__")
+                .map((row) => (
+                  <div key={row.id} className="flex items-start justify-between gap-3 text-[11px]">
+                    <span className="text-slate-400">{row.label}:</span>
+                    <span className="text-slate-100 font-medium text-right">{row.display}</span>
+                  </div>
+                ))}
+            </div>
+          )}
+        {askUserMeta.additionalContext && (
+          <div className="pt-1 border-t border-[#1b2940] text-[11px] text-amber-200/90">
+            <span className="text-slate-400">Contexto adicional: </span>
+            {askUserMeta.additionalContext}
+          </div>
+        )}
+      </div>
+    );
+  }
 
   if (workflowMeta?.workflowRunId && onOpenWorkflow) {
     const isPaused = workflowMeta.status === "paused_approval";
@@ -524,6 +591,7 @@ export function ChatView({
   const [streamElapsedSec, setStreamElapsedSec] = useState(0);
   const [streamError, setStreamError] = useState<string | null>(null);
   const [pendingHitl, setPendingHitl] = useState<PendingHitl | null>(null);
+  const [pendingQuestion, setPendingQuestion] = useState<AskUserFormRequest | null>(null);
 
   const bottomRef = useRef<HTMLDivElement>(null);
   const sendTextRef = useRef<(text: string) => void>(() => {});
@@ -811,6 +879,10 @@ export function ChatView({
         .getPendingRewindUndo(activeSessionId)
         .then((u) => setPendingUndo(u.undo ?? null))
         .catch(() => setPendingUndo(null));
+      void api
+        .listPendingQuestions(activeSessionId)
+        .then((qRes) => setPendingQuestion(qRes.questions[0] ?? null))
+        .catch(() => setPendingQuestion(null));
       void refreshContext(activeSessionId, nextModel || config.defaultModel);
     });
     const loadArtifacts = async () => {
@@ -884,7 +956,7 @@ export function ChatView({
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, streamText, liveTools, liveSubagents, liveBlocks]);
+  }, [messages, streamText, liveTools, liveSubagents, liveBlocks, pendingQuestion]);
 
   // Live countdown for grace-period Rewind Undo banner
   useEffect(() => {
@@ -961,6 +1033,21 @@ export function ChatView({
           args: msg.args,
           risk: msg.risk,
         });
+        return;
+      }
+
+      if (msg.type === "chat.question") {
+        if (msg.sessionId === activeSessionId) {
+          setPendingQuestion(msg.form);
+          setStreamStatus("Esperando tus respuestas…");
+        }
+        return;
+      }
+
+      if (msg.type === "chat.question_resolved") {
+        setPendingQuestion((prev) =>
+          prev && prev.requestId === msg.requestId ? null : prev
+        );
         return;
       }
 
@@ -1722,6 +1809,28 @@ export function ChatView({
       decision,
     });
     setPendingHitl(null);
+  };
+
+  const handleQuestionResponse = (payload: {
+    requestId: string;
+    status: "submitted" | "cancelled";
+    answers: Record<string, unknown>;
+    otherTexts?: Record<string, string>;
+    additionalContext?: string;
+  }) => {
+    setPendingQuestion(null);
+    if (wsConnected) {
+      sendWs({
+        type: "chat.question_respond",
+        requestId: payload.requestId,
+        status: payload.status,
+        answers: payload.answers,
+        otherTexts: payload.otherTexts,
+        additionalContext: payload.additionalContext,
+      });
+    } else {
+      void api.respondToQuestion(payload.requestId, payload).catch(() => {});
+    }
   };
 
   return (
@@ -2812,6 +2921,17 @@ export function ChatView({
                   )}
                 </div>
               </div>
+            </div>
+          )}
+
+          {/* Phase 24: Inline Interactive Multi-Page Question / Form Card (`ask_user`) */}
+          {pendingQuestion && (
+            <div className="flex justify-start">
+              <InteractiveQuestionCard
+                key={pendingQuestion.requestId}
+                form={pendingQuestion}
+                onSubmit={handleQuestionResponse}
+              />
             </div>
           )}
 

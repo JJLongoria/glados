@@ -53,6 +53,7 @@ export const ALL_GLADOS_TOOLS = [
   "channel_send",
   "session_read_transcript",
   "session_search_transcript",
+  "ask_user",
   "git_status",
   "git_diff",
   "git_log",
