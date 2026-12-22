@@ -86,6 +86,7 @@ import {
   detectDurableMemorySignal,
   upsertMemoryIndexEntry,
 } from "../memory/auto-memory.js";
+import { BrowserService, validateBrowserUrl } from "../browser/cdp.js";
 import { WorkflowEngine } from "../workflows/engine.js";
 import { createHonoApp } from "../server/app.js";
 
@@ -5584,6 +5585,298 @@ process.stdin.on("end", () => {
     expect(autoRes.autoApproved).toBe(true);
     expect(vault.readNote(autoRes.proposal.targetPath)?.content).toContain("español");
     expect(vault.readNote(MEMORY_INDEX_PATH)?.content).toContain("Preferencia idioma");
+  });
+
+  it("drives a CDP browser session over WebSocket with @e1/@e2 refs, domain guardrails, HITL/Plan gates, OmniDoc extraction, and screenshots (Phase 29)", async () => {
+    const { WebSocketServer } = await import("ws");
+
+    // 1. Domain allowlist / blocklist / SSRF / scheme validation
+    expect(validateBrowserUrl("https://docs.example.com/guide").hostname).toBe("docs.example.com");
+    expect(() => validateBrowserUrl("file:///C:/Windows/win.ini")).toThrow(/bloqueado/i);
+    expect(() => validateBrowserUrl("chrome://settings")).toThrow(/bloqueado/i);
+    expect(() => validateBrowserUrl("http://169.254.169.254/latest/meta-data")).toThrow(/SSRF/i);
+    expect(() =>
+      validateBrowserUrl("https://pay.blocked.io/checkout", {
+        allowedDomains: [],
+        blockedDomains: ["blocked.io"],
+      })
+    ).toThrow(/bloqueado/i);
+    expect(() =>
+      validateBrowserUrl("https://other.org/", {
+        allowedDomains: ["github.com"],
+        blockedDomains: [],
+      })
+    ).toThrow(/lista blanca/i);
+    expect(
+      validateBrowserUrl("https://api.github.com/repos", {
+        allowedDomains: ["github.com"],
+        blockedDomains: [],
+      }).hostname
+    ).toBe("api.github.com");
+
+    // 2. Deterministic local mock CDP WebSocket server (zero browser binary spawn in test)
+    const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise<void>((resolve) => wss.once("listening", () => resolve()));
+    const addr = wss.address() as { port: number };
+    const wsUrl = `ws://127.0.0.1:${addr.port}`;
+
+    let currentUrl = "about:blank";
+    let filledValue = "";
+    let selectedVal = "es";
+    let clickedRef = "";
+
+    wss.on("connection", (ws) => {
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(String(raw)) as {
+          id: number;
+          method: string;
+          params?: Record<string, unknown>;
+        };
+        if (msg.method === "Page.enable" || msg.method === "Runtime.enable") {
+          ws.send(JSON.stringify({ id: msg.id, result: {} }));
+        } else if (msg.method === "Page.navigate") {
+          currentUrl = String(msg.params?.url ?? currentUrl);
+          ws.send(JSON.stringify({ id: msg.id, result: { frameId: "f1" } }));
+          ws.send(JSON.stringify({ method: "Page.loadEventFired", params: { timestamp: Date.now() } }));
+        } else if (msg.method === "Page.captureScreenshot") {
+          // Minimal valid 1x1 PNG
+          const tinyPng = Buffer.from(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=",
+            "base64"
+          ).toString("base64");
+          ws.send(JSON.stringify({ id: msg.id, result: { data: tinyPng } }));
+        } else if (msg.method === "Runtime.evaluate") {
+          const expr = String(msg.params?.expression ?? "");
+          if (expr.includes("data-glados-ref") && expr.includes("elements")) {
+            ws.send(
+              JSON.stringify({
+                id: msg.id,
+                result: {
+                  result: {
+                    value: {
+                      url: currentUrl,
+                      title: "Portal Demo SPA",
+                      elements: [
+                        { ref: "@e1", role: "textbox", name: "Buscar", tag: "input", value: filledValue },
+                        { ref: "@e2", role: "button", name: "Enviar", tag: "button" },
+                        { ref: "@e3", role: "combobox", name: "Idioma", tag: "select", value: selectedVal },
+                      ],
+                      totalElements: 180,
+                      elementsTruncated: true,
+                      textPreview: "Bienvenido a la SPA interactiva de Aperture.",
+                      totalTextChars: 12000,
+                      textTruncated: true,
+                    },
+                  },
+                },
+              })
+            );
+          } else if (expr.includes("document.documentElement.outerHTML")) {
+            ws.send(
+              JSON.stringify({
+                id: msg.id,
+                result: {
+                  result: {
+                    value: {
+                      url: currentUrl,
+                      title: "Portal Demo SPA",
+                      html: "<html><head><title>Portal Demo SPA</title></head><body><article><h1>Guía SPA</h1><p>Contenido renderizado dinámicamente por JavaScript para OmniDoc.</p><p>Segundo párrafo técnico con datos de ejemplo para Readability.</p></article></body></html>",
+                    },
+                  },
+                },
+              })
+            );
+          } else if (expr.includes("el.click()")) {
+            clickedRef = expr;
+            ws.send(
+              JSON.stringify({
+                id: msg.id,
+                result: { result: { value: { ok: true, text: "Enviar" } } },
+              })
+            );
+          } else if (expr.includes("HTMLTextAreaElement")) {
+            const m = expr.match(/const val = ("[^"]*");/);
+            if (m?.[1]) filledValue = JSON.parse(m[1]) as string;
+            ws.send(JSON.stringify({ id: msg.id, result: { result: { value: { ok: true } } } }));
+          } else if (expr.includes('el.tagName !== "SELECT"')) {
+            const m = expr.match(/const wanted = ("[^"]*");/);
+            if (m?.[1]) selectedVal = JSON.parse(m[1]) as string;
+            ws.send(
+              JSON.stringify({
+                id: msg.id,
+                result: {
+                  result: { value: { ok: true, selectedValue: selectedVal, selectedText: "English" } },
+                },
+              })
+            );
+          } else {
+            ws.send(
+              JSON.stringify({
+                id: msg.id,
+                result: { result: { value: { url: currentUrl, title: "Portal Demo SPA" } } },
+              })
+            );
+          }
+        }
+      });
+    });
+
+    try {
+      const paths = resolveGladosPaths(tmpDir);
+      const secrets = new SecretsStore(paths.secretsFile);
+      const oauthManager = new OAuthManager(secrets);
+      const configStore = new ConfigStore(paths, secrets, oauthManager);
+      db = new GladosDatabase(paths.dbFile);
+      vault = new VaultService(configStore.get().vaultPath, db);
+      const registry = new AgentRegistry(paths.agentsDir, vault, configStore);
+      const hitl = new HitlGate();
+      const browserService = new BrowserService(paths.homeDir, configStore, {
+        detectedOverride: { name: "Mock Edge", executablePath: "mock-edge.exe" },
+      });
+      const toolCatalog = new ToolCatalog(vault, registry, hitl);
+      toolCatalog.setDatabase(db);
+      toolCatalog.setBrowserService(browserService);
+      const modelResolver = new ModelResolver(configStore, secrets, oauthManager);
+
+      await browserService.attachExternalCdpSession({
+        sessionId: "test-cdp",
+        wsUrl,
+        port: addr.port,
+      });
+
+      const pendingImages: Array<{ path: string; mimeType: string; label: string }> = [];
+      const makeCtx = (
+        opts?: Partial<ToolExecutionContext>
+      ): ToolExecutionContext => ({
+        sessionId: "sess-29",
+        runId: "run-29",
+        workspaceRoot: configStore.get().workspacePath,
+        permissionMode: "auto",
+        desktopMode: "off",
+        planMode: false,
+        readFiles: new Map(),
+        pendingImages,
+        emit: () => {},
+        depth: 0,
+        runChildAgent: async () => "ok",
+        ...opts,
+      });
+
+      // 3. Navigate + Snapshot (`@e1`, `@e2`, `@e3`)
+      const openRes = await toolCatalog.invokeWithGuards(
+        toolCatalog.get("browser_open")!,
+        { sessionId: "test-cdp", url: "https://aperture.example.com/app", waitMs: 0 },
+        makeCtx()
+      );
+      expect(openRes.isError).toBe(false);
+      expect(JSON.parse(openRes.output).url).toBe("https://aperture.example.com/app");
+
+      const snapRes = await toolCatalog.invokeWithGuards(
+        toolCatalog.get("browser_snapshot")!,
+        { sessionId: "test-cdp" },
+        makeCtx()
+      );
+      expect(snapRes.isError).toBe(false);
+      expect(snapRes.output).toContain("`@e1` [textbox] Buscar");
+      expect(snapRes.output).toContain("`@e2` [button] Enviar");
+      expect(snapRes.output).toContain("mostrando 3 de 180 visibles");
+      expect(snapRes.output).toContain("Contenido truncado");
+      expect(snapRes.output).toContain("browser_extract_markdown");
+
+      // 4. Plan Mode & HITL deny guard block mutating browser_click / browser_fill
+      const blockedPlan = await toolCatalog.invokeWithGuards(
+        toolCatalog.get("browser_click")!,
+        { sessionId: "test-cdp", target: "@e2" },
+        makeCtx({ planMode: true })
+      );
+      expect(blockedPlan.isError).toBe(true);
+      expect(blockedPlan.output).toContain("MODO PLAN");
+
+      const blockedHitl = await toolCatalog.invokeWithGuards(
+        toolCatalog.get("browser_fill")!,
+        { sessionId: "test-cdp", target: "@e1", value: "hola" },
+        makeCtx({ permissionMode: "deny" })
+      );
+      expect(blockedHitl.isError).toBe(true);
+
+      // 5. Approved fill, select, click work cleanly via @eN refs
+      const fillRes = await toolCatalog.invokeWithGuards(
+        toolCatalog.get("browser_fill")!,
+        { sessionId: "test-cdp", target: "@e1", value: "portales cuánticos" },
+        makeCtx({ permissionMode: "auto" })
+      );
+      expect(fillRes.isError).toBe(false);
+      expect(filledValue).toBe("portales cuánticos");
+
+      const selRes = await toolCatalog.invokeWithGuards(
+        toolCatalog.get("browser_select")!,
+        { sessionId: "test-cdp", target: "@e3", value: "en" },
+        makeCtx({ permissionMode: "auto" })
+      );
+      expect(selRes.isError).toBe(false);
+      expect(selectedVal).toBe("en");
+
+      const clickRes = await toolCatalog.invokeWithGuards(
+        toolCatalog.get("browser_click")!,
+        { sessionId: "test-cdp", target: "@e2", waitMs: 0 },
+        makeCtx({ permissionMode: "auto" })
+      );
+      expect(clickRes.isError).toBe(false);
+      expect(clickedRef).toContain('data-glados-ref="e2"');
+
+      // 6. Live JS-rendered DOM -> OmniDoc Markdown extraction + Vault save
+      const mdRes = await toolCatalog.invokeWithGuards(
+        toolCatalog.get("browser_extract_markdown")!,
+        { sessionId: "test-cdp", saveToVault: true, vaultFolder: "Inbox/Web" },
+        makeCtx()
+      );
+      expect(mdRes.isError).toBe(false);
+      const mdJson = JSON.parse(mdRes.output) as { markdown: string; savedVaultPath: string };
+      expect(mdJson.markdown).toContain("renderizado dinámicamente por JavaScript");
+      expect(vault.readNote(mdJson.savedVaultPath)?.content).toContain("Guía SPA");
+
+      // 7. Screenshot captures PNG & attaches visually to pendingImages
+      const shotRes = await toolCatalog.invokeWithGuards(
+        toolCatalog.get("browser_screenshot")!,
+        { sessionId: "test-cdp" },
+        makeCtx()
+      );
+      expect(shotRes.isError).toBe(false);
+      expect(pendingImages).toHaveLength(1);
+      expect(fs.existsSync(pendingImages[0]!.path)).toBe(true);
+
+      // 8. REST /api/browser/status + browser_close
+      const app = createHonoApp({
+        configStore,
+        secrets,
+        oauthManager,
+        database: db,
+        vault,
+        modelResolver,
+        agentRegistry: registry,
+        toolCatalog,
+        browserService,
+        hitlGate: hitl,
+      });
+
+      const statusHttp = await app.request("/api/browser/status");
+      expect(statusHttp.status).toBe(200);
+      const statusJson = (await statusHttp.json()) as {
+        status: { available: boolean; activeSessions: Array<{ sessionId: string }> };
+      };
+      expect(statusJson.status.available).toBe(true);
+      expect(statusJson.status.activeSessions.some((s) => s.sessionId === "test-cdp")).toBe(true);
+
+      const closeRes = await toolCatalog.invokeWithGuards(
+        toolCatalog.get("browser_close")!,
+        { sessionId: "test-cdp" },
+        makeCtx()
+      );
+      expect(closeRes.isError).toBe(false);
+      expect(browserService.getStatus().activeSessions).toHaveLength(0);
+    } finally {
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+    }
   });
 });
 

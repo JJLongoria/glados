@@ -101,6 +101,14 @@ export const ALL_GLADOS_TOOLS = [
   "learn_distill_skill",
   "memory_propose",
   "memory_pending_list",
+  "browser_open",
+  "browser_snapshot",
+  "browser_click",
+  "browser_fill",
+  "browser_select",
+  "browser_extract_markdown",
+  "browser_screenshot",
+  "browser_close",
 ] as const;
 
 const SYSTEM_COMPACTOR_INSTRUCTIONS = [

@@ -6,6 +6,7 @@ import type {
   AskUserFormRequest,
   AskUserResponse,
   AutoMemoryStatus,
+  BrowserEngineStatus,
   ChannelActivity,
   ChannelConfig,
   ChannelId,
@@ -136,6 +137,8 @@ export const api = {
     activeOutputStyle?: string | null;
     autoMemoryEnabled?: boolean;
     autoMemoryAutoApprove?: boolean;
+    browserAllowedDomains?: string[];
+    browserBlockedDomains?: string[];
   }) =>
     requestJson<{ config: GladosConfig; providers: PublicProviderStatus[] }>("/api/config", {
       method: "PATCH",
@@ -1569,6 +1572,20 @@ export const api = {
     }>("/api/memory/auto/learn", {
       method: "POST",
       body: JSON.stringify(payload),
+    }),
+
+  getBrowserStatus: () =>
+    requestJson<{ status: BrowserEngineStatus }>("/api/browser/status"),
+
+  closeBrowserSession: (sessionId: string) =>
+    requestJson<{ ok: boolean; status: BrowserEngineStatus }>(
+      `/api/browser/sessions/${encodeURIComponent(sessionId)}/close`,
+      { method: "POST" }
+    ),
+
+  closeAllBrowserSessions: () =>
+    requestJson<{ closed: number; status: BrowserEngineStatus }>("/api/browser/close-all", {
+      method: "POST",
     }),
 
   transcribeAudio: async (pcm16: Int16Array, lang = "spanish") => {

@@ -24,6 +24,7 @@ import { ToolForgeService } from "./tools/forge.js";
 import { OmniDocService } from "./docs/omnidoc.js";
 import { PageIndexService } from "./docs/pageindex.js";
 import { AutoMemoryService } from "./memory/auto-memory.js";
+import { BrowserService } from "./browser/cdp.js";
 import { SessionCompactor } from "./engine/compactor.js";
 import { ProjectManager } from "./projects/manager.js";
 import { CheckpointManager } from "./engine/checkpoints.js";
@@ -113,6 +114,7 @@ export function startGladosDaemon(options?: {
     agentRegistry,
   });
   autoMemory.ensureMemoryIndex();
+  const browserService = new BrowserService(paths.homeDir, configStore);
   const janitor = new JanitorService(paths, configStore, database, projectManager);
   janitor.startAutoSchedule();
   const reactEngine = new ReactEngine(
@@ -144,6 +146,7 @@ export function startGladosDaemon(options?: {
   toolCatalog.setOmniDoc(omniDoc);
   toolCatalog.setPageIndex(pageIndex);
   toolCatalog.setAutoMemory(autoMemory);
+  toolCatalog.setBrowserService(browserService);
 
   // Locate compiled web SPA (works in both src/ and dist/ execution)
   const webDistCandidates = [
@@ -245,6 +248,7 @@ export function startGladosDaemon(options?: {
     omniDoc,
     pageIndex,
     autoMemory,
+    browserService,
     hitlGate,
     userInputGate,
     stt,
@@ -387,6 +391,7 @@ export function startGladosDaemon(options?: {
         controller.abort();
       }
       await mcpManager.closeAll();
+      await browserService.closeAll();
       vault.stopWatching();
       wss.close();
       await new Promise<void>((resolve) => {

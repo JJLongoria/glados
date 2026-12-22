@@ -102,6 +102,8 @@ export const GladosConfigSchema = z.object({
   activeOutputStyle: z.string().nullable().default(null),
   autoMemoryEnabled: z.boolean().default(true),
   autoMemoryAutoApprove: z.boolean().default(false),
+  browserAllowedDomains: z.array(z.string()).default([]),
+  browserBlockedDomains: z.array(z.string()).default([]),
 });
 export type GladosConfig = z.infer<typeof GladosConfigSchema>;
 
@@ -884,6 +886,57 @@ export const AutoMemoryStatusSchema = z.object({
 export type AutoMemoryStatus = z.infer<typeof AutoMemoryStatusSchema>;
 
 // ============================================================================
+// Native CDP Browser Engine (Phase 29 — Chrome/Edge Local, @e1/@e2 Refs)
+// ============================================================================
+
+export const BrowserElementRefSchema = z.object({
+  ref: z.string(),
+  role: z.string(),
+  name: z.string(),
+  tag: z.string(),
+  value: z.string().optional(),
+  href: z.string().optional(),
+  checked: z.boolean().optional(),
+  disabled: z.boolean().optional(),
+});
+export type BrowserElementRef = z.infer<typeof BrowserElementRefSchema>;
+
+export const BrowserSnapshotSchema = z.object({
+  sessionId: z.string(),
+  url: z.string(),
+  title: z.string(),
+  elements: z.array(BrowserElementRefSchema),
+  totalElements: z.number().int().nonnegative().optional(),
+  elementsTruncated: z.boolean().optional(),
+  textPreview: z.string(),
+  totalTextChars: z.number().int().nonnegative().optional(),
+  textTruncated: z.boolean().optional(),
+  capturedAt: z.string(),
+});
+export type BrowserSnapshot = z.infer<typeof BrowserSnapshotSchema>;
+
+export const BrowserSessionInfoSchema = z.object({
+  sessionId: z.string(),
+  url: z.string(),
+  title: z.string(),
+  headless: z.boolean(),
+  port: z.number().int(),
+  createdAt: z.string(),
+  lastUsedAt: z.string(),
+});
+export type BrowserSessionInfo = z.infer<typeof BrowserSessionInfoSchema>;
+
+export const BrowserEngineStatusSchema = z.object({
+  available: z.boolean(),
+  browserName: z.string().nullable(),
+  executablePath: z.string().nullable(),
+  activeSessions: z.array(BrowserSessionInfoSchema),
+  allowedDomains: z.array(z.string()),
+  blockedDomains: z.array(z.string()),
+});
+export type BrowserEngineStatus = z.infer<typeof BrowserEngineStatusSchema>;
+
+// ============================================================================
 // Artifacts / Live Canvas (Phase 13)
 // ============================================================================
 
@@ -1477,6 +1530,7 @@ export const ToolDescriptorSchema = z.object({
     "workflows",
     "forged",
     "documents",
+    "browser",
   ]),
   readOnly: z.boolean(),
   requiresApproval: z.boolean(),

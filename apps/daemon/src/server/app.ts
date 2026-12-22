@@ -45,6 +45,7 @@ import type { ToolForgeService } from "../tools/forge.js";
 import type { OmniDocService } from "../docs/omnidoc.js";
 import type { PageIndexService } from "../docs/pageindex.js";
 import type { AutoMemoryService } from "../memory/auto-memory.js";
+import type { BrowserService } from "../browser/cdp.js";
 import type { HitlGate } from "../engine/hitl.js";
 import type { UserInputGate } from "../engine/user-input.js";
 import type { LocalWhisperStt } from "../voice/stt.js";
@@ -95,6 +96,7 @@ export interface AppDependencies {
   omniDoc?: OmniDocService;
   pageIndex?: PageIndexService;
   autoMemory?: AutoMemoryService;
+  browserService?: BrowserService;
   hitlGate: HitlGate;
   userInputGate?: UserInputGate;
   stt?: LocalWhisperStt;
@@ -140,6 +142,8 @@ const ConfigPatchSchema = z.object({
   activeOutputStyle: z.string().nullable().optional(),
   autoMemoryEnabled: z.boolean().optional(),
   autoMemoryAutoApprove: z.boolean().optional(),
+  browserAllowedDomains: z.array(z.string()).optional(),
+  browserBlockedDomains: z.array(z.string()).optional(),
 });
 
 const SystemAgentModelPatchSchema = z.object({
@@ -2647,6 +2651,38 @@ export function createHonoApp(deps: AppDependencies): Hono {
       forcePending: body.forcePending,
     });
     return c.json({ ...res, status: deps.autoMemory.getStatus() });
+  });
+
+  // --------------------------------------------------------------------------
+  // Native CDP Browser Engine (Phase 29)
+  // --------------------------------------------------------------------------
+
+  app.get("/api/browser/status", (c) => {
+    if (!deps.browserService) {
+      return c.json({
+        status: {
+          available: false,
+          browserName: null,
+          executablePath: null,
+          activeSessions: [],
+          allowedDomains: [],
+          blockedDomains: [],
+        },
+      });
+    }
+    return c.json({ status: deps.browserService.getStatus() });
+  });
+
+  app.post("/api/browser/sessions/:sessionId/close", async (c) => {
+    if (!deps.browserService) return c.json({ error: "BrowserService not initialized" }, 503);
+    const closed = await deps.browserService.closeSession(c.req.param("sessionId"));
+    return c.json({ ok: closed, status: deps.browserService.getStatus() });
+  });
+
+  app.post("/api/browser/close-all", async (c) => {
+    if (!deps.browserService) return c.json({ error: "BrowserService not initialized" }, 503);
+    const count = await deps.browserService.closeAll();
+    return c.json({ closed: count, status: deps.browserService.getStatus() });
   });
 
   // --------------------------------------------------------------------------

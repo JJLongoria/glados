@@ -26,6 +26,7 @@ import {
 } from "lucide-react";
 import {
   computeAcousticCalibration,
+  type BrowserEngineStatus,
   type FinOpsSummary,
   type GladosConfig,
   type JanitorRunReport,
@@ -126,6 +127,13 @@ export function SettingsView({
   const [autoMemoryAutoApprove, setAutoMemoryAutoApprove] = useState(
     config.autoMemoryAutoApprove ?? false
   );
+  const [browserAllowedText, setBrowserAllowedText] = useState(
+    (config.browserAllowedDomains ?? []).join(", ")
+  );
+  const [browserBlockedText, setBrowserBlockedText] = useState(
+    (config.browserBlockedDomains ?? []).join(", ")
+  );
+  const [browserStatus, setBrowserStatus] = useState<BrowserEngineStatus | null>(null);
   const [privacyShieldEnabled, setPrivacyShieldEnabled] = useState(
     config.privacyShieldEnabled ?? true
   );
@@ -191,6 +199,8 @@ export function SettingsView({
     setVaultSemanticSearchEnabled(config.vaultSemanticSearchEnabled ?? true);
     setAutoMemoryEnabled(config.autoMemoryEnabled ?? true);
     setAutoMemoryAutoApprove(config.autoMemoryAutoApprove ?? false);
+    setBrowserAllowedText((config.browserAllowedDomains ?? []).join(", "));
+    setBrowserBlockedText((config.browserBlockedDomains ?? []).join(", "));
     setPrivacyShieldEnabled(config.privacyShieldEnabled ?? true);
     setPrivacyShieldRedactPii(config.privacyShieldRedactPii ?? false);
     setJanitorAutoEnabled(config.janitorAutoEnabled ?? true);
@@ -211,6 +221,8 @@ export function SettingsView({
     config.vaultSemanticSearchEnabled,
     config.autoMemoryEnabled,
     config.autoMemoryAutoApprove,
+    config.browserAllowedDomains,
+    config.browserBlockedDomains,
     config.privacyShieldEnabled,
     config.privacyShieldRedactPii,
     config.janitorAutoEnabled,
@@ -261,6 +273,10 @@ export function SettingsView({
       .getJanitorStatus()
       .then((res) => setJanitorStatus(res.status))
       .catch(() => {});
+    void api
+      .getBrowserStatus()
+      .then((res) => setBrowserStatus(res.status))
+      .catch(() => {});
     void loadFinOps(30);
 
     const onVoicePrefsSync = () => setVoicePrefs(loadVoicePrefs());
@@ -291,12 +307,21 @@ export function SettingsView({
         vaultSemanticSearchEnabled,
         autoMemoryEnabled,
         autoMemoryAutoApprove,
+        browserAllowedDomains: browserAllowedText
+          .split(/[,\n]/)
+          .map((s) => s.trim())
+          .filter(Boolean),
+        browserBlockedDomains: browserBlockedText
+          .split(/[,\n]/)
+          .map((s) => s.trim())
+          .filter(Boolean),
         privacyShieldEnabled,
         privacyShieldRedactPii,
       });
       await onRefreshConfig();
       void loadFinOps(finOpsDays);
       void api.getPrivacyStatus().then((r) => setPrivacyStatus(r.status)).catch(() => {});
+      void api.getBrowserStatus().then((r) => setBrowserStatus(r.status)).catch(() => {});
       setGeneralMsg({ ok: true, text: "Ajustes generales guardados correctamente." });
       setTimeout(() => setGeneralMsg(null), 3000);
     } catch (err) {
@@ -940,6 +965,101 @@ export function SettingsView({
                       </div>
                     )}
                   </div>
+                </div>
+
+                {/* Phase 29: Native CDP Browser Engine (Local Chrome/Edge) */}
+                <div className="p-4 rounded-xl bg-[#090b10] border border-[#252e40] space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-white">
+                      <Globe className="w-4 h-4 text-[#00c8ff]" />
+                      Motor de Navegador Web CDP (Chrome / Edge local)
+                    </div>
+                    <span
+                      className={`text-[10px] font-mono px-2 py-0.5 rounded-full border ${
+                        browserStatus?.available
+                          ? "bg-emerald-950/60 border-emerald-600/50 text-emerald-300"
+                          : "bg-slate-800 border-slate-600 text-slate-400"
+                      }`}
+                    >
+                      {browserStatus?.available
+                        ? `${browserStatus.browserName} detectado`
+                        : "Sin navegador Chromium detectado"}
+                    </span>
+                  </div>
+                  {browserStatus?.executablePath && (
+                    <div className="text-[10px] font-mono text-slate-500 truncate" title={browserStatus.executablePath}>
+                      {browserStatus.executablePath}
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-[10px] uppercase tracking-wider text-slate-400 mb-1">
+                        Dominios permitidos (opcional · vacío = cualquiera)
+                      </label>
+                      <input
+                        type="text"
+                        value={browserAllowedText}
+                        onChange={(e) => setBrowserAllowedText(e.target.value)}
+                        placeholder="ej. github.com, docs.python.org"
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-[#11151e] border border-[#252e40] focus:border-[#00c8ff] text-xs font-mono text-white focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] uppercase tracking-wider text-slate-400 mb-1">
+                        Dominios bloqueados (separados por coma)
+                      </label>
+                      <input
+                        type="text"
+                        value={browserBlockedText}
+                        onChange={(e) => setBrowserBlockedText(e.target.value)}
+                        placeholder="ej. intranet.local, pagos.ejemplo.com"
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-[#11151e] border border-[#252e40] focus:border-[#ff8c1a] text-xs font-mono text-white focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  {browserStatus && browserStatus.activeSessions.length > 0 && (
+                    <div className="p-2.5 rounded-lg bg-[#0e121a] border border-[#20293b] space-y-1.5">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-cyan-200 font-medium">
+                          Sesiones CDP activas ({browserStatus.activeSessions.length})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void api
+                              .closeAllBrowserSessions()
+                              .then((r) => setBrowserStatus(r.status))
+                          }
+                          className="text-[10px] text-red-300 hover:underline cursor-pointer"
+                        >
+                          Cerrar todas
+                        </button>
+                      </div>
+                      {browserStatus.activeSessions.map((s) => (
+                        <div
+                          key={s.sessionId}
+                          className="flex items-center justify-between gap-2 text-[11px] font-mono text-slate-300"
+                        >
+                          <span className="truncate">
+                            [{s.sessionId}] {s.url}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void api
+                                .closeBrowserSession(s.sessionId)
+                                .then((r) => setBrowserStatus(r.status))
+                            }
+                            className="text-[10px] text-slate-400 hover:text-red-300 shrink-0 cursor-pointer"
+                          >
+                            Cerrar
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex items-center justify-between pt-2">

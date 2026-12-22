@@ -46,6 +46,7 @@ import type { ToolForgeService } from "./forge.js";
 import type { OmniDocService } from "../docs/omnidoc.js";
 import { formatTreeOutlineForPrompt, type PageIndexService } from "../docs/pageindex.js";
 import type { AutoMemoryService } from "../memory/auto-memory.js";
+import { formatSnapshotMarkdown, type BrowserService } from "../browser/cdp.js";
 import { editTypeScriptSymbol } from "../code/ast-edit.js";
 import { applyUnifiedPatchAtomic } from "../code/patch.js";
 import { runCodeDiagnostics } from "../code/diagnostics.js";
@@ -302,6 +303,7 @@ export class ToolCatalog {
   private omniDoc?: OmniDocService;
   private pageIndex?: PageIndexService;
   private autoMemory?: AutoMemoryService;
+  private browserService?: BrowserService;
 
   constructor(
     private readonly vault: VaultService,
@@ -371,6 +373,10 @@ export class ToolCatalog {
 
   setAutoMemory(service: AutoMemoryService): void {
     this.autoMemory = service;
+  }
+
+  setBrowserService(service: BrowserService): void {
+    this.browserService = service;
   }
 
   listApprovedForgedTools(workspaceRoot?: string): ForgedToolDefinition[] {
@@ -4420,6 +4426,228 @@ export class ToolCatalog {
           null,
           2
         );
+      },
+    });
+
+    // ---- Native CDP Browser Engine (Phase 29 — Local Chrome/Edge, @e1/@e2 Refs) ----
+
+    this.register({
+      descriptor: {
+        name: "browser_open",
+        description:
+          "Open or navigate an isolated local Chrome/Edge CDP browser session (headless by default, never touches your physical mouse) to a URL. Respects configured domain allowlist/blocklist and SSRF protections.",
+        category: "browser",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        url: z.string().min(4).describe("Target http(s) URL to open"),
+        sessionId: z.string().optional().describe("Optional logical browser session ID (default 'default')"),
+        headless: z.boolean().optional().describe("Run headless without visible window (default true)"),
+        waitMs: z.number().int().min(0).max(5000).optional().describe("Extra settle wait after load event (default 350ms)"),
+      }),
+      execute: async (args) => {
+        if (!this.browserService) throw new Error("BrowserService not initialized.");
+        const info = await this.browserService.open(args);
+        return JSON.stringify(info, null, 2);
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "browser_snapshot",
+        description:
+          "Capture a compact interactive accessibility tree of the current browser page assigning stable `@e1`, `@e2`, … references to buttons, links, inputs, selects, checkboxes, and tabs, plus a visible text summary.",
+        category: "browser",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        sessionId: z.string().optional(),
+        maxElements: z.number().int().min(10).max(250).optional(),
+      }),
+      execute: async (args) => {
+        if (!this.browserService) throw new Error("BrowserService not initialized.");
+        const snap = await this.browserService.snapshot(args.sessionId, args.maxElements ?? 120);
+        return formatSnapshotMarkdown(snap);
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "browser_click",
+        description:
+          "Click an interactive element in the active CDP browser session using its `@eN` ref from `browser_snapshot` (or a CSS selector). Requires HITL approval.",
+        category: "browser",
+        readOnly: false,
+        requiresApproval: true,
+      },
+      risk: "high",
+      summarizeApproval: (args) => `Browser CDP: clic en "${args.target}"`,
+      parameters: z.object({
+        target: z.string().min(1).describe("Element ref (e.g. '@e3') or CSS selector"),
+        sessionId: z.string().optional(),
+        waitMs: z.number().int().min(0).max(4000).optional(),
+      }),
+      execute: async (args) => {
+        if (!this.browserService) throw new Error("BrowserService not initialized.");
+        const res = await this.browserService.click(args);
+        return JSON.stringify(res, null, 2);
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "browser_fill",
+        description:
+          "Fill text into an input or textarea in the active CDP browser session using its `@eN` ref or CSS selector. Set `submit: true` to press Enter / submit form. Requires HITL approval.",
+        category: "browser",
+        readOnly: false,
+        requiresApproval: true,
+      },
+      risk: "high",
+      summarizeApproval: (args) =>
+        `Browser CDP: escribir en "${args.target}"${args.submit ? " y enviar formulario" : ""}`,
+      parameters: z.object({
+        target: z.string().min(1).describe("Input ref (e.g. '@e2') or CSS selector"),
+        value: z.string().describe("Text value to enter"),
+        submit: z.boolean().optional().describe("Press Enter / submit enclosing form after filling"),
+        sessionId: z.string().optional(),
+      }),
+      execute: async (args) => {
+        if (!this.browserService) throw new Error("BrowserService not initialized.");
+        const res = await this.browserService.fill(args);
+        return JSON.stringify(res, null, 2);
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "browser_select",
+        description:
+          "Select an option by value or visible label in a `<select>` dropdown using its `@eN` ref or CSS selector. Requires HITL approval.",
+        category: "browser",
+        readOnly: false,
+        requiresApproval: true,
+      },
+      risk: "medium",
+      summarizeApproval: (args) => `Browser CDP: seleccionar "${args.value}" en "${args.target}"`,
+      parameters: z.object({
+        target: z.string().min(1).describe("Select ref (e.g. '@e5') or CSS selector"),
+        value: z.string().min(1).describe("Option value or visible text"),
+        sessionId: z.string().optional(),
+      }),
+      execute: async (args) => {
+        if (!this.browserService) throw new Error("BrowserService not initialized.");
+        const res = await this.browserService.select(args);
+        return JSON.stringify(res, null, 2);
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "browser_extract_markdown",
+        description:
+          "Extract clean GFM Markdown from the live JS-rendered DOM of the active CDP browser page via OmniDoc Readability (ideal for SPAs/React/dynamic apps). Optionally save into Vault (`saveToVault: true`).",
+        category: "browser",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        sessionId: z.string().optional(),
+        saveToVault: z.boolean().optional(),
+        vaultFolder: z.string().optional(),
+      }),
+      execute: async (args, ctx) => {
+        if (!this.browserService) throw new Error("BrowserService not initialized.");
+        if (ctx.planMode && args.saveToVault) {
+          throw new Error(
+            "MODO PLAN (solo lectura) está activo: puedes extraer Markdown del navegador sin `saveToVault`, pero no escribir al Vault hasta aprobar el plan."
+          );
+        }
+        const extracted = await this.browserService.extractMarkdown(args.sessionId);
+        let savedVaultPath: string | null = null;
+        if (args.saveToVault && this.vault) {
+          const folder = (args.vaultFolder?.trim() || "Inbox/OmniDoc")
+            .replace(/\\/g, "/")
+            .replace(/^\/+|\/+$/g, "");
+          if (folder) {
+            try {
+              this.vault.createFolder(folder);
+            } catch {
+              // already exists
+            }
+          }
+          const slug =
+            extracted.title
+              .normalize("NFD")
+              .replace(/[\u0300-\u036f]/g, "")
+              .replace(/[^a-zA-Z0-9]+/g, "-")
+              .replace(/^-+|-+$/g, "")
+              .slice(0, 64) || `web-${Date.now()}`;
+          const notePath = folder ? `${folder}/${slug}.md` : `${slug}.md`;
+          const noteContent = `---\ntitle: "${extracted.title.replace(/"/g, '\\"')}"\nsource: "${extracted.url}"\ntags: [browser, omnidoc]\n---\n\n${extracted.markdown}\n`;
+          savedVaultPath = this.vault.writeNote(notePath, noteContent).path;
+        }
+        return JSON.stringify({
+          url: extracted.url,
+          title: extracted.title,
+          savedVaultPath,
+          markdown: extracted.markdown.slice(0, 32_000),
+        });
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "browser_screenshot",
+        description:
+          "Capture a PNG screenshot of the active CDP browser page and attach it visually to your next turn so you can inspect the rendered UI.",
+        category: "browser",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        sessionId: z.string().optional(),
+        fullPage: z.boolean().optional().describe("Capture full scrollable page instead of viewport"),
+      }),
+      execute: async (args, ctx) => {
+        if (!this.browserService) throw new Error("BrowserService not initialized.");
+        const shot = await this.browserService.screenshot(args);
+        if (ctx.pendingImages) {
+          ctx.pendingImages.push({
+            path: shot.filePath,
+            mimeType: "image/png",
+            label: `browser:${shot.title || shot.url}`,
+          });
+        }
+        return JSON.stringify(shot, null, 2);
+      },
+    });
+
+    this.register({
+      descriptor: {
+        name: "browser_close",
+        description:
+          "Close an active CDP browser session and cleanly terminate its isolated Chrome/Edge process. Always close browser sessions when finished.",
+        category: "browser",
+        readOnly: true,
+        requiresApproval: false,
+      },
+      risk: "medium",
+      parameters: z.object({
+        sessionId: z.string().optional(),
+      }),
+      execute: async (args) => {
+        if (!this.browserService) throw new Error("BrowserService not initialized.");
+        const closed = await this.browserService.closeSession(args.sessionId);
+        return closed
+          ? `Sesión de navegador ${args.sessionId ?? "(activa)"} cerrada limpiamente.`
+          : "No había ninguna sesión de navegador activa para cerrar.";
       },
     });
   }
